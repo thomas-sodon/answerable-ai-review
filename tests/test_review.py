@@ -1284,12 +1284,6 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "Re of-aaaaaaaa (a.py:3, stale cache): Fixed in commit 1a2b3c4d5e6f",
     "- of-aaaaaaaa: addressed by #42",
     "- of-aaaaaaaa — resolved in PR #7",
-    "- of-aaaaaaaa — won't fix: the cache is rebuilt on every start",
-    "- of-aaaaaaaa — won\u2019t fix",
-    "- of-aaaaaaaa — wontfix",
-    "- of-aaaaaaaa — not a bug: the value is checked above",
-    "- of-aaaaaaaa — False positive, the lock is held there",
-    "- of-aaaaaaaa — a false positive: the lock is held there",
     "- of-aaaaaaaa - fixed in 1a2b3c4",
     "of-aaaaaaaa fixed in 1a2b3c4",
     "- of-aaaaaaaa — **Fixed in 1a2b3c4**",
@@ -1300,9 +1294,13 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "of-aaaaaaaa — fixed by [#42](https://github.com/o/r/pull/42)",
     "of-aaaaaaaa -- fixed in 8c7464d",
     "- `of-aaaaaaaa` — fixed in 8c7464d",
-    "1. **of-aaaaaaaa**: won't fix, the cache is rebuilt on start",
-    "- [x] of-aaaaaaaa — not a bug",
     "**Re of-aaaaaaaa** (`a.py:3`): fixed in `8c7464d`.",
+    "1. **of-aaaaaaaa**: fixed by #42, the cache is rebuilt on start",
+    "- [x] of-aaaaaaaa — fixed in 8c7464d",
+    # An explanation after the fix's own clause may say anything.
+    "- of-aaaaaaaa — fixed in 1a2b3c4: the cache is now built once at startup",
+    "- of-aaaaaaaa — fixed in 1a2b3c4. It was reverted upstream, so we patch it here.",
+    "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     """A verdict in plain words answers a finding like the remediation tool's
@@ -1345,7 +1343,10 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #50 once it merges",
     "- of-aaaaaaaa — fixed in 1a2b3c4, reverted since",
     "- of-aaaaaaaa — fixed in 1a2b3c4, right?",
-    "- of-aaaaaaaa — won't fix yet, revisit later",
+    # A decline in plain words reads too much like prose around it: not counted.
+    "- of-aaaaaaaa — won't fix: the cache is rebuilt on every start",
+    "- of-aaaaaaaa — not a bug-free path; investigating",
+    "- of-aaaaaaaa — false positive rate went up after this change",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
