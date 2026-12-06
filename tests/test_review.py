@@ -2510,7 +2510,7 @@ def test_find_unreplied_comments_notes_an_answer_elsewhere_under_a_pasted_findin
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_IN_REVIEW}
 
 
-@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", " and ", ", ", "a"])
+@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", "(", '"', "\u201c", " and ", ", ", "a"])
 def test_parse_overflow_ack_long_runs_stay_fast(pad: str) -> None:
     """A long run of spaces or markup around a handle can't make the answer
     regexes backtrack for hours: each line is read in about linear time."""
@@ -2518,6 +2518,7 @@ def test_parse_overflow_ack_long_runs_stay_fast(pad: str) -> None:
         "-" + pad * 20000 + "x of-aaaaaaaa",
         "- of-aaaaaaaa" + pad * 20000 + "x",
         "- of-aaaaaaaa — fixed in 1a2b3c4" + pad * 20000 + "x",
+        "- of-aaaaaaaa — fixed in 1a2b3c4 — " + pad * 20000 + "x",
     ]
     started = time.perf_counter()
     for line in lines:
