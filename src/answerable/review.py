@@ -150,23 +150,35 @@ _ANSWER_PREFIX_RE = re.compile(
 # with it ("of-1a2b3c4d, of-5e6f7a8b — fixed in ...": only the first is counted,
 # as with the tool's phrases, and the gate names the others), one bracketed aside
 # ("Re of-1a2b3c4d (`a.py:3`, stale cache): fixed in ...", which may hold code
-# spans and one level of brackets: "(`finish()` keeps the old state)"), one separator (an em
+# spans and one level of brackets: "(`finish()` keeps the old state)"; a label,
+# so a separator has to follow it: "of-1a2b3c4d (not yet) fixed in ..." is a
+# sentence, not an answer), one separator (an em
 # or en dash, a spaced hyphen or double hyphen, a colon or a comma), and markup.
 _ANSWER_START_RE = re.compile(
     r"[`*_\]]*(?:\s*(?:,|&|\band\b)?\s*[`\[]*of-[0-9a-f]{8}[`\]]*)*"
-    r"\s*(?:\((?:[^()`]|`[^`]*`|\([^()]*\))*\)\s*)?(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
+    r"\s*(?:\((?:[^()`]|`[^`]*`|\([^()]*\))*\)\s*(?=[\u2014\u2013:,]|--?\s))?"
+    r"(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
 )
 
 
-# Words in a fix's own clause that make it a plan or take it back: "fixed by #50
-# once it merges", "fixed in 1a2b3c4, reverted since", "fixed in 1a2b3c4,
-# right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
+# Words in a fix's own clause that make it a plan or a question: "fixed by #50
+# once it merges", "fixed in 1a2b3c4, right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
 # explanation after it ("fixed in 1a2b3c4: the cache is now built once") doesn't
 # count against the answer.  Plain English can't be read in full: this catches
 # the common forms, and a note that isn't an answer yet is safest written
 # without the fix words at all.
 _NOT_YET_RE = re.compile(
-    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|revert(?:s|ed|ing)?|undone)\b",
+    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip)\b",
+    re.IGNORECASE,
+)
+
+# Words anywhere after a fix that take it back, read to the end of the line
+# whatever the punctuation: "fixed in 1a2b3c4 — reverted in 9f8e7d6", "fixed by
+# #50 - not merged", "fixed in 1a2b3c4: still broken".  (The plan words above
+# are read in the fix's own clause only: an explanation often holds "once" or
+# "later" without putting the fix off.)
+_TAKEN_BACK_RE = re.compile(
+    r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails))\b",
     re.IGNORECASE,
 )
 
@@ -203,7 +215,7 @@ def _has_verdict(line: str) -> bool:
     tail = _REFERENCE_TAIL_RE.match(after)
     after = after[tail.end():] if tail else after
     clause = _CLAUSE_END_RE.split(after, maxsplit=1)[0]
-    return _NOT_YET_RE.search(clause) is None
+    return _NOT_YET_RE.search(clause) is None and _TAKEN_BACK_RE.search(after) is None
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,

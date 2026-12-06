@@ -209,7 +209,9 @@ A finding counts as **answered** when:
   A plain fix has to start the answer. The line opens with the handle (after a
   list marker or a ticked checkbox, `Re` or `Re:`, and markup), and the fix
   comes right after it, past at most one bracketed aside and one separator (a
-  dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`.
+  dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. An
+  aside needs a separator after it: `of-1a2b3c4d (not yet) fixed in abc1234` is
+  a sentence, not an answer.
   Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
   PR link. It has to name what fixed it, a commit (with at least one digit) or a
   `#` PR, so a bare `fixed` doesn't count.
@@ -222,9 +224,11 @@ A finding counts as **answered** when:
   line pasted from the review, even with a fix added to its end. Nor does a fix
   whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
   plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
-  *soon*, *eventually*, *TBD*, *WIP*, *reverted*, *undone*. So `fixed by #50
-  once it merges` doesn't count, and `fixed in abc1234: the cache is now built
-  once` does. That list catches the common forms, not every sentence: a note
+  *soon*, *eventually*, *TBD*, *WIP*. So `fixed by #50 once it merges` doesn't
+  count, and `fixed in abc1234: the cache is now built once` does. A fix taken
+  back anywhere later in the line doesn't count either, whatever the
+  punctuation: *revert…*, *undone*, *unmerged*, *not merged*, *still broken*,
+  *still open*, *still failing* (`fixed in abc1234 — reverted in 9f8e7d6`). That list catches the common forms, not every sentence: a note
   that isn't an answer yet is safest written without the fix words.
 
   It has to be a conversation comment, not a review; the verdict has to be on
