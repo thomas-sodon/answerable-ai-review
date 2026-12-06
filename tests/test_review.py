@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import FrozenInstanceError
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1386,6 +1387,11 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed in 1a2b3c4 locally, will push after review",
     "- of-aaaaaaaa — fixed in 1a2b3c4, waiting on CI",
     "- of-aaaaaaaa — fixed in 1a2b3c4: not pushed",
+    "- of-aaaaaaaa — fixed by #50, which isn't merged",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 wasn't enough",
+    "- of-aaaaaaaa — fixed by #50; it won't merge",
+    "- of-aaaaaaaa — fixed by #50 — never merged",
+    "- of-aaaaaaaa — fixed by #50, which is not merged",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
@@ -2402,6 +2408,11 @@ def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
 
 @pytest.mark.parametrize("answer", [
     "fixed in abc1234: the parser didn't handle short rows",
+    "fixed by #50, which isn't merged",
+    "fixed in abc1234 wasn't enough",
+    "fixed by #50; it won't merge",
+    "fixed by #50 — never merged",
+    "fixed by #50, can't land before the release",
     "fixed by #50 once it merges",
     "fixed in abc1234, right?",
 ])
@@ -2437,6 +2448,41 @@ def test_find_unreplied_comments_notes_a_verdict_added_to_a_pasted_finding() -> 
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_PASTED_FINDING}
+
+
+def test_find_unreplied_comments_notes_the_answer_under_a_pasted_finding() -> None:
+    """A finding pasted as context, then answered on a line of its own: the note
+    is about that answer, not about the pasted line."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    pasted = f"- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — fixed by #50 once it merges",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_FIX_HELD_BACK}
+
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — looking into it",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", " and ", ", "])
+def test_parse_overflow_ack_long_runs_stay_fast(pad: str) -> None:
+    """A long run of spaces or markup around a handle can't make the answer
+    regexes backtrack for hours: each line is read in about linear time."""
+    lines = [
+        "-" + pad * 20000 + "x of-aaaaaaaa",
+        "- of-aaaaaaaa" + pad * 20000 + "x",
+        "- of-aaaaaaaa — fixed in 1a2b3c4" + pad * 20000 + "x",
+    ]
+    started = time.perf_counter()
+    for line in lines:
+        _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"])
+        _parse_overflow_ack_unmarked([line])
+    assert time.perf_counter() - started < 5
 
 
 def test_find_unreplied_comments_counts_a_plain_words_answer() -> None:
