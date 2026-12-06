@@ -81,8 +81,8 @@ _OVERFLOW_ANSWER_HELP = (
 _OVERFLOW_ACK_NOTES = {
     ACK_PASTED_FINDING: (
         "an acknowledgement comment lists this handle on a line copied from the "
-        "review, which reads as the finding itself, so a verdict added to it was "
-        "not counted; give the handle and its verdict a line of their own"
+        "review, which reads as the finding itself, so nothing on that line "
+        "counts as an answer; give the handle and its verdict a line of their own"
     ),
     ACK_WITHOUT_VERDICT: (
         "an acknowledgement comment lists this handle, but on a line with none "

@@ -205,11 +205,13 @@ A finding counts as **answered** when:
   - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  A plain verdict has to start the answer: right after the line's start, the
-  handle, or a separator (a dash, `:`, `;`, `.`, `,`, a bracket). Prose that only
-  contains the words is not an answer, so negated and in-progress lines
-  (`hasn't been fixed in abc1234`, `not yet fixed in …`, `will be fixed in #50`,
-  `this isn't a false positive`) don't count. A plain fix also has to name what
+  A plain verdict has to start the answer: right after the line's first
+  handle, past at most one bracketed aside and one separator (a dash, `:` or
+  `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. Prose that only
+  contains the words is not an answer, wherever its punctuation falls, so
+  negated and in-progress lines (`hasn't been fixed in abc1234`,
+  `Pending: fixed by #50 once it merges`, `no, fixed in abc1234 did not cover
+  this`, `this isn't a false positive`) don't count. A plain fix also has to name what
   fixed it, a commit (with at least one digit) or a `#` PR, so a bare `fixed`
   doesn't count either. Nor does a quoted line (`> …`), or a finding line
   pasted from the review, even with a verdict added to its end: give the
