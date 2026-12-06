@@ -249,7 +249,8 @@ A finding counts as **answered** when:
   has this form, and a failing gate prints the instructions in its log (and
   as an error annotation in GitHub Actions). When an acknowledgement was
   written but not counted, the log also says which finding and why: its line
-  was copied from the review, its line has no verdict, it follows another
+  was copied from the review, its plain fix is followed by a word that makes
+  it read as unfinished, its line has no verdict, it follows another
   handle on its line, it was submitted as a review, or its comment lacks the
   marker.
 

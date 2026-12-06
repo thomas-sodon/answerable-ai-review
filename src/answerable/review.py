@@ -205,30 +205,32 @@ _CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
 _REFERENCE_TAIL_RE = re.compile(r"[`*_]*\]?(?:\([^)\s]*\))?[`*_]*")
 
 
-def _has_verdict(line: str) -> bool:
-    """Whether *line* answers a finding: a remediation tool's verdict phrase, or
-    a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that starts the answer to the
-    line's first handle and isn't asked as a question or put off in its own
-    clause (:data:`_NOT_YET_RE`).  Plain words on a quoted line or
-    on a pasted finding line are the finding being discussed, not an answer."""
-    if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
-        return True
+def _plain_fix_after(line: str) -> str | None:
+    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
+    starts the answer to *line*'s first handle, past the fix's reference; None
+    when the line holds no such fix.  Plain words on a quoted line or on a
+    pasted finding line are the finding being discussed, not an answer."""
     text = line.strip()
     if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
-        return False
+        return None
     handle = _OVERFLOW_ACK_LINE_RE.search(text)
     if handle is None or not _ANSWER_PREFIX_RE.fullmatch(text[:handle.start()]):
-        return False
+        return None
     rest = text[handle.end():]
     start = _ANSWER_START_RE.match(rest)
     verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
     if verdict is None:
-        return False
-    # "Was of-... fixed in 1a2b3c4? No" asks, and "fixed by #50 once it merges"
-    # plans: neither answers.
+        return None
     after = rest[verdict.end():]
     tail = _REFERENCE_TAIL_RE.match(after)
-    after = after[tail.end():] if tail else after
+    return after[tail.end():] if tail else after
+
+
+def _fix_has_landed(after: str) -> bool:
+    """Whether the words *after* a plain fix leave it standing: not asked as a
+    question or put off in its own clause (:data:`_NOT_YET_RE`), nor taken back
+    later in the line (:data:`_TAKEN_BACK_RE`)."""
+    # "fixed by #50 once it merges" plans, "fixed in 1a2b3c4, right?" asks.
     clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
     if _NOT_YET_RE.search(clause) or _TAKEN_BACK_RE.search(after):
         return False
@@ -238,6 +240,16 @@ def _has_verdict(line: str) -> bool:
         following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
         return _PLAN_START_RE.match(following) is None
     return True
+
+
+def _has_verdict(line: str) -> bool:
+    """Whether *line* answers a finding: a remediation tool's verdict phrase, or
+    a fix in plain words that starts the answer to the line's first handle
+    (:func:`_plain_fix_after`) and has landed (:func:`_fix_has_landed`)."""
+    if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+        return True
+    after = _plain_fix_after(line)
+    return after is not None and _fix_has_landed(after)
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,
@@ -263,6 +275,7 @@ ACK_NOT_FIRST = "not-first"  # after another handle on a verdict line; only the 
 ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are read
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
 ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
+ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -552,6 +565,27 @@ def _parse_overflow_ack_pasted(comment_bodies: list[str]) -> set[str]:
             if _OVERFLOW_LINE_RE.match(line.strip()):
                 pasted.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
     return pasted
+
+
+def _parse_overflow_ack_held_back(comment_bodies: list[str]) -> set[str]:
+    """Return the handles a roll-up body answers with a plain fix that a later
+    word makes read as unfinished (a ``?``, *once*, *will*, *didn't*,
+    *pending*, *reverted* ...), so :func:`_parse_overflow_ack` did not count it.
+    Like :func:`_parse_overflow_ack_listed` this exists only so the gate can say
+    why: the line has a verdict, and the word that held it back is the thing
+    to change, not the verdict.
+    """
+    held_back: set[str] = set()
+    for body in comment_bodies:
+        if _OVERFLOW_ACK_SENTINEL not in body:
+            continue
+        for line in body.splitlines():
+            if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+                continue
+            after = _plain_fix_after(line)
+            if after is not None and not _fix_has_landed(after):
+                held_back.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
+    return held_back
 
 
 def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
@@ -2600,9 +2634,11 @@ class PRReviewer:
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
-        Five mistakes are worth naming, because the roll-up gives no feedback
+        Six mistakes are worth naming, because the roll-up gives no feedback
         of its own: the handle sits on a line copied from the review, which
-        reads as the finding itself (:data:`ACK_PASTED_FINDING`); on a roll-up
+        reads as the finding itself (:data:`ACK_PASTED_FINDING`); its plain fix
+        is followed by a word that makes it read as unfinished
+        (:data:`ACK_FIX_HELD_BACK`); on a roll-up
         line that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
         line, where only the first is counted (:data:`ACK_NOT_FIRST`); or the
         roll-up was submitted as a review rather than as a PR comment
@@ -2617,6 +2653,7 @@ class PRReviewer:
         if not unanswered:
             return {}
         pasted = _parse_overflow_ack_pasted(comment_bodies)
+        held_back = _parse_overflow_ack_held_back(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
         not_first = _parse_overflow_ack_trailing(comment_bodies)
         without_marker = _parse_overflow_ack_unmarked(comment_bodies)
@@ -2629,6 +2666,8 @@ class PRReviewer:
             handles = _acking_handles(finding)
             if handles & pasted:
                 notes[finding.fingerprint] = ACK_PASTED_FINDING
+            elif handles & held_back:
+                notes[finding.fingerprint] = ACK_FIX_HELD_BACK
             elif handles & without_verdict:
                 notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
             elif handles & not_first:
