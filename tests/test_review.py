@@ -1293,6 +1293,16 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa - fixed in 1a2b3c4",
     "of-aaaaaaaa fixed in 1a2b3c4",
     "- of-aaaaaaaa — **Fixed in 1a2b3c4**",
+    # Markdown as agents write it.
+    "of-aaaaaaaa — fixed in `8c7464d`",
+    "of-aaaaaaaa — **Fixed** in 8c7464d",
+    "of-aaaaaaaa — fixed in [8c7464d](https://github.com/o/r/commit/8c7464d)",
+    "of-aaaaaaaa — fixed by [#42](https://github.com/o/r/pull/42)",
+    "of-aaaaaaaa -- fixed in 8c7464d",
+    "- `of-aaaaaaaa` — fixed in 8c7464d",
+    "1. **of-aaaaaaaa**: won't fix, the cache is rebuilt on start",
+    "- [x] of-aaaaaaaa — not a bug",
+    "**Re of-aaaaaaaa** (`a.py:3`): fixed in `8c7464d`.",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     """A verdict in plain words answers a finding like the remediation tool's
@@ -1325,6 +1335,11 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — real issue, not a bug in the test but in the parser",
     "- of-aaaaaaaa — checked again; fixed in 1a2b3c4",
     "fixed in 1a2b3c4, see the thread",  # no handle to answer
+    # Questions and doubts that name the handle answer nothing.
+    "Is of-aaaaaaaa a false positive? I doubt it.",
+    "Was of-aaaaaaaa fixed in 1a2b3c4? No, still broken.",
+    "Maybe of-aaaaaaaa not a bug?",
+    "- of-aaaaaaaa — fixed in `1a2b3c4`?",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though

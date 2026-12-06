@@ -205,13 +205,17 @@ A finding counts as **answered** when:
   - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  A plain verdict has to start the answer: right after the line's first
-  handle, past at most one bracketed aside and one separator (a dash, `:` or
-  `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. Prose that only
-  contains the words is not an answer, wherever its punctuation falls, so
-  negated and in-progress lines (`hasn't been fixed in abc1234`,
-  `Pending: fixed by #50 once it merges`, `no, fixed in abc1234 did not cover
-  this`, `this isn't a false positive`) don't count. A plain fix also has to name what
+  A plain verdict has to start the answer: the line opens with the handle
+  (after a list or checkbox marker, `Re` or `Re:`, and markup), and the verdict
+  comes right after it, past at most one bracketed aside and one separator (a
+  dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`.
+  Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
+  PR link. Prose that only contains the words is not an answer, wherever its
+  punctuation falls, so negated and in-progress lines (`hasn't been fixed in
+  abc1234`, `Pending: fixed by #50 once it merges`, `no, fixed in abc1234 did
+  not cover this`, `this isn't a false positive`) don't count, and neither does
+  a question (`Is of-1a2b3c4d a false positive?`, `Was of-1a2b3c4d fixed in
+  abc1234?`). A plain fix also has to name what
   fixed it, a commit (with at least one digit) or a `#` PR, so a bare `fixed`
   doesn't count either. Nor does a quoted line (`> …`), or a finding line
   pasted from the review, even with a verdict added to its end: give the

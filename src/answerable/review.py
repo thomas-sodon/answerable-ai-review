@@ -129,9 +129,23 @@ _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 # handle and the verdict.  A fix must also name what fixed it (a commit with at
 # least one digit, or a #PR), so a bare "fixed" is not one either.
 _PLAIN_VERDICT_RE = re.compile(
-    r"(?:fixed|addressed|resolved)\s+(?:in|by)\s+(?:(?:commit|pr|pull\s+request)\s+)?"
+    # Words may be split by emphasis ("**Fixed** in"), and the reference may be
+    # code or a link ("`8c7464d`", "[8c7464d](https://...)", "[#42](...)").
+    r"(?:fixed|addressed|resolved)[*_]*\s+[*_]*(?:in|by)\s+"
+    r"(?:(?:commit|pr|pull\s+request)\s+)?[`\[*_]*"
     r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)"
-    r"|won['\u2019]?t\s+fix\b|wontfix\b|not\s+a\s+bug\b|(?:a\s+)?false\s+positive\b",
+    r"|won['\u2019]?t[*_]*\s+[*_]*fix\b|wontfix\b"
+    r"|not[*_]*\s+[*_]*a[*_]*\s+[*_]*bug\b"
+    r"|(?:a\s+)?false[*_]*\s+[*_]*positive\b",
+    re.IGNORECASE,
+)
+
+# What may come before a line's first handle for a plain verdict to count: a list
+# or checkbox marker, "Re" or "Re:", and markup.  So a sentence that leads up to
+# the handle ("Is of-1a2b3c4d a false positive?", "Maybe of-1a2b3c4d not a bug")
+# is discussion, not an answer.
+_ANSWER_PREFIX_RE = re.compile(
+    r"\s*(?:[-*+\u2022]|\d+[.)])?\s*(?:\[[ xX]\]\s*)?[*_`]*\s*(?:re\b:?\s*)?[*_`\[]*\s*",
     re.IGNORECASE,
 )
 
@@ -139,29 +153,31 @@ _PLAIN_VERDICT_RE = re.compile(
 # with it ("of-1a2b3c4d, of-5e6f7a8b — fixed in ...": only the first is counted,
 # as with the tool's phrases, and the gate names the others), one bracketed aside
 # ("Re of-1a2b3c4d (`a.py:3`, stale cache): fixed in ..."), one separator (an em
-# or en dash, a spaced hyphen, a colon or a comma), and emphasis markup.
+# or en dash, a spaced hyphen or double hyphen, a colon or a comma), and markup.
 _ANSWER_START_RE = re.compile(
-    r"(?:\s*(?:,|&|\band\b)?\s*of-[0-9a-f]{8})*"
-    r"\s*(?:\([^()]*\)\s*)?(?:[\u2014\u2013:,]|-(?=\s))?\s*[*_]*",
+    r"[`*_\]]*(?:\s*(?:,|&|\band\b)?\s*[`\[]*of-[0-9a-f]{8}[`\]]*)*"
+    r"\s*(?:\([^()]*\)\s*)?(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
 )
 
 
 def _has_verdict(line: str) -> bool:
     """Whether *line* answers a finding: a remediation tool's verdict phrase, or
-    a plain one at the start of the answer to its first handle
-    (:data:`_PLAIN_VERDICT_RE`).  Plain words on a quoted line or on a pasted
-    finding line are the finding being discussed, not an answer to it."""
+    a plain one (:data:`_PLAIN_VERDICT_RE`) that starts the answer to the line's
+    first handle and isn't asked as a question.  Plain words on a quoted line or
+    on a pasted finding line are the finding being discussed, not an answer."""
     if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
         return True
     text = line.strip()
     if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
         return False
     handle = _OVERFLOW_ACK_LINE_RE.search(text)
-    if handle is None:
+    if handle is None or not _ANSWER_PREFIX_RE.fullmatch(text[:handle.start()]):
         return False
     rest = text[handle.end():]
     start = _ANSWER_START_RE.match(rest)
-    return _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0) is not None
+    verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
+    # "Was of-... fixed in 1a2b3c4? No, still broken." asks; it doesn't answer.
+    return verdict is not None and not rest[verdict.end():].lstrip(" `*_)]").startswith("?")
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,
