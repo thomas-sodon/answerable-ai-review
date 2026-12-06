@@ -19,6 +19,7 @@ from answerable.review import (
     _OVERFLOW_SENTINEL_OPEN,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
+    ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     OverflowFinding,
@@ -1288,6 +1289,10 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — wontfix",
     "- of-aaaaaaaa — not a bug: the value is checked above",
     "- of-aaaaaaaa — False positive, the lock is held there",
+    "- of-aaaaaaaa — a false positive: the lock is held there",
+    "- of-aaaaaaaa - fixed in 1a2b3c4",
+    "of-aaaaaaaa fixed in 1a2b3c4",
+    "- of-aaaaaaaa — checked again; fixed in 1a2b3c4",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     """A verdict in plain words answers a finding like the remediation tool's
@@ -1304,6 +1309,15 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — this is not a false positive, working on it",
     "> - of-aaaaaaaa — not a bug",  # someone else's answer, quoted
     "- of-aaaaaaaa **a.py:3** [bug] — Stale cache: a false positive in the lock check",  # the finding, pasted
+    # Negated or in progress in words before the verdict: it has to start the answer.
+    "- of-aaaaaaaa — hasn't been fixed in 1a2b3c4",
+    "- of-aaaaaaaa — has not been fixed by #42",
+    "- of-aaaaaaaa — not yet fixed in 1a2b3c4",
+    "- of-aaaaaaaa — not  fixed in 1a2b3c4",
+    "- of-aaaaaaaa — not\tfixed in 1a2b3c4",
+    "- of-aaaaaaaa — will be fixed in #50",
+    "- of-aaaaaaaa — this isn't a false positive, working on it",
+    "- of-aaaaaaaa — a half-fixed in 1a2b3c4 cache",  # a hyphenated word is no separator
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
@@ -2308,6 +2322,25 @@ def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+def test_find_unreplied_comments_notes_a_verdict_added_to_a_pasted_finding() -> None:
+    """A verdict added to a line copied from the review is not counted (it can't
+    be told from the finding's own text), and the note names that rather than
+    saying the line has no verdict."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — "
+        f"{finding.title} — fixed in 1a2b3c4",
+    ]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert [f.fingerprint for f in report.overflow] == [fp]
+    assert report.overflow_notes == {fp: ACK_PASTED_FINDING}
 
 
 def test_find_unreplied_comments_counts_a_plain_words_answer() -> None:

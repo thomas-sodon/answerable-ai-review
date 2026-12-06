@@ -205,10 +205,15 @@ A finding counts as **answered** when:
   - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  A plain fix has to name what fixed it, a commit (with at least one digit) or
-  a `#` PR, so an in-progress line (`will be fixed soon`, a bare `fixed`) is not
-  an answer; neither is a negated verdict (`not fixed in abc1234`), a quoted
-  line (`> …`), or a finding line pasted from the review. It has to be a
+  A plain verdict has to start the answer: right after the line's start, the
+  handle, or a separator (a dash, `:`, `;`, `.`, `,`, a bracket). Prose that only
+  contains the words is not an answer, so negated and in-progress lines
+  (`hasn't been fixed in abc1234`, `not yet fixed in …`, `will be fixed in #50`,
+  `this isn't a false positive`) don't count. A plain fix also has to name what
+  fixed it, a commit (with at least one digit) or a `#` PR, so a bare `fixed`
+  doesn't count either. Nor does a quoted line (`> …`), or a finding line
+  pasted from the review, even with a verdict added to its end: give the
+  handle and its verdict a line of their own. It has to be a
   conversation comment, not a review; the verdict has to be on the handle's
   line; and
   each finding needs a line of its own, since only the first handle on a line
@@ -217,8 +222,9 @@ A finding counts as **answered** when:
   has this form, and a failing gate prints the instructions in its log (and
   as an error annotation in GitHub Actions). When an acknowledgement was
   written but not counted, the log also says which finding and why: its line
-  has no verdict phrase, it follows another handle on its line, it was
-  submitted as a review, or its comment lacks the marker.
+  was copied from the review, its line has no verdict, it follows another
+  handle on its line, it was submitted as a review, or its comment lacks the
+  marker.
 
 ## Configuration
 
