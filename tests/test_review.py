@@ -1340,6 +1340,12 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "Was of-aaaaaaaa fixed in 1a2b3c4? No, still broken.",
     "Maybe of-aaaaaaaa not a bug?",
     "- of-aaaaaaaa — fixed in `1a2b3c4`?",
+    # A to-do, a plan or a retraction after the verdict answers nothing.
+    "- [ ] of-aaaaaaaa — fixed in 1a2b3c4",
+    "- of-aaaaaaaa — fixed by #50 once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, reverted since",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, right?",
+    "- of-aaaaaaaa — won't fix yet, revisit later",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
