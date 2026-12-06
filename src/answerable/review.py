@@ -117,6 +117,37 @@ _OVERFLOW_LEGACY_HEADER = "**Additional findings** (could not be placed inline):
 # Part of the same wire contract: downstream consumers match it verbatim.
 _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 
+# A verdict in plain words, as a person or an agent answers a finding without
+# knowing the remediation tool's phrases: "fixed in 1a2b3c4", "addressed by #42",
+# "won't fix", "not a bug", "false positive".  Counted on a roll-up line just
+# like :data:`_ALL_COMMENT_TERMINAL_MARKERS`.  A fix must name what fixed it (a
+# commit with at least one digit, or a #PR), so "will be fixed" or "fixed soon"
+# on an in-progress line is not an answer; a negated verdict ("not fixed in
+# 1a2b3c4", "this is not a false positive") is not one either.
+_PLAIN_VERDICT_RE = re.compile(
+    r"(?<!\bnot )(?<!n't )(?<!\bnever )\b(?:fixed|addressed|resolved)\s+(?:in|by)\s+"
+    r"(?:(?:commit|pr|pull request)\s+)?"
+    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)"
+    r"|\bwon['\u2019]?t\s+fix\b|\bwontfix\b"
+    r"|(?<!\bnot )\bnot\s+a\s+bug\b"
+    r"|(?<!\bnot a )(?<!\bnot )\bfalse\s+positive\b",
+    re.IGNORECASE,
+)
+
+
+def _has_verdict(line: str) -> bool:
+    """Whether *line* answers a finding: a remediation tool's verdict phrase, or
+    one in plain words (:data:`_PLAIN_VERDICT_RE`).  Plain words on a quoted line
+    or on a pasted finding line are the finding being discussed ("... a false
+    positive in the parser"), not an answer to it."""
+    if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+        return True
+    text = line.strip()
+    if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
+        return False
+    return _PLAIN_VERDICT_RE.search(text) is not None
+
+
 # Printed under the overflow list.  These findings have no thread to reply on,
 # and nothing else on the PR says that an answer has a set form.  Outside the
 # sentinel pair, so it is not part of the block consumers parse.  It must never
@@ -369,8 +400,9 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     """Return the ``of-<hash>`` handles marked terminal on the roll-up comment.
 
     Scans *comment_bodies* for the one(s) carrying :data:`_OVERFLOW_ACK_SENTINEL`
-    and collects an ``of-<hash>`` handle only from a line that *also* carries one
-    of :data:`_ALL_COMMENT_TERMINAL_MARKERS` — a fingerprint whose overflow
+    and collects an ``of-<hash>`` handle only from a line that *also* carries a
+    verdict (:func:`_has_verdict`: one of :data:`_ALL_COMMENT_TERMINAL_MARKERS`,
+    or a plain one such as "fixed in 1a2b3c4") — a fingerprint whose overflow
     finding has an answering verdict.  A handle that merely co-occurs with the
     sentinel (an in-progress line, a quoted finding, or prose) is *not* treated
     as answered, so the reply-coverage gate cannot pass an overflow finding that
@@ -381,7 +413,7 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
         if _OVERFLOW_ACK_SENTINEL not in body:
             continue
         for line in body.splitlines():
-            if not any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if not _has_verdict(line):
                 continue
             # Collect only the FIRST handle on the line — the one the roll-up keyed
             # the verdict to.  Collecting every handle would also ack a handle
@@ -424,7 +456,7 @@ def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
         if _OVERFLOW_ACK_SENTINEL not in body:
             continue
         for line in body.splitlines():
-            if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if _has_verdict(line):
                 trailing.update(_OVERFLOW_ACK_LINE_RE.findall(line)[1:])
     return trailing
 
@@ -450,7 +482,7 @@ def _parse_overflow_ack_unmarked(comment_bodies: list[str]) -> set[str]:
             text = line.strip()
             if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
                 continue
-            if any(marker in text for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if _has_verdict(text):
                 unmarked.update(_OVERFLOW_ACK_LINE_RE.findall(text)[:1])
     return unmarked
 

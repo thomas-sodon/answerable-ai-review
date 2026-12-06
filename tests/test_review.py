@@ -1261,8 +1261,8 @@ def test_parse_overflow_ack_trailing_is_every_handle_after_the_first_on_a_verdic
         "- of-dddddddd, of-eeeeeeee — Fixed in 1a2b3c4\n"
     )
 
-    assert _parse_overflow_ack([body]) == {"of-aaaaaaaa"}
-    assert _parse_overflow_ack_trailing([body]) == {"of-bbbbbbbb", "of-cccccccc"}
+    assert _parse_overflow_ack([body]) == {"of-aaaaaaaa", "of-dddddddd"}
+    assert _parse_overflow_ack_trailing([body]) == {"of-bbbbbbbb", "of-cccccccc", "of-eeeeeeee"}
     assert _parse_overflow_ack_trailing(["of-aaaaaaaa, of-bbbbbbbb — Fixed automatically"]) == set()
 
 
@@ -1276,6 +1276,39 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
         "- of-ffffffff **a.py:3** [bug] — Stale TODO: says it is Tracked in #12",
         f"{_OVERFLOW_ACK_SENTINEL}\n- of-dddddddd — Fixed automatically",
     ]) == {"of-aaaaaaaa"}
+
+
+@pytest.mark.parametrize("line", [
+    "of-aaaaaaaa — fixed in 8c7464d.",
+    "Re of-aaaaaaaa (a.py:3, stale cache): Fixed in commit 1a2b3c4d5e6f",
+    "- of-aaaaaaaa: addressed by #42",
+    "- of-aaaaaaaa — resolved in PR #7",
+    "- of-aaaaaaaa — won't fix: the cache is rebuilt on every start",
+    "- of-aaaaaaaa — won\u2019t fix",
+    "- of-aaaaaaaa — wontfix",
+    "- of-aaaaaaaa — not a bug: the value is checked above",
+    "- of-aaaaaaaa — False positive, the lock is held there",
+])
+def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
+    """A verdict in plain words answers a finding like the remediation tool's
+    phrases do, still keyed to the first handle on its line."""
+    assert _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"]) == {"of-aaaaaaaa"}
+
+
+@pytest.mark.parametrize("line", [
+    "- of-aaaaaaaa — will be fixed soon",
+    "- of-aaaaaaaa — fixed",  # what fixed it is the answer: a commit or a PR
+    "- of-aaaaaaaa — not fixed in 1a2b3c4 yet",
+    "- of-aaaaaaaa — never fixed by #42, reopening",
+    "- of-aaaaaaaa — fixed in decaded",  # a word, not a commit
+    "- of-aaaaaaaa — this is not a false positive, working on it",
+    "> - of-aaaaaaaa — not a bug",  # someone else's answer, quoted
+    "- of-aaaaaaaa **a.py:3** [bug] — Stale cache: a false positive in the lock check",  # the finding, pasted
+])
+def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
+    """In-progress, negated, quoted and pasted lines answer nothing, though
+    they hold the words of a verdict."""
+    assert _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"]) == set()
 
 
 def test_parse_overflow_ack_empty() -> None:
@@ -2261,20 +2294,39 @@ def _overflow_host(reviewer_host: MagicMock, reviewer: PRReviewer) -> ReviewFind
 
 
 def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
-    """An acknowledgement in plain words ("Fixed in <commit>") is not counted —
-    its line carries none of the verdict phrases — and the report says so, so
-    the gate can tell its author instead of failing without a reason."""
+    """A handle listed with no verdict on its line ("looking into it") is not
+    counted, and the report says so, so the gate can tell its author instead of
+    failing without a reason."""
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
     host.get_pr_comment_bodies.return_value = [
-        f"{_OVERFLOW_ACK_SENTINEL}\nAnswers:\n\n- {fp} — Fixed in d71aaa8: short rows are indexed now.",
+        f"{_OVERFLOW_ACK_SENTINEL}\nAnswers:\n\n- {fp} — looking into it, a fix will follow.",
     ]
 
     report = reviewer.find_unreplied_comments(3)
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+def test_find_unreplied_comments_counts_a_plain_words_answer() -> None:
+    """An answer written as a person or an agent writes one, without the
+    remediation tool's phrases, answers the finding: here, word for word, the
+    reply that first went uncounted on a real PR."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    fp = _overflow_fingerprint(_overflow_host(host, reviewer))
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\nRe {fp} (`strutcut/template.py:606`, a new take keeps the previous "
+        "take's `room_drift`): fixed in 8c7464d. `finish` now sets `record.room_drift = None` before "
+        "the room check.",
+    ]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert report.overflow == []
+    assert report.overflow_notes == {}
 
 
 @pytest.mark.parametrize("verdict", ["Fixed automatically in d71aaa8", "Fixed in d71aaa8: short rows are indexed now."])
