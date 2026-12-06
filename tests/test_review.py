@@ -1409,6 +1409,10 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #50 — merging soon",
     "- of-aaaaaaaa — fixed by #50: expected to land once CI passes",
     "- of-aaaaaaaa — fixed by #50. Should be released eventually",
+    "- of-aaaaaaaa — fixed by #50, to be merged",
+    "- of-aaaaaaaa — fixed by #50 to be merged",
+    "- of-aaaaaaaa — fixed by #50 (to be merged)",
+    "- of-aaaaaaaa — fixed by #50, yet to be released",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
@@ -2484,6 +2488,26 @@ def test_find_unreplied_comments_notes_the_answer_under_a_pasted_finding() -> No
         f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — looking into it",
     ]
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+def test_find_unreplied_comments_notes_an_answer_elsewhere_under_a_pasted_finding() -> None:
+    """A finding pasted in the roll-up comment and answered in a review, or in a
+    comment without the marker: the note says where the answer went, not that
+    the pasted line holds no answer."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    pasted = f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
+
+    host.get_pr_comment_bodies.return_value = [pasted, f"- {fp} — fixed in 1a2b3c4"]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_MARKER}
+
+    host.get_pr_comment_bodies.return_value = [pasted]
+    host.get_pr_review_bodies.return_value = [
+        *host.get_pr_review_bodies.return_value, f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — fixed in 1a2b3c4",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_IN_REVIEW}
 
 
 @pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", " and ", ", ", "a"])

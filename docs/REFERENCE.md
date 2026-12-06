@@ -233,14 +233,14 @@ A finding counts as **answered** when:
   separator comes straight after the fix, the next clause's first words count
   as its own, past any bracket or quote: `fixed by #50 — once it merges` and
   `fixed in abc1234 - will land with the release` don't count. Nor does that
-  clause count with a `?`, *soon*, *eventually*, *awaiting*, *waiting*, *to be
-  merged* (or *landed*, *released* ...) or a condition on the fix landing
-  anywhere in it: `fixed by #50 — to be merged after review`. A fix taken
+  clause count with a `?`, *soon*, *eventually*, *awaiting*, *waiting* or a
+  condition on the fix landing anywhere in it: `fixed by #50 — merging soon`. A fix taken
   back, falling short or not landed anywhere later in the line doesn't count
   either, whatever the punctuation: any negation (*not*, a word ending in
   *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
   *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
-  *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*
+  *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
+  be merged* (or *landed*, *released*, *reviewed* ...)
   (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as
