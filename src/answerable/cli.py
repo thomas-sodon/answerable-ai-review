@@ -57,6 +57,7 @@ from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
+    ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     PRReviewer,
@@ -78,6 +79,11 @@ _OVERFLOW_ANSWER_HELP = (
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
+    ACK_PASTED_FINDING: (
+        "an acknowledgement comment lists this handle on a line copied from the "
+        "review, which reads as the finding itself, so a verdict added to it was "
+        "not counted; give the handle and its verdict a line of their own"
+    ),
     ACK_WITHOUT_VERDICT: (
         "an acknowledgement comment lists this handle, but on a line with none "
         "of the verdict phrases, so it was not counted"

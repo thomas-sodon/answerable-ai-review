@@ -120,17 +120,21 @@ _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 # A verdict in plain words, as a person or an agent answers a finding without
 # knowing the remediation tool's phrases: "fixed in 1a2b3c4", "addressed by #42",
 # "won't fix", "not a bug", "false positive".  Counted on a roll-up line just
-# like :data:`_ALL_COMMENT_TERMINAL_MARKERS`.  A fix must name what fixed it (a
-# commit with at least one digit, or a #PR), so "will be fixed" or "fixed soon"
-# on an in-progress line is not an answer; a negated verdict ("not fixed in
-# 1a2b3c4", "this is not a false positive") is not one either.
+# like :data:`_ALL_COMMENT_TERMINAL_MARKERS`.  It has to start the answer: right
+# after the line's start, the handle, or a separator (an em or en dash, `` - ``,
+# ``:``, ``;``, ``.``, ``,``, a bracket).  Prose that merely contains the words is
+# not an answer, so no list of negations is needed: "hasn't been fixed in
+# 1a2b3c4", "not yet fixed in …", "will be fixed in #50" and "this isn't a false
+# positive" all fail on the words before the verdict.  A fix must also name what
+# fixed it (a commit with at least one digit, or a #PR), so a bare "fixed" is not
+# one either.
 _PLAIN_VERDICT_RE = re.compile(
-    r"(?<!\bnot )(?<!n't )(?<!\bnever )\b(?:fixed|addressed|resolved)\s+(?:in|by)\s+"
-    r"(?:(?:commit|pr|pull request)\s+)?"
+    r"(?:^|of-[0-9a-f]{8}|[\u2014\u2013:;.,()\[\]]|(?<=\s)-)\s*"
+    r"(?:"
+    r"(?:fixed|addressed|resolved)\s+(?:in|by)\s+(?:(?:commit|pr|pull\s+request)\s+)?"
     r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)"
-    r"|\bwon['\u2019]?t\s+fix\b|\bwontfix\b"
-    r"|(?<!\bnot )\bnot\s+a\s+bug\b"
-    r"|(?<!\bnot a )(?<!\bnot )\bfalse\s+positive\b",
+    r"|won['\u2019]?t\s+fix\b|wontfix\b|not\s+a\s+bug\b|(?:a\s+)?false\s+positive\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -170,6 +174,7 @@ ACK_WITHOUT_VERDICT = "without-verdict"  # listed on a roll-up line with no verd
 ACK_NOT_FIRST = "not-first"  # after another handle on a verdict line; only the first counts
 ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are read
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
+ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -440,6 +445,25 @@ def _parse_overflow_ack_listed(bodies: list[str]) -> set[str]:
         for line in body.splitlines():
             listed.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
     return listed
+
+
+def _parse_overflow_ack_pasted(comment_bodies: list[str]) -> set[str]:
+    """Return the handles a roll-up body lists on a line copied from the review.
+
+    A line that matches the rendered finding shape is the finding itself, so a
+    plain verdict added to its end ("- of-aaaaaaaa **a.py:3** [bug] — Stale
+    cache — fixed in 1a2b3c4") cannot be told from the finding's own text and is
+    not counted.  Like :func:`_parse_overflow_ack_listed` this exists only so the
+    gate can say why: the verdict needs a line of its own.
+    """
+    pasted: set[str] = set()
+    for body in comment_bodies:
+        if _OVERFLOW_ACK_SENTINEL not in body:
+            continue
+        for line in body.splitlines():
+            if _OVERFLOW_LINE_RE.match(line.strip()):
+                pasted.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
+    return pasted
 
 
 def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
@@ -2488,9 +2512,10 @@ class PRReviewer:
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
-        Four mistakes are worth naming, because the roll-up gives no feedback
-        of its own: the handle sits on a roll-up line that has no verdict phrase
-        (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
+        Five mistakes are worth naming, because the roll-up gives no feedback
+        of its own: the handle sits on a line copied from the review, which
+        reads as the finding itself (:data:`ACK_PASTED_FINDING`); on a roll-up
+        line that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
         line, where only the first is counted (:data:`ACK_NOT_FIRST`); or the
         roll-up was submitted as a review rather than as a PR comment
         (:data:`ACK_IN_REVIEW`) — a review re-runs the gate, so it is a natural
@@ -2503,6 +2528,7 @@ class PRReviewer:
         """
         if not unanswered:
             return {}
+        pasted = _parse_overflow_ack_pasted(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
         not_first = _parse_overflow_ack_trailing(comment_bodies)
         without_marker = _parse_overflow_ack_unmarked(comment_bodies)
@@ -2513,7 +2539,9 @@ class PRReviewer:
         notes: dict[str, str] = {}
         for finding in unanswered:
             handles = _acking_handles(finding)
-            if handles & without_verdict:
+            if handles & pasted:
+                notes[finding.fingerprint] = ACK_PASTED_FINDING
+            elif handles & without_verdict:
                 notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
             elif handles & not_first:
                 notes[finding.fingerprint] = ACK_NOT_FIRST
