@@ -198,7 +198,8 @@ _PLAN_LATER_RE = re.compile(
 # 1a2b3c4 — reverted in 9f8e7d6", "fixed by #50 - not merged", "fixed in 1a2b3c4:
 # still broken", "fixed in 1a2b3c4 did not cover this path", "fixed by #50, but
 # it couldn't be merged", "fixed by #50. Pending review", "fixed by #50, to be
-# merged".  Any negation counts
+# merged", "fixed by #42 in the next release", "fixed by #42 — needs review",
+# "fixed in 1a2b3c4 (todo: push)".  Any negation counts
 # (*not*, a word ending in *n't*, *never*, *cannot*): listing negated verbs one
 # by one always leaves one out.  (The other plan words above are read in the
 # fix's own clause only: an explanation often holds "once" or "later" without
@@ -209,7 +210,10 @@ _TAKEN_BACK_RE = re.compile(
     r"\b\w+n['\u2019]t\b|\b(?:not|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
     r"|(?:did|does|do|is|was|are|were|wo|ca|could|would|should|had|has|have)nt"
     r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd"
-    r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved))\b",
+    r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved)"
+    r"|todo|to-do|planned|draft|untested|hopefully|maybe|tomorrow"
+    r"|next\s+(?:release|version|week|sprint|deploy\w*|pr|commit|push)"
+    r"|needs?\s+(?:a\s+|to\s+be\s+)?(?:review\w*|test\w*|merg\w*|approv\w*|deploy\w*|releas\w*|push\w*|land\w*))\b",
     re.IGNORECASE,
 )
 
@@ -232,7 +236,9 @@ _CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
 
 # The rest of a code span or link that holds the fix's reference
 # ("`8c7464d`", "[8c7464d](https://.../commit/8c7464d?diff=split)"): not prose.
-_REFERENCE_TAIL_RE = re.compile(r"[`*_]*\]?(?:\([^)\s]*\))?[`*_]*")
+# A parenthesis counts only after a link's "]": "fixed in 1a2b3c4(reverted)" is
+# a note on the fix, read like any other.
+_REFERENCE_TAIL_RE = re.compile(r"[`*_]*(?:\](?:\([^)\s]*\))?)?[`*_]*")
 
 
 def _plain_fix_after(line: str) -> str | None:
