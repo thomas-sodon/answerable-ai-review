@@ -1302,7 +1302,7 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- [x] of-aaaaaaaa — fixed in 8c7464d",
     # An explanation after the fix's own clause may say anything.
     "- of-aaaaaaaa — fixed in 1a2b3c4: the cache is now built once at startup",
-    "- of-aaaaaaaa — fixed in 1a2b3c4. It was reverted upstream, so we patch it here.",
+    "- of-aaaaaaaa — fixed in 1a2b3c4. The cache is rebuilt later, on first use.",
     "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
@@ -1350,6 +1350,16 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — won't fix: the cache is rebuilt on every start",
     "- of-aaaaaaaa — not a bug-free path; investigating",
     "- of-aaaaaaaa — false positive rate went up after this change",
+    # A negation in an aside that runs into the fix: the aside is a label only
+    # when a separator follows it.
+    "- of-aaaaaaaa (not yet) fixed in 1a2b3c4",
+    "- of-aaaaaaaa (won't be) fixed by #42",
+    "- of-aaaaaaaa (not) fixed by #42",
+    # Taken back later in the line, whatever the punctuation.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — reverted in 9f8e7d6",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: reverted",
+    "- of-aaaaaaaa — fixed by #50 - not merged yet",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: still broken on Windows",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
