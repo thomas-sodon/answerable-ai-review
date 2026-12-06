@@ -172,13 +172,27 @@ _NOT_YET_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Words anywhere after a fix that take it back, read to the end of the line
-# whatever the punctuation: "fixed in 1a2b3c4 — reverted in 9f8e7d6", "fixed by
-# #50 - not merged", "fixed in 1a2b3c4: still broken".  (The plan words above
+# Words anywhere after a fix that take it back, say it falls short or say it
+# hasn't landed, read to the end of the line whatever the punctuation: "fixed in
+# 1a2b3c4 — reverted in 9f8e7d6", "fixed by #50 - not merged", "fixed in 1a2b3c4:
+# still broken", "fixed in 1a2b3c4 did not cover this path", "fixed in 1a2b3c4:
+# not yet pushed", "fixed by #50. Pending review".  (The other plan words above
 # are read in the fix's own clause only: an explanation often holds "once" or
-# "later" without putting the fix off.)
+# "later" without putting the fix off.)  An explanation that happens to hold one
+# of these reads as no answer: the safe side for a gate.
 _TAKEN_BACK_RE = re.compile(
-    r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails))\b",
+    r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails)"
+    r"|(?:did|does|do)(?:n['\u2019]?t|\s+not)|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?)"
+    r"|incomplete|partial(?:ly)?|pending|wip|tbd)\b",
+    re.IGNORECASE,
+)
+
+# A plan that starts the clause after a separator straight after the fix, when
+# the fix's own clause is empty: "fixed by #50 — once it merges", "fixed in
+# 1a2b3c4 - will land with the release".  Only its first words are read, as an
+# explanation may hold "once" later on; a question mark anywhere in it counts.
+_PLAN_START_RE = re.compile(
+    r"[\s*_`]*(?:once|yet|later|until|soon|eventually|will|awaiting|waiting|after)\b|[^?]*\?",
     re.IGNORECASE,
 )
 
@@ -214,8 +228,15 @@ def _has_verdict(line: str) -> bool:
     after = rest[verdict.end():]
     tail = _REFERENCE_TAIL_RE.match(after)
     after = after[tail.end():] if tail else after
-    clause = _CLAUSE_END_RE.split(after, maxsplit=1)[0]
-    return _NOT_YET_RE.search(clause) is None and _TAKEN_BACK_RE.search(after) is None
+    clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
+    if _NOT_YET_RE.search(clause) or _TAKEN_BACK_RE.search(after):
+        return False
+    if not clause.strip(" *_`") and others:
+        # Nothing between the fix and a separator: the next clause says how the
+        # fix stands ("fixed by #50 — once it merges").
+        following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
+        return _PLAN_START_RE.match(following) is None
+    return True
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,
