@@ -1303,6 +1303,7 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     # An explanation after the fix's own clause may say anything.
     "- of-aaaaaaaa — fixed in 1a2b3c4: the cache is now built once at startup",
     "- of-aaaaaaaa — fixed in 1a2b3c4. The cache is rebuilt later, on first use.",
+    "- of-aaaaaaaa — fixed by #50 — the lock is taken once per request",
     "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
@@ -1360,6 +1361,19 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed in 1a2b3c4: reverted",
     "- of-aaaaaaaa — fixed by #50 - not merged yet",
     "- of-aaaaaaaa — fixed in 1a2b3c4: still broken on Windows",
+    # Falls short, in words after the reference.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 did not cover this path",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 doesn't fix it",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 doesn\u2019t fix it",
+    "- of-aaaaaaaa — fixed by #42, partially",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 but not enough",
+    # Not landed yet, after a separator straight after the reference.
+    "- of-aaaaaaaa — fixed by #50 — once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: not yet pushed",
+    "- of-aaaaaaaa — fixed by #50. Pending review",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 - WIP",
+    "- of-aaaaaaaa — fixed by #50 - will land with the release",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: does that cover it?",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
