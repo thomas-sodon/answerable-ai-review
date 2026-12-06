@@ -163,13 +163,18 @@ _ANSWER_START_RE = re.compile(
 
 # Words in a fix's own clause that make it a plan or a question: "fixed by #50
 # once it merges", "fixed by #50, will land with the release", "fixed in
-# 1a2b3c4 locally", "fixed in 1a2b3c4, right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
+# 1a2b3c4 locally", "fixed by #50 after it merges", "fixed by #50 if CI passes",
+# "fixed in 1a2b3c4, right?".  A condition counts only when it names the fix
+# landing (it, CI, review, merge ...): "fixed by #42 after the refactor" is an
+# answer.  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
 # explanation after it ("fixed in 1a2b3c4: the cache is now built once") doesn't
 # count against the answer.  Plain English can't be read in full: this catches
 # the common forms, and a note that isn't an answer yet is safest written
 # without the fix words at all.
 _NOT_YET_RE = re.compile(
-    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b",
+    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b"
+    r"|\b(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b",
     re.IGNORECASE,
 )
 
@@ -184,7 +189,7 @@ _NOT_YET_RE = re.compile(
 _TAKEN_BACK_RE = re.compile(
     r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails)"
     r"|(?:did|does|do)(?:n['\u2019]?t|\s+not)|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?|pushed|landed|released)"
-    r"|incomplete|partial(?:ly)?|pending|wip|tbd|unpushed)\b",
+    r"|ha(?:s|ve)(?:n['\u2019]?t|\s+not)|incomplete|partial(?:ly)?|pending|wip|tbd|unpushed)\b",
     re.IGNORECASE,
 )
 
@@ -193,7 +198,9 @@ _TAKEN_BACK_RE = re.compile(
 # 1a2b3c4 - will land with the release".  Only its first words are read, as an
 # explanation may hold "once" later on; a question mark anywhere in it counts.
 _PLAN_START_RE = re.compile(
-    r"[\s*_`]*(?:once|yet|later|until|soon|eventually|will|awaiting|waiting|after)\b|[^?]*\?",
+    r"[\s*_`]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting)\b"
+    r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)|[^?]*\?",
     re.IGNORECASE,
 )
 

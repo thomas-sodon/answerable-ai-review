@@ -1305,6 +1305,10 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — fixed in 1a2b3c4: the cache is now built once at startup",
     "- of-aaaaaaaa — fixed in 1a2b3c4. The cache is rebuilt later, on first use.",
     "- of-aaaaaaaa — fixed by #50 — the lock is taken once per request",
+    # A condition that doesn't name the fix landing is an explanation.
+    "- of-aaaaaaaa — fixed by #42 after the refactor",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — after the refactor the cache is built once",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 when parsing short rows",
     "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
@@ -1382,6 +1386,14 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed in 1a2b3c4 locally, will push after review",
     "- of-aaaaaaaa — fixed in 1a2b3c4, waiting on CI",
     "- of-aaaaaaaa — fixed in 1a2b3c4: not pushed",
+    # Conditional on the fix landing, whatever the punctuation.
+    "- of-aaaaaaaa — fixed by #50 after it merges",
+    "- of-aaaaaaaa — fixed by #50 when it merges",
+    "- of-aaaaaaaa — fixed by #50 if CI passes",
+    "- of-aaaaaaaa — fixed by #50 as soon as review is done",
+    "- of-aaaaaaaa — fixed by #50 — after it merges",
+    "- of-aaaaaaaa — fixed by #50, hasn't merged",
+    "- of-aaaaaaaa — fixed by #50, has not landed",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
