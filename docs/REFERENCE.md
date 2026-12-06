@@ -215,7 +215,11 @@ A finding counts as **answered** when:
   abc1234`, `Pending: fixed by #50 once it merges`, `no, fixed in abc1234 did
   not cover this`, `this isn't a false positive`) don't count, and neither does
   a question (`Is of-1a2b3c4d a false positive?`, `Was of-1a2b3c4d fixed in
-  abc1234?`). A plain fix also has to name what
+  abc1234?`), an unticked to-do (`- [ ] of-1a2b3c4d — fixed in abc1234`), or a
+  verdict followed by a plan or a retraction (a `?`, or *once*, *pending*,
+  *yet*, *later*, *until*, *soon*, *eventually*, *TBD*, *WIP*, *reverted*,
+  *undone*). That list catches the common forms, not every sentence: a note
+  that isn't an answer yet is safest written without the verdict words. A plain fix also has to name what
   fixed it, a commit (with at least one digit) or a `#` PR, so a bare `fixed`
   doesn't count either. Nor does a quoted line (`> …`), or a finding line
   pasted from the review, even with a verdict added to its end: give the
