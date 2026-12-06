@@ -217,11 +217,13 @@ _TAKEN_BACK_RE = re.compile(
 # the fix's own clause is empty: "fixed by #50 — once it merges", "fixed in
 # 1a2b3c4 - will land with the release", "fixed by #50 — (once it merges)".  Only
 # its first words are read, past markup, brackets and quotes, as an explanation
-# may hold "once" later on; a question mark anywhere in it counts.
+# may hold "once" later on.  (A question mark anywhere in it counts too, checked
+# apart: a catch-all branch here would rescan the clause for every character of
+# leading padding it gives back.)
 _PLAN_START_RE = re.compile(
     r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting)\b"
     r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
-    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)|[^?]*\?",
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)",
     re.IGNORECASE,
 )
 
@@ -266,7 +268,11 @@ def _fix_has_landed(after: str) -> bool:
         # Nothing between the fix and a separator: the next clause says how the
         # fix stands ("fixed by #50 — once it merges").
         following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
-        return _PLAN_START_RE.match(following) is None and _PLAN_LATER_RE.search(following) is None
+        return (
+            "?" not in following
+            and _PLAN_START_RE.match(following) is None
+            and _PLAN_LATER_RE.search(following) is None
+        )
     return True
 
 
