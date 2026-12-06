@@ -1310,6 +1310,8 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — fixed by #42 after the refactor",
     "- of-aaaaaaaa — fixed in 1a2b3c4 — after the refactor the cache is built once",
     "- of-aaaaaaaa — fixed in 1a2b3c4 when parsing short rows",
+    # Words ending in "nt" are no negation.
+    "- of-aaaaaaaa — fixed in 1a2b3c4, the present cache is different",
     "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
@@ -1392,6 +1394,14 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #50; it won't merge",
     "- of-aaaaaaaa — fixed by #50 — never merged",
     "- of-aaaaaaaa — fixed by #50, which is not merged",
+    "- of-aaaaaaaa — fixed by #50, but it couldn't be merged",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, which wouldn't build",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, shouldnt have closed it",
+    "- of-aaaaaaaa — fixed by #50 — (once it merges)",
+    "- of-aaaaaaaa — fixed by #50 — (after it merges)",
+    "- of-aaaaaaaa — fixed by #50 — [will land with the release]",
+    '- of-aaaaaaaa — fixed by #50 — "once merged"',
+    "- of-aaaaaaaa — fixed by #50 — \u201conce merged\u201d",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
@@ -2469,7 +2479,7 @@ def test_find_unreplied_comments_notes_the_answer_under_a_pasted_finding() -> No
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_VERDICT}
 
 
-@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", " and ", ", "])
+@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", " and ", ", ", "a"])
 def test_parse_overflow_ack_long_runs_stay_fast(pad: str) -> None:
     """A long run of spaces or markup around a handle can't make the answer
     regexes backtrack for hours: each line is read in about linear time."""
