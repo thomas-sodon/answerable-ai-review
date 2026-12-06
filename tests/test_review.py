@@ -1295,6 +1295,9 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "of-aaaaaaaa -- fixed in 8c7464d",
     "- `of-aaaaaaaa` — fixed in 8c7464d",
     "**Re of-aaaaaaaa** (`a.py:3`): fixed in `8c7464d`.",
+    "Re of-aaaaaaaa (`finish()` keeps the previous take's state): fixed in 8c7464d.",
+    "Re of-aaaaaaaa (record.reset() is skipped (on resume)): fixed in 8c7464d",
+    "Re of-aaaaaaaa (`a)` in a code span): fixed in 8c7464d",
     "1. **of-aaaaaaaa**: fixed by #42, the cache is rebuilt on start",
     "- [x] of-aaaaaaaa — fixed in 8c7464d",
     # An explanation after the fix's own clause may say anything.

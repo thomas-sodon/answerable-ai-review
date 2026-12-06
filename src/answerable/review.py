@@ -149,11 +149,12 @@ _ANSWER_PREFIX_RE = re.compile(
 # What may sit between a handle and the start of its answer: more handles listed
 # with it ("of-1a2b3c4d, of-5e6f7a8b — fixed in ...": only the first is counted,
 # as with the tool's phrases, and the gate names the others), one bracketed aside
-# ("Re of-1a2b3c4d (`a.py:3`, stale cache): fixed in ..."), one separator (an em
+# ("Re of-1a2b3c4d (`a.py:3`, stale cache): fixed in ...", which may hold code
+# spans and one level of brackets: "(`finish()` keeps the old state)"), one separator (an em
 # or en dash, a spaced hyphen or double hyphen, a colon or a comma), and markup.
 _ANSWER_START_RE = re.compile(
     r"[`*_\]]*(?:\s*(?:,|&|\band\b)?\s*[`\[]*of-[0-9a-f]{8}[`\]]*)*"
-    r"\s*(?:\([^()]*\)\s*)?(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
+    r"\s*(?:\((?:[^()`]|`[^`]*`|\([^()]*\))*\)\s*)?(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
 )
 
 
