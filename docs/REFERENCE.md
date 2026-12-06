@@ -190,19 +190,27 @@ A finding counts as **answered** when:
   own *"Resolved automatically"* reply (someone unresolved it without saying
   why);
 - *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
-  lists its `of-<hash>` handle on a line together with one of these verdict
-  phrases: `Could not prove this defect`, `Could not prove this bug`,
-  `Fixed automatically`, `Fixed locally with implementation-plan context.`,
-  `Tracked in #`, `Declined with implementation-plan context.`,
+  lists its `of-<hash>` handle on a line together with a verdict. That is
+  either plain words, as anyone answers a finding (`fixed in <commit>`,
+  `fixed by #<PR>`, `addressed in …`, `resolved in …`, `won't fix`,
+  `not a bug`, `false positive`, in any case), or one of the phrases a
+  comment-remediation tool posts: `Could not prove this defect`,
+  `Could not prove this bug`, `Fixed automatically`,
+  `Fixed locally with implementation-plan context.`, `Tracked in #`,
+  `Declined with implementation-plan context.`,
   `Answered with implementation-plan context.` For example:
 
   ```markdown
   <!-- answerable:overflow-ack -->
-  - of-1a2b3c4d — Fixed automatically in abc1234
+  - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  It has to be a conversation comment, not a review; the phrase has to be on
-  the handle's line (`of-1a2b3c4d — Fixed in abc1234` is not counted); and
+  A plain fix has to name what fixed it, a commit (with at least one digit) or
+  a `#` PR, so an in-progress line (`will be fixed soon`, a bare `fixed`) is not
+  an answer; neither is a negated verdict (`not fixed in abc1234`), a quoted
+  line (`> …`), or a finding line pasted from the review. It has to be a
+  conversation comment, not a review; the verdict has to be on the handle's
+  line; and
   each finding needs a line of its own, since only the first handle on a line
   is counted. An overflow finding has no thread to show such a mistake on, so
   the review body says under its *Additional findings* list that an answer

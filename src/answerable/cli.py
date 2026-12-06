@@ -70,9 +70,11 @@ from answerable.review import (
 _OVERFLOW_ANSWER_HELP = (
     "To answer an overflow finding, add a PR comment (a conversation comment, "
     f"not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
-    "finding's of-<hash> handle and one of these verdict phrases: "
+    "finding's of-<hash> handle and a verdict: in plain words (fixed in <commit>, "
+    "fixed by #<PR>, won't fix, not a bug, false positive) or one of these verdict "
+    "phrases: "
     + " | ".join(_ALL_COMMENT_TERMINAL_MARKERS)
-    + " Example line: of-1a2b3c4d - Fixed automatically in abc1234. One finding "
+    + " Example line: of-1a2b3c4d - Fixed in abc1234. One finding "
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
