@@ -17,6 +17,7 @@ from answerable.review import (
     _OVERFLOW_LEGACY_HEADER,
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
+    ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
     ACK_PASTED_FINDING,
@@ -2385,6 +2386,26 @@ def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+@pytest.mark.parametrize("answer", [
+    "fixed in abc1234: the parser didn't handle short rows",
+    "fixed by #50 once it merges",
+    "fixed in abc1234, right?",
+])
+def test_find_unreplied_comments_notes_a_fix_held_back(answer: str) -> None:
+    """A plain fix that a later word makes read as unfinished is not counted,
+    and the note names that word as the reason rather than saying the line has
+    no verdict.  A verdict phrase on the line is counted, so needs no note."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    fp = _overflow_fingerprint(_overflow_host(host, reviewer))
+    host.get_pr_comment_bodies.return_value = [f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — {answer}"]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert [f.fingerprint for f in report.overflow] == [fp]
+    assert report.overflow_notes == {fp: ACK_FIX_HELD_BACK}
 
 
 def test_find_unreplied_comments_notes_a_verdict_added_to_a_pasted_finding() -> None:
