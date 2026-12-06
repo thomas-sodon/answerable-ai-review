@@ -1292,7 +1292,7 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — a false positive: the lock is held there",
     "- of-aaaaaaaa - fixed in 1a2b3c4",
     "of-aaaaaaaa fixed in 1a2b3c4",
-    "- of-aaaaaaaa — checked again; fixed in 1a2b3c4",
+    "- of-aaaaaaaa — **Fixed in 1a2b3c4**",
 ])
 def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     """A verdict in plain words answers a finding like the remediation tool's
@@ -1318,6 +1318,13 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — will be fixed in #50",
     "- of-aaaaaaaa — this isn't a false positive, working on it",
     "- of-aaaaaaaa — a half-fixed in 1a2b3c4 cache",  # a hyphenated word is no separator
+    # Punctuation later in the prose doesn't start a new answer.
+    "- of-aaaaaaaa — Pending: fixed by #50 once it merges",
+    "- of-aaaaaaaa — still open (fixed in 1a2b3c4 was reverted)",
+    "- of-aaaaaaaa — no, fixed in 1a2b3c4 did not cover this path",
+    "- of-aaaaaaaa — real issue, not a bug in the test but in the parser",
+    "- of-aaaaaaaa — checked again; fixed in 1a2b3c4",
+    "fixed in 1a2b3c4, see the thread",  # no handle to answer
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though
