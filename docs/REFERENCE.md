@@ -231,16 +231,14 @@ A finding counts as **answered** when:
   will land with the release` don't count, while `fixed by #42 after the
   refactor` and `fixed in abc1234: the cache is now built once` do. When a
   separator comes straight after the fix, the next clause's first words count
-  as its own: `fixed by #50 — once it merges` and `fixed in abc1234 - will land
+  as its own, past any bracket or quote: `fixed by #50 — once it merges` and `fixed in abc1234 - will land
   with the release` don't count, nor does a `?` in that clause. A fix taken
   back, falling short or not landed anywhere later in the line doesn't count
-  either, whatever the punctuation: *revert…*, *undone*, *unmerged*, *not
-  merged*, *still broken*, *still open*, *still failing*, *never*, *cannot*, a
-  negated *did*, *does*, *do*, *is*, *was*, *are*, *were*, *will* or *can*
-  (*didn't*, *does not*, *isn't*, *won't*, *can't* ...), *hasn't* / *has not*,
-  *not yet*, *not enough*, *not fixed*, *not covered*, *not pushed*,
-  *unpushed*, *not landed*, *not released*, *incomplete*, *partial(ly)*,
-  *pending*, *WIP*, *TBD* (`fixed in abc1234 —
+  either, whatever the punctuation: any negation (*not*, a word ending in
+  *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
+  *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
+  *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*
+  (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as
   no answer too. That list catches the common forms, not every sentence: a note

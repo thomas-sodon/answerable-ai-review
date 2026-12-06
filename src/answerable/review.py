@@ -183,25 +183,28 @@ _NOT_YET_RE = re.compile(
 # Words anywhere after a fix that take it back, say it falls short or say it
 # hasn't landed, read to the end of the line whatever the punctuation: "fixed in
 # 1a2b3c4 — reverted in 9f8e7d6", "fixed by #50 - not merged", "fixed in 1a2b3c4:
-# still broken", "fixed in 1a2b3c4 did not cover this path", "fixed in 1a2b3c4:
-# not yet pushed", "fixed by #50. Pending review".  (The other plan words above
-# are read in the fix's own clause only: an explanation often holds "once" or
-# "later" without putting the fix off.)  An explanation that happens to hold one
-# of these reads as no answer: the safe side for a gate.
+# still broken", "fixed in 1a2b3c4 did not cover this path", "fixed by #50, but
+# it couldn't be merged", "fixed by #50. Pending review".  Any negation counts
+# (*not*, a word ending in *n't*, *never*, *cannot*): listing negated verbs one
+# by one always leaves one out.  (The other plan words above are read in the
+# fix's own clause only: an explanation often holds "once" or "later" without
+# putting the fix off.)  An explanation that happens to hold one of these reads
+# as no answer, and the gate's note says which kind of word to change: the safe
+# side for a gate.
 _TAKEN_BACK_RE = re.compile(
-    r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails)"
-    r"|(?:did|does|do|is|was|are|were|wo|ca)(?:n['\u2019]?t|\s+not)|cannot|never"
-    r"|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?|pushed|landed|released)"
-    r"|ha(?:s|ve)(?:n['\u2019]?t|\s+not)|incomplete|partial(?:ly)?|pending|wip|tbd|unpushed)\b",
+    r"\b\w+n['\u2019]t\b|\b(?:not|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
+    r"|(?:did|does|do|is|was|are|were|wo|ca|could|would|should|had|has|have)nt"
+    r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd)\b",
     re.IGNORECASE,
 )
 
 # A plan that starts the clause after a separator straight after the fix, when
 # the fix's own clause is empty: "fixed by #50 — once it merges", "fixed in
-# 1a2b3c4 - will land with the release".  Only its first words are read, as an
-# explanation may hold "once" later on; a question mark anywhere in it counts.
+# 1a2b3c4 - will land with the release", "fixed by #50 — (once it merges)".  Only
+# its first words are read, past markup, brackets and quotes, as an explanation
+# may hold "once" later on; a question mark anywhere in it counts.
 _PLAN_START_RE = re.compile(
-    r"[\s*_`]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting)\b"
+    r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting)\b"
     r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
     r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)|[^?]*\?",
     re.IGNORECASE,
