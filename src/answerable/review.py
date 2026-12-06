@@ -117,33 +117,29 @@ _OVERFLOW_LEGACY_HEADER = "**Additional findings** (could not be placed inline):
 # Part of the same wire contract: downstream consumers match it verbatim.
 _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 
-# A verdict in plain words, as a person or an agent answers a finding without
-# knowing the remediation tool's phrases: "fixed in 1a2b3c4", "addressed by #42",
-# "won't fix", "not a bug", "false positive".  Counted on a roll-up line just
-# like :data:`_ALL_COMMENT_TERMINAL_MARKERS`, but only where the answer starts:
-# right after the line's first handle, past at most one bracketed aside and one
-# separator (:data:`_ANSWER_START_RE`).  Prose that merely contains the words is
-# no answer, wherever its punctuation falls: "hasn't been fixed in 1a2b3c4",
-# "Pending: fixed by #50 once it merges", "no, fixed in 1a2b3c4 did not cover
-# this" and "real issue, not a bug in the test" all have words between the
-# handle and the verdict.  A fix must also name what fixed it (a commit with at
-# least one digit, or a #PR), so a bare "fixed" is not one either.
+# A fix stated in plain words, as a person or an agent answers a finding without
+# knowing the remediation tool's phrases: "fixed in 1a2b3c4", "addressed by #42".
+# Counted on a roll-up line just like :data:`_ALL_COMMENT_TERMINAL_MARKERS`, but
+# only where the answer starts: the line opens with its handle
+# (:data:`_ANSWER_PREFIX_RE`) and the fix comes right after it, past at most one
+# bracketed aside and one separator (:data:`_ANSWER_START_RE`).  It must name
+# what fixed it, a commit (with at least one digit) or a #PR, so a bare "fixed"
+# is not one.  Only fixes: a decline in plain words ("won't fix", "not a bug")
+# reads too much like the prose around it, so it still takes one of the tool's
+# phrases ("Could not prove this defect", "Declined with ...").
 _PLAIN_VERDICT_RE = re.compile(
     # Words may be split by emphasis ("**Fixed** in"), and the reference may be
     # code or a link ("`8c7464d`", "[8c7464d](https://...)", "[#42](...)").
     r"(?:fixed|addressed|resolved)[*_]*\s+[*_]*(?:in|by)\s+"
     r"(?:(?:commit|pr|pull\s+request)\s+)?[`\[*_]*"
-    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)"
-    r"|won['\u2019]?t[*_]*\s+[*_]*fix\b|wontfix\b"
-    r"|not[*_]*\s+[*_]*a[*_]*\s+[*_]*bug\b"
-    r"|(?:a\s+)?false[*_]*\s+[*_]*positive\b",
+    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)",
     re.IGNORECASE,
 )
 
 # What may come before a line's first handle for a plain verdict to count: a list
 # marker or a ticked checkbox (an unticked "- [ ]" is a to-do, not an answer),
 # "Re" or "Re:", and markup.  So a sentence that leads up to
-# the handle ("Is of-1a2b3c4d a false positive?", "Maybe of-1a2b3c4d not a bug")
+# the handle ("Was of-1a2b3c4d fixed in 1a2b3c4?", "Maybe of-1a2b3c4d fixed by #42")
 # is discussion, not an answer.
 _ANSWER_PREFIX_RE = re.compile(
     r"\s*(?:[-*+\u2022]|\d+[.)])?\s*(?:\[[xX]\]\s*)?[*_`]*\s*(?:re\b:?\s*)?[*_`\[]*\s*",
@@ -161,20 +157,31 @@ _ANSWER_START_RE = re.compile(
 )
 
 
-# Words after a plain verdict that make it a plan or take it back: "fixed by #50
-# once it merges", "fixed in 1a2b3c4, reverted since", "won't fix yet".  Plain
-# English can't be read in full, so this list catches the common forms; a note
-# that isn't an answer yet is safest written without the verdict words at all.
+# Words in a fix's own clause that make it a plan or take it back: "fixed by #50
+# once it merges", "fixed in 1a2b3c4, reverted since", "fixed in 1a2b3c4,
+# right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
+# explanation after it ("fixed in 1a2b3c4: the cache is now built once") doesn't
+# count against the answer.  Plain English can't be read in full: this catches
+# the common forms, and a note that isn't an answer yet is safest written
+# without the fix words at all.
 _NOT_YET_RE = re.compile(
     r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|revert(?:s|ed|ing)?|undone)\b",
     re.IGNORECASE,
 )
 
+# Where a fix's clause ends: a colon, a semicolon, a spaced dash or a full stop.
+_CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
+
+# The rest of a code span or link that holds the fix's reference
+# ("`8c7464d`", "[8c7464d](https://.../commit/8c7464d?diff=split)"): not prose.
+_REFERENCE_TAIL_RE = re.compile(r"[`*_]*\]?(?:\([^)\s]*\))?[`*_]*")
+
 
 def _has_verdict(line: str) -> bool:
     """Whether *line* answers a finding: a remediation tool's verdict phrase, or
-    a plain one (:data:`_PLAIN_VERDICT_RE`) that starts the answer to the line's
-    first handle and isn't asked as a question or put off (:data:`_NOT_YET_RE`).  Plain words on a quoted line or
+    a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that starts the answer to the
+    line's first handle and isn't asked as a question or put off in its own
+    clause (:data:`_NOT_YET_RE`).  Plain words on a quoted line or
     on a pasted finding line are the finding being discussed, not an answer."""
     if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
         return True
@@ -187,9 +194,15 @@ def _has_verdict(line: str) -> bool:
     rest = text[handle.end():]
     start = _ANSWER_START_RE.match(rest)
     verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
+    if verdict is None:
+        return False
     # "Was of-... fixed in 1a2b3c4? No" asks, and "fixed by #50 once it merges"
     # plans: neither answers.
-    return verdict is not None and _NOT_YET_RE.search(rest, verdict.end()) is None
+    after = rest[verdict.end():]
+    tail = _REFERENCE_TAIL_RE.match(after)
+    after = after[tail.end():] if tail else after
+    clause = _CLAUSE_END_RE.split(after, maxsplit=1)[0]
+    return _NOT_YET_RE.search(clause) is None
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,

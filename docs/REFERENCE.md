@@ -191,41 +191,44 @@ A finding counts as **answered** when:
   why);
 - *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
   lists its `of-<hash>` handle on a line together with a verdict. That is
-  either plain words, as anyone answers a finding (`fixed in <commit>`,
-  `fixed by #<PR>`, `addressed in …`, `resolved in …`, `won't fix`,
-  `not a bug`, `false positive`, in any case), or one of the phrases a
-  comment-remediation tool posts: `Could not prove this defect`,
+  either a fix in plain words, as anyone answers a finding (`fixed in <commit>`,
+  `fixed by #<PR>`, `addressed in …`, `resolved in …`, in any case), or one of
+  the phrases a comment-remediation tool posts: `Could not prove this defect`,
   `Could not prove this bug`, `Fixed automatically`,
   `Fixed locally with implementation-plan context.`, `Tracked in #`,
   `Declined with implementation-plan context.`,
-  `Answered with implementation-plan context.` For example:
+  `Answered with implementation-plan context.` To decline a finding, use one of
+  those phrases: a plain `won't fix` or `not a bug` reads too much like the
+  prose around it to count. For example:
 
   ```markdown
   <!-- answerable:overflow-ack -->
   - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  A plain verdict has to start the answer: the line opens with the handle
-  (after a list or checkbox marker, `Re` or `Re:`, and markup), and the verdict
+  A plain fix has to start the answer. The line opens with the handle (after a
+  list marker or a ticked checkbox, `Re` or `Re:`, and markup), and the fix
   comes right after it, past at most one bracketed aside and one separator (a
   dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`.
   Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
-  PR link. Prose that only contains the words is not an answer, wherever its
-  punctuation falls, so negated and in-progress lines (`hasn't been fixed in
-  abc1234`, `Pending: fixed by #50 once it merges`, `no, fixed in abc1234 did
-  not cover this`, `this isn't a false positive`) don't count, and neither does
-  a question (`Is of-1a2b3c4d a false positive?`, `Was of-1a2b3c4d fixed in
-  abc1234?`), an unticked to-do (`- [ ] of-1a2b3c4d — fixed in abc1234`), or a
-  verdict followed by a plan or a retraction (a `?`, or *once*, *pending*,
-  *yet*, *later*, *until*, *soon*, *eventually*, *TBD*, *WIP*, *reverted*,
-  *undone*). That list catches the common forms, not every sentence: a note
-  that isn't an answer yet is safest written without the verdict words. A plain fix also has to name what
-  fixed it, a commit (with at least one digit) or a `#` PR, so a bare `fixed`
-  doesn't count either. Nor does a quoted line (`> …`), or a finding line
-  pasted from the review, even with a verdict added to its end: give the
-  handle and its verdict a line of their own. It has to be a
-  conversation comment, not a review; the verdict has to be on the handle's
-  line; and
+  PR link. It has to name what fixed it, a commit (with at least one digit) or a
+  `#` PR, so a bare `fixed` doesn't count.
+
+  Prose that only contains the words is not an answer, wherever its punctuation
+  falls: `hasn't been fixed in abc1234`, `Pending: fixed by #50 once it merges`
+  and `no, fixed in abc1234 did not cover this` don't count. Neither does a
+  question (`Was of-1a2b3c4d fixed in abc1234?`), an unticked to-do
+  (`- [ ] of-1a2b3c4d — fixed in abc1234`), a quoted line (`> …`), or a finding
+  line pasted from the review, even with a fix added to its end. Nor does a fix
+  whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
+  plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
+  *soon*, *eventually*, *TBD*, *WIP*, *reverted*, *undone*. So `fixed by #50
+  once it merges` doesn't count, and `fixed in abc1234: the cache is now built
+  once` does. That list catches the common forms, not every sentence: a note
+  that isn't an answer yet is safest written without the fix words.
+
+  It has to be a conversation comment, not a review; the verdict has to be on
+  the handle's line; and
   each finding needs a line of its own, since only the first handle on a line
   is counted. An overflow finding has no thread to show such a mistake on, so
   the review body says under its *Additional findings* list that an answer
