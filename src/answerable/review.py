@@ -184,12 +184,11 @@ _NOT_YET_RE = re.compile(
 )
 
 # Plan words read anywhere in the clause after a separator straight after the
-# fix ("fixed by #50 — to be merged after review", "fixed by #50 — merging
-# soon"): a condition on the fix landing, and words an explanation of a landed
+# fix ("fixed by #50 — merging soon", "fixed by #50 — lands after review"): a condition on the fix landing, and words an explanation of a landed
 # fix rarely holds.  ("once" or "will" alone may describe the fix: "the cache
 # is now built once", so only the start of that clause is read for them.)
 _PLAN_LATER_RE = re.compile(
-    r"\b(?:soon|eventually|awaiting|waiting|to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed))\b|"
+    r"\b(?:soon|eventually|awaiting|waiting)\b|"
     + _ON_LANDING,
     re.IGNORECASE,
 )
@@ -198,7 +197,8 @@ _PLAN_LATER_RE = re.compile(
 # hasn't landed, read to the end of the line whatever the punctuation: "fixed in
 # 1a2b3c4 — reverted in 9f8e7d6", "fixed by #50 - not merged", "fixed in 1a2b3c4:
 # still broken", "fixed in 1a2b3c4 did not cover this path", "fixed by #50, but
-# it couldn't be merged", "fixed by #50. Pending review".  Any negation counts
+# it couldn't be merged", "fixed by #50. Pending review", "fixed by #50, to be
+# merged".  Any negation counts
 # (*not*, a word ending in *n't*, *never*, *cannot*): listing negated verbs one
 # by one always leaves one out.  (The other plan words above are read in the
 # fix's own clause only: an explanation often holds "once" or "later" without
@@ -208,7 +208,8 @@ _PLAN_LATER_RE = re.compile(
 _TAKEN_BACK_RE = re.compile(
     r"\b\w+n['\u2019]t\b|\b(?:not|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
     r"|(?:did|does|do|is|was|are|were|wo|ca|could|would|should|had|has|have)nt"
-    r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd)\b",
+    r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd"
+    r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved))\b",
     re.IGNORECASE,
 )
 
@@ -2701,7 +2702,14 @@ class PRReviewer:
             if handles & held_back:
                 notes[finding.fingerprint] = ACK_FIX_HELD_BACK
             elif handles & pasted:
-                notes[finding.fingerprint] = ACK_PASTED_FINDING
+                # Pasted as context, with the answer written where it isn't
+                # read: that answer's place is the thing to say.
+                if handles & in_review:
+                    notes[finding.fingerprint] = ACK_IN_REVIEW
+                elif handles & without_marker:
+                    notes[finding.fingerprint] = ACK_WITHOUT_MARKER
+                else:
+                    notes[finding.fingerprint] = ACK_PASTED_FINDING
             elif handles & without_verdict:
                 notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
             elif handles & not_first:
