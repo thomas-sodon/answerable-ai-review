@@ -231,8 +231,11 @@ A finding counts as **answered** when:
   will land with the release` don't count, while `fixed by #42 after the
   refactor` and `fixed in abc1234: the cache is now built once` do. When a
   separator comes straight after the fix, the next clause's first words count
-  as its own, past any bracket or quote: `fixed by #50 — once it merges` and `fixed in abc1234 - will land
-  with the release` don't count, nor does a `?` in that clause. A fix taken
+  as its own, past any bracket or quote: `fixed by #50 — once it merges` and
+  `fixed in abc1234 - will land with the release` don't count. Nor does that
+  clause count with a `?`, *soon*, *eventually*, *awaiting*, *waiting*, *to be
+  merged* (or *landed*, *released* ...) or a condition on the fix landing
+  anywhere in it: `fixed by #50 — to be merged after review`. A fix taken
   back, falling short or not landed anywhere later in the line doesn't count
   either, whatever the punctuation: any negation (*not*, a word ending in
   *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
