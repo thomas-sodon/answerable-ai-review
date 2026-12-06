@@ -240,7 +240,9 @@ A finding counts as **answered** when:
   *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
   *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
   *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
-  be merged* (or *landed*, *released*, *reviewed* ...)
+  be merged* (or *landed*, *released*, *reviewed* ...), *needs review* (or
+  *testing*, *merging* ...), *next release* (or *week*, *version* ...),
+  *tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*
   (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as

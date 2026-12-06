@@ -1413,6 +1413,22 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #50 to be merged",
     "- of-aaaaaaaa — fixed by #50 (to be merged)",
     "- of-aaaaaaaa — fixed by #50, yet to be released",
+    # A note straight after the reference, in brackets with no space.
+    "- of-aaaaaaaa — fixed in 1a2b3c4(reverted)",
+    "- of-aaaaaaaa — fixed by #50(WIP)",
+    "- of-aaaaaaaa — fixed by #50(pending)",
+    "- of-aaaaaaaa — fixed in 1a2b3c4(untested)",
+    "- of-aaaaaaaa — fixed in 1a2b3c4(?)",
+    # More ways of saying it hasn't landed.
+    "- of-aaaaaaaa — fixed by #42 in the next release",
+    "- of-aaaaaaaa — fixed by #42 next week",
+    "- of-aaaaaaaa — fixed by #42 tomorrow",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 (todo: push)",
+    "- of-aaaaaaaa — fixed by #42 — needs review",
+    "- of-aaaaaaaa — fixed by #42 (planned)",
+    "- of-aaaaaaaa — fixed by #42 hopefully",
+    "- of-aaaaaaaa — fixed by #42, maybe",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, draft",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
