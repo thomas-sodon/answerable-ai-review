@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import FrozenInstanceError
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,8 +18,10 @@ from answerable.review import (
     _OVERFLOW_LEGACY_HEADER,
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
+    ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
+    ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     OverflowFinding,
@@ -1261,8 +1264,8 @@ def test_parse_overflow_ack_trailing_is_every_handle_after_the_first_on_a_verdic
         "- of-dddddddd, of-eeeeeeee — Fixed in 1a2b3c4\n"
     )
 
-    assert _parse_overflow_ack([body]) == {"of-aaaaaaaa"}
-    assert _parse_overflow_ack_trailing([body]) == {"of-bbbbbbbb", "of-cccccccc"}
+    assert _parse_overflow_ack([body]) == {"of-aaaaaaaa", "of-dddddddd"}
+    assert _parse_overflow_ack_trailing([body]) == {"of-bbbbbbbb", "of-cccccccc", "of-eeeeeeee"}
     assert _parse_overflow_ack_trailing(["of-aaaaaaaa, of-bbbbbbbb — Fixed automatically"]) == set()
 
 
@@ -1276,6 +1279,182 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
         "- of-ffffffff **a.py:3** [bug] — Stale TODO: says it is Tracked in #12",
         f"{_OVERFLOW_ACK_SENTINEL}\n- of-dddddddd — Fixed automatically",
     ]) == {"of-aaaaaaaa"}
+
+
+@pytest.mark.parametrize("line", [
+    "of-aaaaaaaa — fixed in 8c7464d.",
+    "Re of-aaaaaaaa (a.py:3, stale cache): Fixed in commit 1a2b3c4d5e6f",
+    "- of-aaaaaaaa: addressed by #42",
+    "- of-aaaaaaaa — resolved in PR #7",
+    "- of-aaaaaaaa - fixed in 1a2b3c4",
+    "of-aaaaaaaa fixed in 1a2b3c4",
+    "- of-aaaaaaaa — **Fixed in 1a2b3c4**",
+    # Markdown as agents write it.
+    "of-aaaaaaaa — fixed in `8c7464d`",
+    "of-aaaaaaaa — **Fixed** in 8c7464d",
+    "of-aaaaaaaa — fixed in [8c7464d](https://github.com/o/r/commit/8c7464d)",
+    "of-aaaaaaaa — fixed by [#42](https://github.com/o/r/pull/42)",
+    "of-aaaaaaaa -- fixed in 8c7464d",
+    "- `of-aaaaaaaa` — fixed in 8c7464d",
+    "**Re of-aaaaaaaa** (`a.py:3`): fixed in `8c7464d`.",
+    "Re of-aaaaaaaa (`finish()` keeps the previous take's state): fixed in 8c7464d.",
+    "Re of-aaaaaaaa (record.reset() is skipped (on resume)): fixed in 8c7464d",
+    "Re of-aaaaaaaa (`a)` in a code span): fixed in 8c7464d",
+    "1. **of-aaaaaaaa**: fixed by #42, the cache is rebuilt on start",
+    "- [x] of-aaaaaaaa — fixed in 8c7464d",
+    # An explanation after the fix's own clause may say anything.
+    "- of-aaaaaaaa — fixed in 1a2b3c4: the cache is now built once at startup",
+    "- of-aaaaaaaa — fixed in 1a2b3c4. The cache is rebuilt later, on first use.",
+    "- of-aaaaaaaa — fixed by #50 — the lock is taken once per request",
+    # A condition that doesn't name the fix landing is an explanation.
+    "- of-aaaaaaaa — fixed by #42 after the refactor",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — after the refactor the cache is built once",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 when parsing short rows",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: a stale cache caused this",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 for the parser: the lock is taken once per row",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: the lock is taken once per request",
+    "- of-aaaaaaaa — fixed by #50 — the parser now runs once at startup",
+    # Words ending in "nt" are no negation.
+    "- of-aaaaaaaa — fixed in 1a2b3c4, the present cache is different",
+    "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
+])
+def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
+    """A verdict in plain words answers a finding like the remediation tool's
+    phrases do, still keyed to the first handle on its line."""
+    assert _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"]) == {"of-aaaaaaaa"}
+
+
+@pytest.mark.parametrize("line", [
+    "- of-aaaaaaaa — will be fixed soon",
+    "- of-aaaaaaaa — fixed",  # what fixed it is the answer: a commit or a PR
+    "- of-aaaaaaaa — not fixed in 1a2b3c4 yet",
+    "- of-aaaaaaaa — never fixed by #42, reopening",
+    "- of-aaaaaaaa — fixed in decaded",  # a word, not a commit
+    "- of-aaaaaaaa — this is not a false positive, working on it",
+    "> - of-aaaaaaaa — not a bug",  # someone else's answer, quoted
+    "- of-aaaaaaaa **a.py:3** [bug] — Stale cache: a false positive in the lock check",  # the finding, pasted
+    # Negated or in progress in words before the verdict: it has to start the answer.
+    "- of-aaaaaaaa — hasn't been fixed in 1a2b3c4",
+    "- of-aaaaaaaa — has not been fixed by #42",
+    "- of-aaaaaaaa — not yet fixed in 1a2b3c4",
+    "- of-aaaaaaaa — not  fixed in 1a2b3c4",
+    "- of-aaaaaaaa — not\tfixed in 1a2b3c4",
+    "- of-aaaaaaaa — will be fixed in #50",
+    "- of-aaaaaaaa — this isn't a false positive, working on it",
+    "- of-aaaaaaaa — a half-fixed in 1a2b3c4 cache",  # a hyphenated word is no separator
+    # Punctuation later in the prose doesn't start a new answer.
+    "- of-aaaaaaaa — Pending: fixed by #50 once it merges",
+    "- of-aaaaaaaa — still open (fixed in 1a2b3c4 was reverted)",
+    "- of-aaaaaaaa — no, fixed in 1a2b3c4 did not cover this path",
+    "- of-aaaaaaaa — real issue, not a bug in the test but in the parser",
+    "- of-aaaaaaaa — checked again; fixed in 1a2b3c4",
+    "fixed in 1a2b3c4, see the thread",  # no handle to answer
+    # Questions and doubts that name the handle answer nothing.
+    "Is of-aaaaaaaa a false positive? I doubt it.",
+    "Was of-aaaaaaaa fixed in 1a2b3c4? No, still broken.",
+    "Maybe of-aaaaaaaa not a bug?",
+    "- of-aaaaaaaa — fixed in `1a2b3c4`?",
+    # A to-do, a plan or a retraction after the verdict answers nothing.
+    "- [ ] of-aaaaaaaa — fixed in 1a2b3c4",
+    "- of-aaaaaaaa — fixed by #50 once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, reverted since",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, right?",
+    # A decline in plain words reads too much like prose around it: not counted.
+    "- of-aaaaaaaa — won't fix: the cache is rebuilt on every start",
+    "- of-aaaaaaaa — not a bug-free path; investigating",
+    "- of-aaaaaaaa — false positive rate went up after this change",
+    # A negation in an aside that runs into the fix: the aside is a label only
+    # when a separator follows it.
+    "- of-aaaaaaaa (not yet) fixed in 1a2b3c4",
+    "- of-aaaaaaaa (won't be) fixed by #42",
+    "- of-aaaaaaaa (not) fixed by #42",
+    # Taken back later in the line, whatever the punctuation.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — reverted in 9f8e7d6",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: reverted",
+    "- of-aaaaaaaa — fixed by #50 - not merged yet",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: still broken on Windows",
+    # Falls short, in words after the reference.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 did not cover this path",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 doesn't fix it",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 doesn\u2019t fix it",
+    "- of-aaaaaaaa — fixed by #42, partially",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 but not enough",
+    # Not landed yet, after a separator straight after the reference.
+    "- of-aaaaaaaa — fixed by #50 — once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: not yet pushed",
+    "- of-aaaaaaaa — fixed by #50. Pending review",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 - WIP",
+    "- of-aaaaaaaa — fixed by #50 - will land with the release",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: does that cover it?",
+    # The same plans after a comma or a space, in the fix's own clause.
+    "- of-aaaaaaaa — fixed by #50, will land with the release",
+    "- of-aaaaaaaa — fixed by #50, awaiting merge",
+    "- of-aaaaaaaa — fixed by #50 awaiting merge",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 locally, will push after review",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, waiting on CI",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: not pushed",
+    "- of-aaaaaaaa — fixed by #50, which isn't merged",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 wasn't enough",
+    "- of-aaaaaaaa — fixed by #50; it won't merge",
+    "- of-aaaaaaaa — fixed by #50 — never merged",
+    "- of-aaaaaaaa — fixed by #50, which is not merged",
+    "- of-aaaaaaaa — fixed by #50, but it couldn't be merged",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, which wouldn't build",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, shouldnt have closed it",
+    "- of-aaaaaaaa — fixed by #50 — (once it merges)",
+    "- of-aaaaaaaa — fixed by #50 — (after it merges)",
+    "- of-aaaaaaaa — fixed by #50 — [will land with the release]",
+    '- of-aaaaaaaa — fixed by #50 — "once merged"',
+    "- of-aaaaaaaa — fixed by #50 — \u201conce merged\u201d",
+    # Plan words later in the clause after the separator.
+    "- of-aaaaaaaa — fixed by #50 — to be merged after review",
+    "- of-aaaaaaaa — fixed by #50 — merging soon",
+    "- of-aaaaaaaa — fixed by #50: expected to land once CI passes",
+    "- of-aaaaaaaa — fixed by #50. Should be released eventually",
+    "- of-aaaaaaaa — fixed by #50, to be merged",
+    "- of-aaaaaaaa — fixed by #50 to be merged",
+    "- of-aaaaaaaa — fixed by #50 (to be merged)",
+    "- of-aaaaaaaa — fixed by #50, yet to be released",
+    # A note straight after the reference, in brackets with no space.
+    "- of-aaaaaaaa — fixed in 1a2b3c4(reverted)",
+    "- of-aaaaaaaa — fixed by #50(WIP)",
+    "- of-aaaaaaaa — fixed by #50(pending)",
+    "- of-aaaaaaaa — fixed in 1a2b3c4(untested)",
+    "- of-aaaaaaaa — fixed in 1a2b3c4(?)",
+    # More ways of saying it hasn't landed.
+    "- of-aaaaaaaa — fixed by #42 in the next release",
+    "- of-aaaaaaaa — fixed by #42 next week",
+    "- of-aaaaaaaa — fixed by #42 tomorrow",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 (todo: push)",
+    "- of-aaaaaaaa — fixed by #42 — needs review",
+    "- of-aaaaaaaa — fixed by #42 (planned)",
+    "- of-aaaaaaaa — fixed by #42 hopefully",
+    "- of-aaaaaaaa — fixed by #42, maybe",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, draft",
+    # Words between the fix and the separator don't hide the next clause.
+    "- of-aaaaaaaa — fixed by #50 in the parser — once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 for the parser. Does that cover it?",
+    "- of-aaaaaaaa — fixed by #50 for X: merging soon",
+    # The commit named as the cause, or rolled back.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 broke this path",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 then rolled back",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 caused this",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, which introduced the bug",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — broke this path",
+    "- of-aaaaaaaa — fixed by #50, backed out in #51",
+    # Conditional on the fix landing, whatever the punctuation.
+    "- of-aaaaaaaa — fixed by #50 after it merges",
+    "- of-aaaaaaaa — fixed by #50 when it merges",
+    "- of-aaaaaaaa — fixed by #50 if CI passes",
+    "- of-aaaaaaaa — fixed by #50 as soon as review is done",
+    "- of-aaaaaaaa — fixed by #50 — after it merges",
+    "- of-aaaaaaaa — fixed by #50, hasn't merged",
+    "- of-aaaaaaaa — fixed by #50, has not landed",
+])
+def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
+    """In-progress, negated, quoted and pasted lines answer nothing, though
+    they hold the words of a verdict."""
+    assert _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"]) == set()
 
 
 def test_parse_overflow_ack_empty() -> None:
@@ -2261,20 +2440,139 @@ def _overflow_host(reviewer_host: MagicMock, reviewer: PRReviewer) -> ReviewFind
 
 
 def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
-    """An acknowledgement in plain words ("Fixed in <commit>") is not counted —
-    its line carries none of the verdict phrases — and the report says so, so
-    the gate can tell its author instead of failing without a reason."""
+    """A handle listed with no verdict on its line ("looking into it") is not
+    counted, and the report says so, so the gate can tell its author instead of
+    failing without a reason."""
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
     host.get_pr_comment_bodies.return_value = [
-        f"{_OVERFLOW_ACK_SENTINEL}\nAnswers:\n\n- {fp} — Fixed in d71aaa8: short rows are indexed now.",
+        f"{_OVERFLOW_ACK_SENTINEL}\nAnswers:\n\n- {fp} — looking into it, a fix will follow.",
     ]
 
     report = reviewer.find_unreplied_comments(3)
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+@pytest.mark.parametrize("answer", [
+    "fixed in abc1234: the parser didn't handle short rows",
+    "fixed by #50, which isn't merged",
+    "fixed in abc1234 wasn't enough",
+    "fixed by #50; it won't merge",
+    "fixed by #50 — never merged",
+    "fixed by #50, can't land before the release",
+    "fixed by #50 once it merges",
+    "fixed in abc1234, right?",
+])
+def test_find_unreplied_comments_notes_a_fix_held_back(answer: str) -> None:
+    """A plain fix that a later word makes read as unfinished is not counted,
+    and the note names that word as the reason rather than saying the line has
+    no verdict.  A verdict phrase on the line is counted, so needs no note."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    fp = _overflow_fingerprint(_overflow_host(host, reviewer))
+    host.get_pr_comment_bodies.return_value = [f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — {answer}"]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert [f.fingerprint for f in report.overflow] == [fp]
+    assert report.overflow_notes == {fp: ACK_FIX_HELD_BACK}
+
+
+def test_find_unreplied_comments_notes_a_verdict_added_to_a_pasted_finding() -> None:
+    """A verdict added to a line copied from the review is not counted (it can't
+    be told from the finding's own text), and the note names that rather than
+    saying the line has no verdict."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — "
+        f"{finding.title} — fixed in 1a2b3c4",
+    ]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert [f.fingerprint for f in report.overflow] == [fp]
+    assert report.overflow_notes == {fp: ACK_PASTED_FINDING}
+
+
+def test_find_unreplied_comments_notes_the_answer_under_a_pasted_finding() -> None:
+    """A finding pasted as context, then answered on a line of its own: the note
+    is about that answer, not about the pasted line."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    pasted = f"- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — fixed by #50 once it merges",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_FIX_HELD_BACK}
+
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — looking into it",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_VERDICT}
+
+
+def test_find_unreplied_comments_notes_an_answer_elsewhere_under_a_pasted_finding() -> None:
+    """A finding pasted in the roll-up comment and answered in a review, or in a
+    comment without the marker: the note says where the answer went, not that
+    the pasted line holds no answer."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _overflow_host(host, reviewer)
+    fp = _overflow_fingerprint(finding)
+    pasted = f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
+
+    host.get_pr_comment_bodies.return_value = [pasted, f"- {fp} — fixed in 1a2b3c4"]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_MARKER}
+
+    host.get_pr_comment_bodies.return_value = [pasted]
+    host.get_pr_review_bodies.return_value = [
+        *host.get_pr_review_bodies.return_value, f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — fixed in 1a2b3c4",
+    ]
+    assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_IN_REVIEW}
+
+
+@pytest.mark.parametrize("pad", [" ", "*", "`", "_", "[", "(", '"', "\u201c", " and ", ", ", "a"])
+def test_parse_overflow_ack_long_runs_stay_fast(pad: str) -> None:
+    """A long run of spaces or markup around a handle can't make the answer
+    regexes backtrack for hours: each line is read in about linear time."""
+    lines = [
+        "-" + pad * 20000 + "x of-aaaaaaaa",
+        "- of-aaaaaaaa" + pad * 20000 + "x",
+        "- of-aaaaaaaa — fixed in 1a2b3c4" + pad * 20000 + "x",
+        "- of-aaaaaaaa — fixed in 1a2b3c4 — " + pad * 20000 + "x",
+    ]
+    started = time.perf_counter()
+    for line in lines:
+        _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n{line}"])
+        _parse_overflow_ack_unmarked([line])
+    assert time.perf_counter() - started < 5
+
+
+def test_find_unreplied_comments_counts_a_plain_words_answer() -> None:
+    """An answer written as a person or an agent writes one, without the
+    remediation tool's phrases, answers the finding: here, word for word, the
+    reply that first went uncounted on a real PR."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    fp = _overflow_fingerprint(_overflow_host(host, reviewer))
+    host.get_pr_comment_bodies.return_value = [
+        f"{_OVERFLOW_ACK_SENTINEL}\nRe {fp} (`strutcut/template.py:606`, a new take keeps the previous "
+        "take's `room_drift`): fixed in 8c7464d. `finish` now sets `record.room_drift = None` before "
+        "the room check.",
+    ]
+
+    report = reviewer.find_unreplied_comments(3)
+
+    assert report.overflow == []
+    assert report.overflow_notes == {}
 
 
 @pytest.mark.parametrize("verdict", ["Fixed automatically in d71aaa8", "Fixed in d71aaa8: short rows are indexed now."])

@@ -190,27 +190,83 @@ A finding counts as **answered** when:
   own *"Resolved automatically"* reply (someone unresolved it without saying
   why);
 - *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
-  lists its `of-<hash>` handle on a line together with one of these verdict
-  phrases: `Could not prove this defect`, `Could not prove this bug`,
-  `Fixed automatically`, `Fixed locally with implementation-plan context.`,
-  `Tracked in #`, `Declined with implementation-plan context.`,
-  `Answered with implementation-plan context.` For example:
+  lists its `of-<hash>` handle on a line together with a verdict. That is
+  either a fix in plain words, as anyone answers a finding (`fixed in <commit>`,
+  `fixed by #<PR>`, `addressed in …`, `resolved in …`, in any case), or one of
+  the phrases a comment-remediation tool posts: `Could not prove this defect`,
+  `Could not prove this bug`, `Fixed automatically`,
+  `Fixed locally with implementation-plan context.`, `Tracked in #`,
+  `Declined with implementation-plan context.`,
+  `Answered with implementation-plan context.` To decline a finding, use one of
+  those phrases: a plain `won't fix` or `not a bug` reads too much like the
+  prose around it to count. For example:
 
   ```markdown
   <!-- answerable:overflow-ack -->
-  - of-1a2b3c4d — Fixed automatically in abc1234
+  - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
   ```
 
-  It has to be a conversation comment, not a review; the phrase has to be on
-  the handle's line (`of-1a2b3c4d — Fixed in abc1234` is not counted); and
+  A plain fix has to start the answer. The line opens with the handle (after a
+  list marker or a ticked checkbox, `Re` or `Re:`, and markup), and the fix
+  comes right after it, past at most one bracketed aside and one separator (a
+  dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. An
+  aside needs a separator after it: `of-1a2b3c4d (not yet) fixed in abc1234` is
+  a sentence, not an answer.
+  Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
+  PR link. It has to name what fixed it, a commit (with at least one digit) or a
+  `#` PR, so a bare `fixed` doesn't count.
+
+  Prose that only contains the words is not an answer, wherever its punctuation
+  falls: `hasn't been fixed in abc1234`, `Pending: fixed by #50 once it merges`
+  and `no, fixed in abc1234 did not cover this` don't count. Neither does a
+  question (`Was of-1a2b3c4d fixed in abc1234?`), an unticked to-do
+  (`- [ ] of-1a2b3c4d — fixed in abc1234`), a quoted line (`> …`), or a finding
+  line pasted from the review, even with a fix added to its end. Nor does a fix
+  whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
+  plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
+  *soon*, *eventually*, *TBD*, *WIP*, *will*, *awaiting*, *waiting*, *locally*,
+  or a condition on the fix landing (*after*, *when*, *if* or *as soon as*
+  followed by *it*, *CI*, *review*, *merge*, *release* and the like). So
+  `fixed by #50 once it merges`, `fixed by #50 if CI passes` and `fixed by #50,
+  will land with the release` don't count, while `fixed by #42 after the
+  refactor` and `fixed in abc1234: the cache is now built once` do. The
+  clause after the fix's own, past the first `:`, `;`, spaced dash or full
+  stop, is read too: its first words count as the fix's own, past any bracket
+  or quote, so `fixed by #50 — once it merges` and `fixed by #50 in the parser
+  — will land with the release` don't count. Nor does it count with a `?`,
+  *soon*, *eventually*, *awaiting*, *waiting* or a condition on the fix
+  landing anywhere in it: `fixed by #50 for X: merging soon`. A commit named
+  as the cause rather than the cure doesn't count either: *broke*, *caused*,
+  *introduced*, *regressed* in the fix's own clause or at the start of the
+  next (`fixed in abc1234 broke this path`), while `fixed in abc1234: a stale
+  cache caused this` explains and counts. A fix taken
+  back, falling short or not landed anywhere later in the line doesn't count
+  either, whatever the punctuation: any negation (*not*, a word ending in
+  *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
+  *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
+  *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
+  be merged* (or *landed*, *released*, *reviewed* ...), *needs review* (or
+  *testing*, *merging* ...), *next release* (or *week*, *version* ...),
+  *tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*,
+  *rolled back*, *rollback*, *backed out*
+  (`fixed in abc1234 —
+  reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
+  #50. Pending review`). An explanation that happens to use one of them reads as
+  no answer too. That list catches the common forms, not every sentence: a note
+  that isn't an answer yet is safest written without the fix words.
+
+  It has to be a conversation comment, not a review; the verdict has to be on
+  the handle's line; and
   each finding needs a line of its own, since only the first handle on a line
   is counted. An overflow finding has no thread to show such a mistake on, so
   the review body says under its *Additional findings* list that an answer
   has this form, and a failing gate prints the instructions in its log (and
   as an error annotation in GitHub Actions). When an acknowledgement was
-  written but not counted, the log also says which finding and why: its line
-  has no verdict phrase, it follows another handle on its line, it was
-  submitted as a review, or its comment lacks the marker.
+  written but not counted, the log also says which finding and why: its plain
+  fix is followed by a word that makes it read as unfinished, it sits only on
+  a line copied from the review, its line has no verdict, it follows another
+  handle on its line, it was submitted as a review, or its comment lacks the
+  marker.
 
 ## Configuration
 

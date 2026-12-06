@@ -117,6 +117,195 @@ _OVERFLOW_LEGACY_HEADER = "**Additional findings** (could not be placed inline):
 # Part of the same wire contract: downstream consumers match it verbatim.
 _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 
+# A fix stated in plain words, as a person or an agent answers a finding without
+# knowing the remediation tool's phrases: "fixed in 1a2b3c4", "addressed by #42".
+# Counted on a roll-up line just like :data:`_ALL_COMMENT_TERMINAL_MARKERS`, but
+# only where the answer starts: the line opens with its handle
+# (:data:`_ANSWER_PREFIX_RE`) and the fix comes right after it, past at most one
+# bracketed aside and one separator (:data:`_ANSWER_START_RE`).  It must name
+# what fixed it, a commit (with at least one digit) or a #PR, so a bare "fixed"
+# is not one.  Only fixes: a decline in plain words ("won't fix", "not a bug")
+# reads too much like the prose around it, so it still takes one of the tool's
+# phrases ("Could not prove this defect", "Declined with ...").
+_PLAIN_VERDICT_RE = re.compile(
+    # Words may be split by emphasis ("**Fixed** in"), and the reference may be
+    # code or a link ("`8c7464d`", "[8c7464d](https://...)", "[#42](...)").
+    r"(?:fixed|addressed|resolved)[*_]*\s+[*_]*(?:in|by)\s+"
+    r"(?:(?:commit|pr|pull\s+request)\s+)?[`\[*_]*"
+    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b)",
+    re.IGNORECASE,
+)
+
+# What may come before a line's first handle for a plain verdict to count: a list
+# marker or a ticked checkbox (an unticked "- [ ]" is a to-do, not an answer),
+# "Re" or "Re:", and markup.  So a sentence that leads up to
+# the handle ("Was of-1a2b3c4d fixed in 1a2b3c4?", "Maybe of-1a2b3c4d fixed by #42")
+# is discussion, not an answer.  Each run of spaces or markup belongs to one
+# part only, so no two parts can share it: a long run can't make the match
+# backtrack through every way of splitting it.
+_ANSWER_PREFIX_RE = re.compile(
+    r"(?:[-*+\u2022]\s*|\d+[.)]\s*)?(?:\[[xX]\]\s*)?(?:[*_`\[]+\s*)?(?:re\b:?\s*(?:[*_`\[]+\s*)?)?",
+    re.IGNORECASE,
+)
+
+# What may sit between a handle and the start of its answer: more handles listed
+# with it ("of-1a2b3c4d, of-5e6f7a8b — fixed in ...": only the first is counted,
+# as with the tool's phrases, and the gate names the others), one bracketed aside
+# ("Re of-1a2b3c4d (`a.py:3`, stale cache): fixed in ...", which may hold code
+# spans and one level of brackets: "(`finish()` keeps the old state)"; a label,
+# so a separator has to follow it: "of-1a2b3c4d (not yet) fixed in ..." is a
+# sentence, not an answer), one separator (an em
+# or en dash, a spaced hyphen or double hyphen, a colon or a comma), and markup.
+_ANSWER_START_RE = re.compile(
+    r"[`*_\]]*(?:\s*(?:(?:,|&|\band\b)\s*)?[`\[]*of-[0-9a-f]{8}[`\]]*)*"
+    r"\s*(?:\((?:[^()`]|`[^`]*`|\([^()]*\))*\)\s*(?=[\u2014\u2013:,]|--?\s))?"
+    r"(?:(?:[\u2014\u2013:,]|--?(?=\s))\s*)?[*_`]*",
+)
+
+
+# Words in a fix's own clause that make it a plan or a question: "fixed by #50
+# once it merges", "fixed by #50, will land with the release", "fixed in
+# 1a2b3c4 locally", "fixed by #50 after it merges", "fixed by #50 if CI passes",
+# "fixed in 1a2b3c4, right?".  A condition counts only when it names the fix
+# landing (it, CI, review, merge ...): "fixed by #42 after the refactor" is an
+# answer.  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
+# explanation after it ("fixed in 1a2b3c4: the cache is now built once") doesn't
+# count against the answer.  Plain English can't be read in full: this catches
+# the common forms, and a note that isn't an answer yet is safest written
+# without the fix words at all.
+_ON_LANDING = (
+    r"\b(?:after|when|if|once|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b"
+)
+_NOT_YET_RE = re.compile(
+    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b|"
+    + _ON_LANDING,
+    re.IGNORECASE,
+)
+
+# Plan words read anywhere in the clause after the fix's own clause ("fixed by #50 — merging soon", "fixed by #50 — lands after review"): a condition on the fix landing, and words an explanation of a landed
+# fix rarely holds.  ("once" or "will" alone may describe the fix: "the cache
+# is now built once", so only the start of that clause is read for them.)
+_PLAN_LATER_RE = re.compile(
+    r"\b(?:soon|eventually|awaiting|waiting)\b|"
+    + _ON_LANDING,
+    re.IGNORECASE,
+)
+
+# Words anywhere after a fix that take it back, say it falls short or say it
+# hasn't landed, read to the end of the line whatever the punctuation: "fixed in
+# 1a2b3c4 — reverted in 9f8e7d6", "fixed by #50 - not merged", "fixed in 1a2b3c4:
+# still broken", "fixed in 1a2b3c4 did not cover this path", "fixed by #50, but
+# it couldn't be merged", "fixed by #50. Pending review", "fixed by #50, to be
+# merged", "fixed by #42 in the next release", "fixed by #42 — needs review",
+# "fixed in 1a2b3c4 (todo: push)".  Any negation counts
+# (*not*, a word ending in *n't*, *never*, *cannot*): listing negated verbs one
+# by one always leaves one out.  (The other plan words above are read in the
+# fix's own clause only: an explanation often holds "once" or "later" without
+# putting the fix off.)  An explanation that happens to hold one of these reads
+# as no answer, and the gate's note says which kind of word to change: the safe
+# side for a gate.
+_TAKEN_BACK_RE = re.compile(
+    r"\b\w+n['\u2019]t\b|\b(?:not|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
+    r"|(?:did|does|do|is|was|are|were|wo|ca|could|would|should|had|has|have)nt"
+    r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd"
+    r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved)"
+    r"|todo|to-do|planned|draft|untested|hopefully|maybe|tomorrow"
+    r"|rolled\s+back|roll(?:ed|ing)?\s+it\s+back|rollback|backed\s+out"
+    r"|next\s+(?:release|version|week|sprint|deploy\w*|pr|commit|push)"
+    r"|needs?\s+(?:a\s+|to\s+be\s+)?(?:review\w*|test\w*|merg\w*|approv\w*|deploy\w*|releas\w*|push\w*|land\w*))\b",
+    re.IGNORECASE,
+)
+
+# Words in a fix's own clause that make the commit or PR the cause, not the
+# cure: "fixed in 1a2b3c4 broke this path", "fixed in 1a2b3c4 caused this".  Read
+# in that clause only, as an explanation after it often names a cause ("fixed in
+# 1a2b3c4: a stale cache caused this").
+_REGRESSED_RE = re.compile(
+    r"\b(?:broke|breaks|caused|causes|introduced|introduces|regress\w*)\b",
+    re.IGNORECASE,
+)
+
+# A plan (or a blame) that starts the clause after the fix's own clause: "fixed
+# by #50 — once it merges", "fixed in 1a2b3c4 - will land with the release",
+# "fixed by #50 — (once it merges)", "fixed in 1a2b3c4 — broke this path".  Only
+# its first words are read, past markup, brackets and quotes, as an explanation
+# may hold "once" later on.  (A question mark anywhere in it counts too, checked
+# apart: a catch-all branch here would rescan the clause for every character of
+# leading padding it gives back.)
+_PLAN_START_RE = re.compile(
+    r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting"
+    r"|broke|caused|introduced|regressed)\b"
+    r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)",
+    re.IGNORECASE,
+)
+
+# Where a fix's clause ends: a colon, a semicolon, a spaced dash or a full stop.
+_CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
+
+# The rest of a code span or link that holds the fix's reference
+# ("`8c7464d`", "[8c7464d](https://.../commit/8c7464d?diff=split)"): not prose.
+# A parenthesis counts only after a link's "]": "fixed in 1a2b3c4(reverted)" is
+# a note on the fix, read like any other.
+_REFERENCE_TAIL_RE = re.compile(r"[`*_]*(?:\](?:\([^)\s]*\))?)?[`*_]*")
+
+
+def _plain_fix_after(line: str) -> str | None:
+    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
+    starts the answer to *line*'s first handle, past the fix's reference; None
+    when the line holds no such fix.  Plain words on a quoted line or on a
+    pasted finding line are the finding being discussed, not an answer."""
+    text = line.strip()
+    if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
+        return None
+    handle = _OVERFLOW_ACK_LINE_RE.search(text)
+    if handle is None or not _ANSWER_PREFIX_RE.fullmatch(text[:handle.start()]):
+        return None
+    rest = text[handle.end():]
+    start = _ANSWER_START_RE.match(rest)
+    verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
+    if verdict is None:
+        return None
+    after = rest[verdict.end():]
+    tail = _REFERENCE_TAIL_RE.match(after)
+    return after[tail.end():] if tail else after
+
+
+def _fix_has_landed(after: str) -> bool:
+    """Whether the words *after* a plain fix leave it standing: not asked as a
+    question, put off or named as a cause in its own clause (:data:`_NOT_YET_RE`,
+    :data:`_REGRESSED_RE`) or the clause after it (:data:`_PLAN_START_RE`,
+    :data:`_PLAN_LATER_RE`), nor taken back later in the line
+    (:data:`_TAKEN_BACK_RE`)."""
+    # "fixed by #50 once it merges" plans, "fixed in 1a2b3c4, right?" asks,
+    # "fixed in 1a2b3c4 broke this" blames.
+    clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
+    if _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(after):
+        return False
+    if others:
+        # The next clause says how the fix stands, whether or not words come
+        # before the separator: "fixed by #50 — once it merges", "fixed by #50
+        # in the parser — once it merges".
+        following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
+        return (
+            "?" not in following
+            and _PLAN_START_RE.match(following) is None
+            and _PLAN_LATER_RE.search(following) is None
+        )
+    return True
+
+
+def _has_verdict(line: str) -> bool:
+    """Whether *line* answers a finding: a remediation tool's verdict phrase, or
+    a fix in plain words that starts the answer to the line's first handle
+    (:func:`_plain_fix_after`) and has landed (:func:`_fix_has_landed`)."""
+    if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+        return True
+    after = _plain_fix_after(line)
+    return after is not None and _fix_has_landed(after)
+
+
 # Printed under the overflow list.  These findings have no thread to reply on,
 # and nothing else on the PR says that an answer has a set form.  Outside the
 # sentinel pair, so it is not part of the block consumers parse.  It must never
@@ -139,6 +328,8 @@ ACK_WITHOUT_VERDICT = "without-verdict"  # listed on a roll-up line with no verd
 ACK_NOT_FIRST = "not-first"  # after another handle on a verdict line; only the first counts
 ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are read
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
+ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
+ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -369,8 +560,9 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     """Return the ``of-<hash>`` handles marked terminal on the roll-up comment.
 
     Scans *comment_bodies* for the one(s) carrying :data:`_OVERFLOW_ACK_SENTINEL`
-    and collects an ``of-<hash>`` handle only from a line that *also* carries one
-    of :data:`_ALL_COMMENT_TERMINAL_MARKERS` — a fingerprint whose overflow
+    and collects an ``of-<hash>`` handle only from a line that *also* carries a
+    verdict (:func:`_has_verdict`: one of :data:`_ALL_COMMENT_TERMINAL_MARKERS`,
+    or a plain one such as "fixed in 1a2b3c4") — a fingerprint whose overflow
     finding has an answering verdict.  A handle that merely co-occurs with the
     sentinel (an in-progress line, a quoted finding, or prose) is *not* treated
     as answered, so the reply-coverage gate cannot pass an overflow finding that
@@ -381,7 +573,7 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
         if _OVERFLOW_ACK_SENTINEL not in body:
             continue
         for line in body.splitlines():
-            if not any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if not _has_verdict(line):
                 continue
             # Collect only the FIRST handle on the line — the one the roll-up keyed
             # the verdict to.  Collecting every handle would also ack a handle
@@ -410,6 +602,53 @@ def _parse_overflow_ack_listed(bodies: list[str]) -> set[str]:
     return listed
 
 
+def _parse_overflow_ack_pasted(comment_bodies: list[str]) -> set[str]:
+    """Return the handles a roll-up body lists on a line copied from the review.
+
+    A line that matches the rendered finding shape is the finding itself, so a
+    plain verdict added to its end ("- of-aaaaaaaa **a.py:3** [bug] — Stale
+    cache — fixed in 1a2b3c4") cannot be told from the finding's own text and is
+    not counted.  Like :func:`_parse_overflow_ack_listed` this exists only so the
+    gate can say why: the verdict needs a line of its own.  A handle that also
+    starts a line of its own is left out, as its author already did that.
+    """
+    pasted: set[str] = set()
+    elsewhere: set[str] = set()
+    for body in comment_bodies:
+        if _OVERFLOW_ACK_SENTINEL not in body:
+            continue
+        for line in body.splitlines():
+            first = _OVERFLOW_ACK_LINE_RE.findall(line)[:1]
+            if _OVERFLOW_LINE_RE.match(line.strip()):
+                pasted.update(first)
+            else:
+                elsewhere.update(first)
+    # A finding pasted as context and answered on a line of its own: what is
+    # wrong with that answer is the thing to say, not the pasted line.
+    return pasted - elsewhere
+
+
+def _parse_overflow_ack_held_back(comment_bodies: list[str]) -> set[str]:
+    """Return the handles a roll-up body answers with a plain fix that a later
+    word makes read as unfinished (a ``?``, *once*, *will*, *didn't*,
+    *pending*, *reverted* ...), so :func:`_parse_overflow_ack` did not count it.
+    Like :func:`_parse_overflow_ack_listed` this exists only so the gate can say
+    why: the line has a verdict, and the word that held it back is the thing
+    to change, not the verdict.
+    """
+    held_back: set[str] = set()
+    for body in comment_bodies:
+        if _OVERFLOW_ACK_SENTINEL not in body:
+            continue
+        for line in body.splitlines():
+            if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+                continue
+            after = _plain_fix_after(line)
+            if after is not None and not _fix_has_landed(after):
+                held_back.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
+    return held_back
+
+
 def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
     """Return the handles that follow the first one on a roll-up verdict line.
 
@@ -424,7 +663,7 @@ def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
         if _OVERFLOW_ACK_SENTINEL not in body:
             continue
         for line in body.splitlines():
-            if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if _has_verdict(line):
                 trailing.update(_OVERFLOW_ACK_LINE_RE.findall(line)[1:])
     return trailing
 
@@ -450,7 +689,7 @@ def _parse_overflow_ack_unmarked(comment_bodies: list[str]) -> set[str]:
             text = line.strip()
             if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
                 continue
-            if any(marker in text for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+            if _has_verdict(text):
                 unmarked.update(_OVERFLOW_ACK_LINE_RE.findall(text)[:1])
     return unmarked
 
@@ -2456,9 +2695,12 @@ class PRReviewer:
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
-        Four mistakes are worth naming, because the roll-up gives no feedback
-        of its own: the handle sits on a roll-up line that has no verdict phrase
-        (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
+        Six mistakes are worth naming, because the roll-up gives no feedback
+        of its own: its plain fix is followed by a word that makes it read as
+        unfinished (:data:`ACK_FIX_HELD_BACK`); the handle sits only on a line
+        copied from the review, which reads as the finding itself
+        (:data:`ACK_PASTED_FINDING`); on a roll-up
+        line that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
         line, where only the first is counted (:data:`ACK_NOT_FIRST`); or the
         roll-up was submitted as a review rather than as a PR comment
         (:data:`ACK_IN_REVIEW`) — a review re-runs the gate, so it is a natural
@@ -2471,6 +2713,8 @@ class PRReviewer:
         """
         if not unanswered:
             return {}
+        pasted = _parse_overflow_ack_pasted(comment_bodies)
+        held_back = _parse_overflow_ack_held_back(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
         not_first = _parse_overflow_ack_trailing(comment_bodies)
         without_marker = _parse_overflow_ack_unmarked(comment_bodies)
@@ -2481,7 +2725,18 @@ class PRReviewer:
         notes: dict[str, str] = {}
         for finding in unanswered:
             handles = _acking_handles(finding)
-            if handles & without_verdict:
+            if handles & held_back:
+                notes[finding.fingerprint] = ACK_FIX_HELD_BACK
+            elif handles & pasted:
+                # Pasted as context, with the answer written where it isn't
+                # read: that answer's place is the thing to say.
+                if handles & in_review:
+                    notes[finding.fingerprint] = ACK_IN_REVIEW
+                elif handles & without_marker:
+                    notes[finding.fingerprint] = ACK_WITHOUT_MARKER
+                else:
+                    notes[finding.fingerprint] = ACK_PASTED_FINDING
+            elif handles & without_verdict:
                 notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
             elif handles & not_first:
                 notes[finding.fingerprint] = ACK_NOT_FIRST
