@@ -229,12 +229,17 @@ A finding counts as **answered** when:
   followed by *it*, *CI*, *review*, *merge*, *release* and the like). So
   `fixed by #50 once it merges`, `fixed by #50 if CI passes` and `fixed by #50,
   will land with the release` don't count, while `fixed by #42 after the
-  refactor` and `fixed in abc1234: the cache is now built once` do. When a
-  separator comes straight after the fix, the next clause's first words count
-  as its own, past any bracket or quote: `fixed by #50 — once it merges` and
-  `fixed in abc1234 - will land with the release` don't count. Nor does that
-  clause count with a `?`, *soon*, *eventually*, *awaiting*, *waiting* or a
-  condition on the fix landing anywhere in it: `fixed by #50 — merging soon`. A fix taken
+  refactor` and `fixed in abc1234: the cache is now built once` do. The
+  clause after the fix's own, past the first `:`, `;`, spaced dash or full
+  stop, is read too: its first words count as the fix's own, past any bracket
+  or quote, so `fixed by #50 — once it merges` and `fixed by #50 in the parser
+  — will land with the release` don't count. Nor does it count with a `?`,
+  *soon*, *eventually*, *awaiting*, *waiting* or a condition on the fix
+  landing anywhere in it: `fixed by #50 for X: merging soon`. A commit named
+  as the cause rather than the cure doesn't count either: *broke*, *caused*,
+  *introduced*, *regressed* in the fix's own clause or at the start of the
+  next (`fixed in abc1234 broke this path`), while `fixed in abc1234: a stale
+  cache caused this` explains and counts. A fix taken
   back, falling short or not landed anywhere later in the line doesn't count
   either, whatever the punctuation: any negation (*not*, a word ending in
   *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
@@ -242,7 +247,8 @@ A finding counts as **answered** when:
   *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
   be merged* (or *landed*, *released*, *reviewed* ...), *needs review* (or
   *testing*, *merging* ...), *next release* (or *week*, *version* ...),
-  *tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*
+  *tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*,
+  *rolled back*, *rollback*, *backed out*
   (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as

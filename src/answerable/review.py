@@ -183,8 +183,7 @@ _NOT_YET_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Plan words read anywhere in the clause after a separator straight after the
-# fix ("fixed by #50 — merging soon", "fixed by #50 — lands after review"): a condition on the fix landing, and words an explanation of a landed
+# Plan words read anywhere in the clause after the fix's own clause ("fixed by #50 — merging soon", "fixed by #50 — lands after review"): a condition on the fix landing, and words an explanation of a landed
 # fix rarely holds.  ("once" or "will" alone may describe the fix: "the cache
 # is now built once", so only the start of that clause is read for them.)
 _PLAN_LATER_RE = re.compile(
@@ -212,20 +211,31 @@ _TAKEN_BACK_RE = re.compile(
     r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd"
     r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved)"
     r"|todo|to-do|planned|draft|untested|hopefully|maybe|tomorrow"
+    r"|rolled\s+back|roll(?:ed|ing)?\s+it\s+back|rollback|backed\s+out"
     r"|next\s+(?:release|version|week|sprint|deploy\w*|pr|commit|push)"
     r"|needs?\s+(?:a\s+|to\s+be\s+)?(?:review\w*|test\w*|merg\w*|approv\w*|deploy\w*|releas\w*|push\w*|land\w*))\b",
     re.IGNORECASE,
 )
 
-# A plan that starts the clause after a separator straight after the fix, when
-# the fix's own clause is empty: "fixed by #50 — once it merges", "fixed in
-# 1a2b3c4 - will land with the release", "fixed by #50 — (once it merges)".  Only
+# Words in a fix's own clause that make the commit or PR the cause, not the
+# cure: "fixed in 1a2b3c4 broke this path", "fixed in 1a2b3c4 caused this".  Read
+# in that clause only, as an explanation after it often names a cause ("fixed in
+# 1a2b3c4: a stale cache caused this").
+_REGRESSED_RE = re.compile(
+    r"\b(?:broke|breaks|caused|causes|introduced|introduces|regress\w*)\b",
+    re.IGNORECASE,
+)
+
+# A plan (or a blame) that starts the clause after the fix's own clause: "fixed
+# by #50 — once it merges", "fixed in 1a2b3c4 - will land with the release",
+# "fixed by #50 — (once it merges)", "fixed in 1a2b3c4 — broke this path".  Only
 # its first words are read, past markup, brackets and quotes, as an explanation
 # may hold "once" later on.  (A question mark anywhere in it counts too, checked
 # apart: a catch-all branch here would rescan the clause for every character of
 # leading padding it gives back.)
 _PLAN_START_RE = re.compile(
-    r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting)\b"
+    r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting"
+    r"|broke|caused|introduced|regressed)\b"
     r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
     r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)",
     re.IGNORECASE,
@@ -264,15 +274,19 @@ def _plain_fix_after(line: str) -> str | None:
 
 def _fix_has_landed(after: str) -> bool:
     """Whether the words *after* a plain fix leave it standing: not asked as a
-    question or put off in its own clause (:data:`_NOT_YET_RE`), nor taken back
-    later in the line (:data:`_TAKEN_BACK_RE`)."""
-    # "fixed by #50 once it merges" plans, "fixed in 1a2b3c4, right?" asks.
+    question, put off or named as a cause in its own clause (:data:`_NOT_YET_RE`,
+    :data:`_REGRESSED_RE`) or the clause after it (:data:`_PLAN_START_RE`,
+    :data:`_PLAN_LATER_RE`), nor taken back later in the line
+    (:data:`_TAKEN_BACK_RE`)."""
+    # "fixed by #50 once it merges" plans, "fixed in 1a2b3c4, right?" asks,
+    # "fixed in 1a2b3c4 broke this" blames.
     clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
-    if _NOT_YET_RE.search(clause) or _TAKEN_BACK_RE.search(after):
+    if _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(after):
         return False
-    if not clause.strip(" *_`") and others:
-        # Nothing between the fix and a separator: the next clause says how the
-        # fix stands ("fixed by #50 — once it merges").
+    if others:
+        # The next clause says how the fix stands, whether or not words come
+        # before the separator: "fixed by #50 — once it merges", "fixed by #50
+        # in the parser — once it merges".
         following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
         return (
             "?" not in following

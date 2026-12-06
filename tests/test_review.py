@@ -1310,6 +1310,8 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — fixed by #42 after the refactor",
     "- of-aaaaaaaa — fixed in 1a2b3c4 — after the refactor the cache is built once",
     "- of-aaaaaaaa — fixed in 1a2b3c4 when parsing short rows",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: a stale cache caused this",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 for the parser: the lock is taken once per row",
     "- of-aaaaaaaa — fixed in 1a2b3c4: the lock is taken once per request",
     "- of-aaaaaaaa — fixed by #50 — the parser now runs once at startup",
     # Words ending in "nt" are no negation.
@@ -1429,6 +1431,17 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #42 hopefully",
     "- of-aaaaaaaa — fixed by #42, maybe",
     "- of-aaaaaaaa — fixed in 1a2b3c4, draft",
+    # Words between the fix and the separator don't hide the next clause.
+    "- of-aaaaaaaa — fixed by #50 in the parser — once it merges",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 for the parser. Does that cover it?",
+    "- of-aaaaaaaa — fixed by #50 for X: merging soon",
+    # The commit named as the cause, or rolled back.
+    "- of-aaaaaaaa — fixed in 1a2b3c4 broke this path",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 then rolled back",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 caused this",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, which introduced the bug",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 — broke this path",
+    "- of-aaaaaaaa — fixed by #50, backed out in #51",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
