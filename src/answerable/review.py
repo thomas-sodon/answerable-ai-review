@@ -173,10 +173,24 @@ _ANSWER_START_RE = re.compile(
 # count against the answer.  Plain English can't be read in full: this catches
 # the common forms, and a note that isn't an answer yet is safest written
 # without the fix words at all.
+_ON_LANDING = (
+    r"\b(?:after|when|if|once|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
+    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b"
+)
 _NOT_YET_RE = re.compile(
-    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b"
-    r"|\b(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
-    r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b",
+    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b|"
+    + _ON_LANDING,
+    re.IGNORECASE,
+)
+
+# Plan words read anywhere in the clause after a separator straight after the
+# fix ("fixed by #50 — to be merged after review", "fixed by #50 — merging
+# soon"): a condition on the fix landing, and words an explanation of a landed
+# fix rarely holds.  ("once" or "will" alone may describe the fix: "the cache
+# is now built once", so only the start of that clause is read for them.)
+_PLAN_LATER_RE = re.compile(
+    r"\b(?:soon|eventually|awaiting|waiting|to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed))\b|"
+    + _ON_LANDING,
     re.IGNORECASE,
 )
 
@@ -251,7 +265,7 @@ def _fix_has_landed(after: str) -> bool:
         # Nothing between the fix and a separator: the next clause says how the
         # fix stands ("fixed by #50 — once it merges").
         following = _CLAUSE_END_RE.split(others[0], maxsplit=1)[0]
-        return _PLAN_START_RE.match(following) is None
+        return _PLAN_START_RE.match(following) is None and _PLAN_LATER_RE.search(following) is None
     return True
 
 

@@ -1310,6 +1310,8 @@ def test_parse_overflow_ack_unmarked_is_a_verdict_line_without_the_sentinel() ->
     "- of-aaaaaaaa — fixed by #42 after the refactor",
     "- of-aaaaaaaa — fixed in 1a2b3c4 — after the refactor the cache is built once",
     "- of-aaaaaaaa — fixed in 1a2b3c4 when parsing short rows",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: the lock is taken once per request",
+    "- of-aaaaaaaa — fixed by #50 — the parser now runs once at startup",
     # Words ending in "nt" are no negation.
     "- of-aaaaaaaa — fixed in 1a2b3c4, the present cache is different",
     "- of-aaaaaaaa — fixed in [1a2b3c4](https://github.com/o/r/commit/1a2b3c4?diff=split)",
@@ -1402,6 +1404,11 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed by #50 — [will land with the release]",
     '- of-aaaaaaaa — fixed by #50 — "once merged"',
     "- of-aaaaaaaa — fixed by #50 — \u201conce merged\u201d",
+    # Plan words later in the clause after the separator.
+    "- of-aaaaaaaa — fixed by #50 — to be merged after review",
+    "- of-aaaaaaaa — fixed by #50 — merging soon",
+    "- of-aaaaaaaa — fixed by #50: expected to land once CI passes",
+    "- of-aaaaaaaa — fixed by #50. Should be released eventually",
     # Conditional on the fix landing, whatever the punctuation.
     "- of-aaaaaaaa — fixed by #50 after it merges",
     "- of-aaaaaaaa — fixed by #50 when it merges",
