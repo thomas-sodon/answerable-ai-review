@@ -14,6 +14,7 @@ from answerable import cli as review_pr_mod
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
+    ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
     ACK_WITHOUT_MARKER,
@@ -717,7 +718,8 @@ class TestRequireCommentReplies:
         assert (f"::error title=Answerable::{how_to}" in out) is in_actions
 
     @pytest.mark.parametrize(("reason", "expected"), [
-        (ACK_WITHOUT_VERDICT, "of-abc12345: an acknowledgement comment lists this handle, but on a line with none"),
+        (ACK_WITHOUT_VERDICT, "of-abc12345: an acknowledgement comment lists this handle, but on a line with no verdict"),
+        (ACK_FIX_HELD_BACK, "of-abc12345: an acknowledgement comment gives this handle a fix in plain words, but a word"),
         (ACK_NOT_FIRST, "of-abc12345: an acknowledgement comment lists this handle after another one on the same line"),
         (ACK_IN_REVIEW, "of-abc12345: an acknowledgement for this handle was submitted as a review"),
         (ACK_WITHOUT_MARKER, "of-abc12345: a PR comment gives this handle a verdict, but the comment lacks the"),

@@ -55,8 +55,10 @@ from pathlib import Path
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
+    ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
+    ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     PRReviewer,
@@ -70,15 +72,29 @@ from answerable.review import (
 _OVERFLOW_ANSWER_HELP = (
     "To answer an overflow finding, add a PR comment (a conversation comment, "
     f"not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
-    "finding's of-<hash> handle and one of these verdict phrases: "
+    "finding's of-<hash> handle and a verdict: a fix in plain words (fixed in "
+    "<commit>, fixed by #<PR>) or one of these verdict phrases: "
     + " | ".join(_ALL_COMMENT_TERMINAL_MARKERS)
-    + " Example line: of-1a2b3c4d - Fixed automatically in abc1234. One finding "
+    + " Example line: of-1a2b3c4d - Fixed in abc1234. One finding "
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
+    ACK_PASTED_FINDING: (
+        "an acknowledgement comment lists this handle on a line copied from the "
+        "review, which reads as the finding itself, so nothing on that line "
+        "counts as an answer; give the handle and its verdict a line of their own"
+    ),
+    ACK_FIX_HELD_BACK: (
+        "an acknowledgement comment gives this handle a fix in plain words, but "
+        "a word after the fix (a question mark, or a word such as once, will, "
+        "pending, didn't, partially or reverted) makes it read as unfinished, so "
+        "it was not counted; if the fix has landed, leave that word out or move "
+        "the explanation to a line of its own"
+    ),
     ACK_WITHOUT_VERDICT: (
-        "an acknowledgement comment lists this handle, but on a line with none "
-        "of the verdict phrases, so it was not counted"
+        "an acknowledgement comment lists this handle, but on a line with no "
+        "verdict (neither a fix in plain words nor one of the verdict phrases), "
+        "so it was not counted"
     ),
     ACK_NOT_FIRST: (
         "an acknowledgement comment lists this handle after another one on the "
