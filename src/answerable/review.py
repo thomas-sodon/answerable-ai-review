@@ -140,9 +140,11 @@ _PLAIN_VERDICT_RE = re.compile(
 # marker or a ticked checkbox (an unticked "- [ ]" is a to-do, not an answer),
 # "Re" or "Re:", and markup.  So a sentence that leads up to
 # the handle ("Was of-1a2b3c4d fixed in 1a2b3c4?", "Maybe of-1a2b3c4d fixed by #42")
-# is discussion, not an answer.
+# is discussion, not an answer.  Each run of spaces or markup belongs to one
+# part only, so no two parts can share it: a long run can't make the match
+# backtrack through every way of splitting it.
 _ANSWER_PREFIX_RE = re.compile(
-    r"\s*(?:[-*+\u2022]|\d+[.)])?\s*(?:\[[xX]\]\s*)?[*_`]*\s*(?:re\b:?\s*)?[*_`\[]*\s*",
+    r"(?:[-*+\u2022]\s*|\d+[.)]\s*)?(?:\[[xX]\]\s*)?(?:[*_`\[]+\s*)?(?:re\b:?\s*(?:[*_`\[]+\s*)?)?",
     re.IGNORECASE,
 )
 
@@ -155,9 +157,9 @@ _ANSWER_PREFIX_RE = re.compile(
 # sentence, not an answer), one separator (an em
 # or en dash, a spaced hyphen or double hyphen, a colon or a comma), and markup.
 _ANSWER_START_RE = re.compile(
-    r"[`*_\]]*(?:\s*(?:,|&|\band\b)?\s*[`\[]*of-[0-9a-f]{8}[`\]]*)*"
+    r"[`*_\]]*(?:\s*(?:(?:,|&|\band\b)\s*)?[`\[]*of-[0-9a-f]{8}[`\]]*)*"
     r"\s*(?:\((?:[^()`]|`[^`]*`|\([^()]*\))*\)\s*(?=[\u2014\u2013:,]|--?\s))?"
-    r"(?:[\u2014\u2013:,]|--?(?=\s))?\s*[*_`]*",
+    r"(?:(?:[\u2014\u2013:,]|--?(?=\s))\s*)?[*_`]*",
 )
 
 
@@ -188,7 +190,8 @@ _NOT_YET_RE = re.compile(
 # of these reads as no answer: the safe side for a gate.
 _TAKEN_BACK_RE = re.compile(
     r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails)"
-    r"|(?:did|does|do)(?:n['\u2019]?t|\s+not)|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?|pushed|landed|released)"
+    r"|(?:did|does|do|is|was|are|were|wo|ca)(?:n['\u2019]?t|\s+not)|cannot|never"
+    r"|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?|pushed|landed|released)"
     r"|ha(?:s|ve)(?:n['\u2019]?t|\s+not)|incomplete|partial(?:ly)?|pending|wip|tbd|unpushed)\b",
     re.IGNORECASE,
 )
@@ -562,16 +565,23 @@ def _parse_overflow_ack_pasted(comment_bodies: list[str]) -> set[str]:
     plain verdict added to its end ("- of-aaaaaaaa **a.py:3** [bug] — Stale
     cache — fixed in 1a2b3c4") cannot be told from the finding's own text and is
     not counted.  Like :func:`_parse_overflow_ack_listed` this exists only so the
-    gate can say why: the verdict needs a line of its own.
+    gate can say why: the verdict needs a line of its own.  A handle that also
+    starts a line of its own is left out, as its author already did that.
     """
     pasted: set[str] = set()
+    elsewhere: set[str] = set()
     for body in comment_bodies:
         if _OVERFLOW_ACK_SENTINEL not in body:
             continue
         for line in body.splitlines():
+            first = _OVERFLOW_ACK_LINE_RE.findall(line)[:1]
             if _OVERFLOW_LINE_RE.match(line.strip()):
-                pasted.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
-    return pasted
+                pasted.update(first)
+            else:
+                elsewhere.update(first)
+    # A finding pasted as context and answered on a line of its own: what is
+    # wrong with that answer is the thing to say, not the pasted line.
+    return pasted - elsewhere
 
 
 def _parse_overflow_ack_held_back(comment_bodies: list[str]) -> set[str]:
@@ -2642,10 +2652,10 @@ class PRReviewer:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
         Six mistakes are worth naming, because the roll-up gives no feedback
-        of its own: the handle sits on a line copied from the review, which
-        reads as the finding itself (:data:`ACK_PASTED_FINDING`); its plain fix
-        is followed by a word that makes it read as unfinished
-        (:data:`ACK_FIX_HELD_BACK`); on a roll-up
+        of its own: its plain fix is followed by a word that makes it read as
+        unfinished (:data:`ACK_FIX_HELD_BACK`); the handle sits only on a line
+        copied from the review, which reads as the finding itself
+        (:data:`ACK_PASTED_FINDING`); on a roll-up
         line that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
         line, where only the first is counted (:data:`ACK_NOT_FIRST`); or the
         roll-up was submitted as a review rather than as a PR comment
@@ -2671,10 +2681,10 @@ class PRReviewer:
         notes: dict[str, str] = {}
         for finding in unanswered:
             handles = _acking_handles(finding)
-            if handles & pasted:
-                notes[finding.fingerprint] = ACK_PASTED_FINDING
-            elif handles & held_back:
+            if handles & held_back:
                 notes[finding.fingerprint] = ACK_FIX_HELD_BACK
+            elif handles & pasted:
+                notes[finding.fingerprint] = ACK_PASTED_FINDING
             elif handles & without_verdict:
                 notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
             elif handles & not_first:

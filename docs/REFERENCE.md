@@ -235,9 +235,12 @@ A finding counts as **answered** when:
   with the release` don't count, nor does a `?` in that clause. A fix taken
   back, falling short or not landed anywhere later in the line doesn't count
   either, whatever the punctuation: *revert…*, *undone*, *unmerged*, *not
-  merged*, *still broken*, *still open*, *still failing*, *didn't* / *did not*,
-  *doesn't* / *does not*, *not yet*, *not enough*, *not fixed*, *not covered*,
-  *hasn't* / *has not*, *not pushed*, *unpushed*, *not landed*, *not released*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD* (`fixed in abc1234 —
+  merged*, *still broken*, *still open*, *still failing*, *never*, *cannot*, a
+  negated *did*, *does*, *do*, *is*, *was*, *are*, *were*, *will* or *can*
+  (*didn't*, *does not*, *isn't*, *won't*, *can't* ...), *hasn't* / *has not*,
+  *not yet*, *not enough*, *not fixed*, *not covered*, *not pushed*,
+  *unpushed*, *not landed*, *not released*, *incomplete*, *partial(ly)*,
+  *pending*, *WIP*, *TBD* (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as
   no answer too. That list catches the common forms, not every sentence: a note
@@ -250,9 +253,9 @@ A finding counts as **answered** when:
   the review body says under its *Additional findings* list that an answer
   has this form, and a failing gate prints the instructions in its log (and
   as an error annotation in GitHub Actions). When an acknowledgement was
-  written but not counted, the log also says which finding and why: its line
-  was copied from the review, its plain fix is followed by a word that makes
-  it read as unfinished, its line has no verdict, it follows another
+  written but not counted, the log also says which finding and why: its plain
+  fix is followed by a word that makes it read as unfinished, it sits only on
+  a line copied from the review, its line has no verdict, it follows another
   handle on its line, it was submitted as a review, or its comment lacks the
   marker.
 
