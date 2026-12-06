@@ -1374,6 +1374,13 @@ def test_parse_overflow_ack_counts_a_plain_verdict(line: str) -> None:
     "- of-aaaaaaaa — fixed in 1a2b3c4 - WIP",
     "- of-aaaaaaaa — fixed by #50 - will land with the release",
     "- of-aaaaaaaa — fixed in 1a2b3c4: does that cover it?",
+    # The same plans after a comma or a space, in the fix's own clause.
+    "- of-aaaaaaaa — fixed by #50, will land with the release",
+    "- of-aaaaaaaa — fixed by #50, awaiting merge",
+    "- of-aaaaaaaa — fixed by #50 awaiting merge",
+    "- of-aaaaaaaa — fixed in 1a2b3c4 locally, will push after review",
+    "- of-aaaaaaaa — fixed in 1a2b3c4, waiting on CI",
+    "- of-aaaaaaaa — fixed in 1a2b3c4: not pushed",
 ])
 def test_parse_overflow_ack_plain_words_that_are_no_answer(line: str) -> None:
     """In-progress, negated, quoted and pasted lines answer nothing, though

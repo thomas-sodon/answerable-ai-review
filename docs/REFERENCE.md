@@ -224,7 +224,9 @@ A finding counts as **answered** when:
   line pasted from the review, even with a fix added to its end. Nor does a fix
   whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
   plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
-  *soon*, *eventually*, *TBD*, *WIP*. So `fixed by #50 once it merges` doesn't
+  *soon*, *eventually*, *TBD*, *WIP*, *will*, *awaiting*, *waiting*, *locally*.
+  So `fixed by #50 once it merges` and `fixed by #50, will land with the
+  release` don't
   count, and `fixed in abc1234: the cache is now built once` does. When a
   separator comes straight after the fix, the next clause's first words count
   as its own: `fixed by #50 — once it merges` and `fixed in abc1234 - will land
@@ -233,7 +235,7 @@ A finding counts as **answered** when:
   either, whatever the punctuation: *revert…*, *undone*, *unmerged*, *not
   merged*, *still broken*, *still open*, *still failing*, *didn't* / *did not*,
   *doesn't* / *does not*, *not yet*, *not enough*, *not fixed*, *not covered*,
-  *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD* (`fixed in abc1234 —
+  *not pushed*, *unpushed*, *not landed*, *not released*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD* (`fixed in abc1234 —
   reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
   #50. Pending review`). An explanation that happens to use one of them reads as
   no answer too. That list catches the common forms, not every sentence: a note

@@ -162,13 +162,14 @@ _ANSWER_START_RE = re.compile(
 
 
 # Words in a fix's own clause that make it a plan or a question: "fixed by #50
-# once it merges", "fixed in 1a2b3c4, right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
+# once it merges", "fixed by #50, will land with the release", "fixed in
+# 1a2b3c4 locally", "fixed in 1a2b3c4, right?".  Read only up to the end of that clause (:data:`_CLAUSE_END_RE`), so an
 # explanation after it ("fixed in 1a2b3c4: the cache is now built once") doesn't
 # count against the answer.  Plain English can't be read in full: this catches
 # the common forms, and a note that isn't an answer yet is safest written
 # without the fix words at all.
 _NOT_YET_RE = re.compile(
-    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip)\b",
+    r"\?|\b(?:once|pending|yet|later|until|soon|eventually|tbd|wip|will|awaiting|waiting|locally)\b",
     re.IGNORECASE,
 )
 
@@ -182,8 +183,8 @@ _NOT_YET_RE = re.compile(
 # of these reads as no answer: the safe side for a gate.
 _TAKEN_BACK_RE = re.compile(
     r"\b(?:revert(?:s|ed|ing)?|undone|unmerged|not\s+merged|still\s+(?:broken|open|failing|fails)"
-    r"|(?:did|does|do)(?:n['\u2019]?t|\s+not)|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?)"
-    r"|incomplete|partial(?:ly)?|pending|wip|tbd)\b",
+    r"|(?:did|does|do)(?:n['\u2019]?t|\s+not)|not\s+(?:yet|enough|fixed|complete|cover(?:s|ed)?|pushed|landed|released)"
+    r"|incomplete|partial(?:ly)?|pending|wip|tbd|unpushed)\b",
     re.IGNORECASE,
 )
 
