@@ -8,8 +8,11 @@
 # never updated. In-place checks need serial mode, batch_size 1, one check at a
 # time, no check retries, and merge_conditions identical to queue_conditions.
 # Keep the two condition lists equal. Green means CI's quality matrix and
-# pr-title passed, this repo's own AI `review` passed (or was skipped, as on
-# fork PRs) and `replies` (reply coverage) passed.
+# pr-title passed and `replies` (reply coverage) passed.
+# The AI review itself is not a condition: its review job fails whenever it
+# posts a finding, and a reply re-runs only reply coverage, so requiring it would
+# block a PR whose findings were all answered until someone pushed again. Reply
+# coverage runs after the review and fails while any finding is unanswered.
 queue_rules:
   - name: default
     batch_size: 1
@@ -21,9 +24,6 @@ queue_rules:
       - check-success = quality (3.13)
       - check-success = quality (3.14)
       - check-success = pr-title
-      - or:
-          - check-success = review
-          - check-skipped = review
       - check-success = replies
     merge_conditions:
       - base = main
@@ -32,9 +32,6 @@ queue_rules:
       - check-success = quality (3.13)
       - check-success = quality (3.14)
       - check-success = pr-title
-      - or:
-          - check-success = review
-          - check-skipped = review
       - check-success = replies
     merge_method: squash
     # release-please reads these squash commits, so each must be exactly the
