@@ -48,7 +48,11 @@ merge_queue:
   max_parallel_checks: 1
 # Queue every same-repo PR once it meets queue_conditions; omitted, Mergify
 # queues only on `@Mergifyio queue`. Fork PRs are left out: a person reviews one
-# and queues it with `@Mergifyio queue`. Needs Merge Protections activated.
+# and queues it with `@Mergifyio queue`. So is release-please's release PR:
+# merging it publishes a release and moves the v0 tag, which stays a deliberate
+# step (merge it by hand or queue it with `@Mergifyio queue`). Needs Merge
+# Protections activated.
 merge_protections_settings:
   auto_merge_conditions:
     - -from-fork
+    - -head ~= ^release-please--
