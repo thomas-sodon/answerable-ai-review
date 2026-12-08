@@ -1,10 +1,18 @@
+# Same shape as new-software-idea's, strut-cut's and claude-code-pipeline's
+# .mergify.yml (modelled on maestro's).
+#
 # In-place checks: Mergify updates each queued PR's own branch with main, waits
 # for its checks on that updated head, then merges it. main's branch protection
 # requires branches to be up to date before merging, so the default queue (which
 # tests PRs in a draft PR built on main) is refused: the PR's own branch was
 # never updated. In-place checks need serial mode, batch_size 1, one check at a
 # time, no check retries, and merge_conditions identical to queue_conditions.
-# Keep the two condition lists equal.
+# Keep the two condition lists equal. Green means CI's quality matrix and
+# pr-title passed and `replies` (reply coverage) passed.
+# The AI review must pass, as GitHub's branch protection also requires. Its job
+# fails whenever it posts a finding, and a reply re-runs only `replies`, so a PR
+# whose findings were answered by reply needs another push before it can queue.
+# `replies` fails while any finding is unanswered.
 queue_rules:
   - name: default
     batch_size: 1
@@ -16,6 +24,11 @@ queue_rules:
       - check-success = quality (3.13)
       - check-success = quality (3.14)
       - check-success = pr-title
+      # The AI review passed (it is skipped on fork PRs).
+      - or:
+          - check-success = review
+          - check-skipped = review
+      - check-success = replies
     merge_conditions:
       - base = main
       - check-success = quality (3.11)
@@ -23,6 +36,11 @@ queue_rules:
       - check-success = quality (3.13)
       - check-success = quality (3.14)
       - check-success = pr-title
+      # The AI review passed (it is skipped on fork PRs).
+      - or:
+          - check-success = review
+          - check-skipped = review
+      - check-success = replies
     merge_method: squash
     # release-please reads these squash commits, so each must be exactly the
     # Conventional Commit PR title that pr-title.yml checks. An empty body keeps
@@ -33,3 +51,13 @@ queue_rules:
 merge_queue:
   mode: serial
   max_parallel_checks: 1
+# Queue every same-repo PR once it meets queue_conditions; omitted, Mergify
+# queues only on `@Mergifyio queue`. Fork PRs are left out: a person reviews one
+# and queues it with `@Mergifyio queue`. So is release-please's release PR:
+# merging it publishes a release and moves the v0 tag, which stays a deliberate
+# step (merge it by hand or queue it with `@Mergifyio queue`). Needs Merge
+# Protections activated.
+merge_protections_settings:
+  auto_merge_conditions:
+    - -from-fork
+    - -head ~= ^release-please--
