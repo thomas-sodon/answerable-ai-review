@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.3...v0.1.4) (2026-12-11)
+
+
+### Documentation
+
+* add support and hire links ([#16](https://github.com/thomas-sodon/answerable-ai-review/issues/16)) ([d3142e2](https://github.com/thomas-sodon/answerable-ai-review/commit/d3142e2021a4b40a336edb1dbe3b691d47d685f9))
+* remove paid setup link from README ([#18](https://github.com/thomas-sodon/answerable-ai-review/issues/18)) ([19db44d](https://github.com/thomas-sodon/answerable-ai-review/commit/19db44dd83336a082d1f0149ed57aa6565ed4e18))
+
 ## [0.1.3](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.2...v0.1.3) (2026-12-06)
 
 
