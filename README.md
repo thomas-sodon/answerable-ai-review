@@ -58,7 +58,7 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 ## How it works
 
 - **Fetch:** reads the PR diff and metadata through the `gh` CLI, truncated to a
-  configurable size and file count.
+  configurable size and file count — or, with `--max-shards`, reviewed in parts.
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
   tools in the checked-out repository, so the model can look at surrounding
   code. Each finding has a severity: `bug`, `suggestion` or `nit`.
