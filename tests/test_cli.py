@@ -502,6 +502,7 @@ class TestTomlConfigIntegration:
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
+                max_shards=review_pr_mod._DEFAULT_MAX_SHARDS,
                 gh_timeout=review_pr_mod._DEFAULT_GH_TIMEOUT,
                 verify_findings=True,
                 dedupe_findings=True,
@@ -525,6 +526,7 @@ class TestTomlConfigIntegration:
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
+                max_shards=review_pr_mod._DEFAULT_MAX_SHARDS,
                 gh_timeout=60,
                 verify_findings=True,
                 dedupe_findings=True,
@@ -857,6 +859,7 @@ class TestTomlDefaultsNotFrozenAtImport:
                 github_repo="owner/repo",
                 max_diff_chars=12345,
                 max_files=7,
+                max_shards=1,
                 gh_timeout=999,
                 verify_findings=True,
                 dedupe_findings=True,
@@ -1009,3 +1012,42 @@ class TestDedupeFlag:
         out = capsys.readouterr().out
         assert "Already raised on the PR: 1" in out
         assert "a.py:4 — Race (repeats T0 (review thread on a.py:4 by @alice (open)))" in out
+
+
+class TestMaxShards:
+    """--max-shards / max_shards wire through to PRReviewer like --max-files."""
+
+    def _run(self, argv: list[str], defaults: dict[str, int]) -> object:
+        result = FakeResult(summary="clean", findings=[])
+        with (
+            patch.object(sys, "argv", argv),
+            patch("answerable.cli._load_review_defaults", return_value=defaults),
+            patch("answerable.cli.PRReviewer") as mock_cls,
+            patch("answerable.cli.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.run.return_value = result
+            mock_cls.return_value.post_review.return_value = _post_result()
+            review_pr_mod.main()
+        return mock_cls.call_args.kwargs["max_shards"]
+
+    def test_default_is_one(self) -> None:
+        assert review_pr_mod._DEFAULT_MAX_SHARDS == 1
+        assert self._run(BASE_ARGV, {}) == 1
+
+    def test_config_default_used(self) -> None:
+        assert self._run(BASE_ARGV, {"max_shards": 3}) == 3
+
+    def test_cli_wins_over_config(self) -> None:
+        assert self._run([*BASE_ARGV, "--max-shards", "4"], {"max_shards": 3}) == 4
+
+
+class TestActionMaxShards:
+    """action.yml declares max-shards and passes it through like max-files."""
+
+    ACTION = Path(__file__).resolve().parent.parent / "action.yml"
+
+    def test_input_passed_through(self) -> None:
+        text = self.ACTION.read_text(encoding="utf-8")
+        assert "\n  max-shards:\n" in text
+        assert "INPUT_MAX_SHARDS: ${{ inputs.max-shards }}" in text
+        assert '[ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")' in text

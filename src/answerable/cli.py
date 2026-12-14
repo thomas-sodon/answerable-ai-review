@@ -118,6 +118,8 @@ _OVERFLOW_ACK_NOTES = {
 
 _DEFAULT_MAX_DIFF_CHARS = 80_000
 _DEFAULT_MAX_FILES = 50
+# Diff shards reviewed separately (1 = off: truncate to one diff, as before).
+_DEFAULT_MAX_SHARDS = 1
 _DEFAULT_GH_TIMEOUT = 30
 # Reply-coverage gate default (0 = off). Stored as 0/1 alongside the int
 # options; coerced to bool at the argparse default below.
@@ -132,6 +134,7 @@ _DEFAULT_RESOLVE_FIXED_THREADS = 1
 _CONFIG_KEYS: dict[str, int] = {
     "max_diff_chars": _DEFAULT_MAX_DIFF_CHARS,
     "max_files": _DEFAULT_MAX_FILES,
+    "max_shards": _DEFAULT_MAX_SHARDS,
     "gh_timeout": _DEFAULT_GH_TIMEOUT,
     "require_comment_replies": _DEFAULT_REQUIRE_COMMENT_REPLIES,
     "verify_findings": _DEFAULT_VERIFY_FINDINGS,
@@ -209,6 +212,15 @@ def main() -> None:
         default=toml_defaults.get("max_files", _DEFAULT_MAX_FILES),
     )
     parser.add_argument(
+        "--max-shards", type=int,
+        default=toml_defaults.get("max_shards", _DEFAULT_MAX_SHARDS),
+        help=(
+            "Review a diff too large for one review in up to this many parts, "
+            "each within --max-diff-chars/--max-files, instead of dropping "
+            "its largest files (1 = off)"
+        ),
+    )
+    parser.add_argument(
         "--gh-timeout", type=int,
         default=toml_defaults.get("gh_timeout", _DEFAULT_GH_TIMEOUT),
     )
@@ -270,6 +282,7 @@ def main() -> None:
         github_repo=args.repo,
         max_diff_chars=args.max_diff_chars,
         max_files=args.max_files,
+        max_shards=args.max_shards,
         gh_timeout=args.gh_timeout,
         verify_findings=not args.skip_verification,
         dedupe_findings=not args.skip_dedupe,

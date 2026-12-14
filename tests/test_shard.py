@@ -1,0 +1,241 @@
+"""Tests for the pure diff shard packer."""
+
+from __future__ import annotations
+
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from answerable.review import PRReviewer
+from answerable.shard import (
+    ShardPlan,
+    chunk_path,
+    is_noise_chunk,
+    omitted_note,
+    plan_shards,
+    shard_header,
+    split_file_chunks,
+)
+
+
+def _file(path: str, body_lines: int = 1, tag: str = "x") -> str:
+    lines = "".join(f"+{tag}{i}\n" for i in range(body_lines))
+    return (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+        f"@@ -1,0 +1,{body_lines} @@\n{lines}"
+    )
+
+
+def _hunks(path: str, count: int, lines_per_hunk: int = 3) -> str:
+    header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+    hunks = "".join(
+        f"@@ -{i * 10 + 11},0 +{i * 10 + 11},{lines_per_hunk} @@\n"
+        + "".join(f"+h{i}l{j}\n" for j in range(lines_per_hunk))
+        for i in range(count)
+    )
+    return header + hunks
+
+
+def test_helpers() -> None:
+    chunk = _file("a.py")
+    assert split_file_chunks(chunk + "\n  \n" + _file("b.py")) == [chunk + "\n  \n", _file("b.py")]
+    assert chunk_path(chunk) == "a.py"
+    assert chunk_path("preamble text\n") is None
+    assert is_noise_chunk(_file("yarn.lock")) is True
+    assert is_noise_chunk(chunk) is False
+    assert is_noise_chunk("preamble\n") is False
+    assert omitted_note(2) == "\n[2 file(s) omitted due to size limits]\n"
+
+
+def test_plan_is_frozen() -> None:
+    plan = plan_shards(_file("a.py"), max_diff_chars=1000, max_files=5, max_shards=2)
+    with pytest.raises(FrozenInstanceError):
+        plan.omitted = 3  # type: ignore[misc]
+
+
+def test_empty_diff() -> None:
+    assert plan_shards("", max_diff_chars=100, max_files=5, max_shards=3) == ShardPlan((), (), 0)
+
+
+@pytest.mark.parametrize(
+    ("chars", "files", "shards"), [(0, 5, 3), (-1, 5, 3), (100, 0, 3), (100, 5, 0)],
+)
+def test_non_positive_budget_yields_no_shards(chars: int, files: int, shards: int) -> None:
+    diff = _file("a.py") + _file("b.py")
+    plan = plan_shards(diff, max_diff_chars=chars, max_files=files, max_shards=shards)
+    assert plan == ShardPlan(shards=(), files=(), omitted=2)
+
+
+def test_fits_in_one_shard_equals_truncated_diff() -> None:
+    diff = _file("a.py") + _file("b.py")
+    plan = plan_shards(diff, max_diff_chars=10_000, max_files=50, max_shards=4)
+    assert plan.shards == (diff,)
+    assert plan.files == (frozenset({"a.py", "b.py"}),)
+    assert plan.omitted == 0
+    reviewer = PRReviewer("o/r", max_diff_chars=10_000, max_files=50)
+    assert reviewer._truncate_diff(diff) == plan.shards[0]
+
+
+def test_order_preserved_and_budget_respected() -> None:
+    a, b, c = _file("a.py", 5), _file("b.py", 30), _file("c.py", 5)
+    budget = len(b) + 1
+    plan = plan_shards(a + b + c, max_diff_chars=budget, max_files=50, max_shards=5)
+    assert plan.shards == (a, b, c)
+    assert all(len(s) <= budget for s in plan.shards)
+    assert plan.files == (frozenset({"a.py"}), frozenset({"b.py"}), frozenset({"c.py"}))
+
+
+def test_next_fit_packs_adjacent_small_files() -> None:
+    a, b, c = _file("a.py"), _file("b.py"), _file("c.py")
+    plan = plan_shards(a + b + c, max_diff_chars=len(a) + len(b), max_files=50, max_shards=5)
+    assert plan.shards == (a + b, c)
+
+
+def test_max_files_per_shard() -> None:
+    files = [_file(f"f{i}.py") for i in range(5)]
+    plan = plan_shards("".join(files), max_diff_chars=100_000, max_files=2, max_shards=5)
+    assert plan.shards == (files[0] + files[1], files[2] + files[3], files[4])
+
+
+def test_noise_files_skipped() -> None:
+    real = _file("app.py")
+    diff = _file("package-lock.json") + real + _file("x.min.js")
+    plan = plan_shards(diff, max_diff_chars=len(real), max_files=50, max_shards=3)
+    assert plan.shards == (real,)
+    assert plan.omitted == 0
+
+
+def test_omitted_files_noted_on_last_shard() -> None:
+    files = [_file(f"f{i}.py", 10) for i in range(4)]
+    plan = plan_shards("".join(files), max_diff_chars=len(files[0]), max_files=50, max_shards=2)
+    assert plan.omitted == 2
+    assert plan.shards == (files[0], files[1] + omitted_note(2))
+
+
+def test_oversized_file_split_by_hunk_with_header_repeated() -> None:
+    big = _hunks("big.py", 4)
+    header = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n"
+    hunk_len = (len(big) - len(header)) // 4
+    budget = len(header) + 2 * hunk_len
+    plan = plan_shards(big, max_diff_chars=budget, max_files=50, max_shards=5)
+    assert len(plan.shards) == 2
+    assert all(s.startswith(header) for s in plan.shards)
+    assert all(len(s) <= budget for s in plan.shards)
+    assert plan.files == (frozenset({"big.py"}), frozenset({"big.py"}))
+    # Every added line is attributed to big.py at its original line number.
+    lines: set[int] = set()
+    for shard in plan.shards:
+        lines |= PRReviewer._parse_diff_lines(shard)["big.py"]
+    assert lines == PRReviewer._parse_diff_lines(big)["big.py"]
+
+
+def test_partially_included_file_is_truncated_not_omitted() -> None:
+    big = _hunks("big.py", 4)
+    header_len = len("diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n")
+    hunk_len = (len(big) - header_len) // 4
+    plan = plan_shards(
+        big + _file("z.py"), max_diff_chars=header_len + hunk_len, max_files=50, max_shards=2,
+    )
+    assert len(plan.shards) == 2
+    assert plan.omitted == 1
+    # big.py goes on past part 2: marked truncated, then z.py noted omitted.
+    assert plan.shards[-1].endswith("\n[truncated]\n" + omitted_note(1))
+    assert "[truncated]" not in plan.shards[0]
+
+
+def test_file_cut_short_without_omissions_is_marked_truncated() -> None:
+    big = _hunks("big.py", 5)
+    header = "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n"
+    hunk_len = (len(big) - len(header)) // 5
+    plan = plan_shards(
+        big, max_diff_chars=len(header) + 2 * hunk_len, max_files=50, max_shards=2,
+    )
+    assert plan.omitted == 0
+    assert len(plan.shards) == 2
+    assert plan.shards[-1].endswith("+h3l2\n\n[truncated]\n")
+    assert "h4l0" not in "".join(plan.shards)
+
+
+def test_file_ending_whole_at_shard_limit_is_not_marked() -> None:
+    files = [_file(f"f{i}.py", 10) for i in range(2)]
+    plan = plan_shards("".join(files), max_diff_chars=len(files[0]), max_files=50, max_shards=1)
+    assert plan.shards == (files[0] + omitted_note(1),)
+
+
+def test_cut_short_after_hard_cut_piece_keeps_one_marker() -> None:
+    header = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n"
+    huge = "@@ -1,0 +1,40 @@\n" + "".join(f"+l{i}\n" for i in range(40))
+    small = "@@ -90,0 +90,1 @@\n+s\n"
+    budget = len(header) + len(small) + 20
+    plan = plan_shards(header + huge + small, max_diff_chars=budget, max_files=50, max_shards=1)
+    assert plan.shards == ((header + huge)[:budget] + "\n[truncated]\n",)
+
+
+def test_oversized_hunk_hard_cut() -> None:
+    big = _hunks("big.py", 2, lines_per_hunk=50)
+    budget = 200
+    plan = plan_shards(big, max_diff_chars=budget, max_files=50, max_shards=5)
+    assert len(plan.shards) == 2
+    for shard in plan.shards:
+        assert shard.endswith("\n[truncated]\n")
+        assert len(shard) == budget + len("\n[truncated]\n")
+
+
+def test_oversized_hunk_followed_by_small_hunk() -> None:
+    header = "diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n"
+    huge = "@@ -1,0 +1,40 @@\n" + "".join(f"+l{i}\n" for i in range(40))
+    small = "@@ -90,0 +90,1 @@\n+s\n"
+    budget = len(header) + len(small) + 20
+    plan = plan_shards(header + huge + small, max_diff_chars=budget, max_files=50, max_shards=5)
+    assert plan.shards == (
+        (header + huge)[:budget] + "\n[truncated]\n",
+        header + small,
+    )
+
+
+def test_oversized_file_without_hunks_hard_cut() -> None:
+    binary = "diff --git a/img.png b/img.png\nBinary files differ " + "x" * 200 + "\n"
+    plan = plan_shards(binary, max_diff_chars=50, max_files=50, max_shards=3)
+    assert plan.shards == (binary[:50] + "\n[truncated]\n",)
+
+
+def test_oversized_headerless_diff_hard_cut_not_split_by_hunk() -> None:
+    diff = (
+        "--- a/x.py\n+++ b/x.py\n@@ -1,1 +1,2 @@\n a\n+" + "x" * 60 + "\n"
+        "--- a/y.py\n+++ b/y.py\n@@ -10,1 +10,2 @@\n b\n+" + "y" * 60 + "\n"
+    )
+    plan = plan_shards(diff, max_diff_chars=120, max_files=50, max_shards=4)
+    assert plan.shards == (diff[:120] + "\n[truncated]\n",)
+    assert plan.files == (frozenset(),)
+
+
+def test_preamble_without_path_has_no_file() -> None:
+    preamble = "From abc\nSubject: x\n"
+    a = _file("a.py")
+    plan = plan_shards(preamble + a, max_diff_chars=len(a), max_files=50, max_shards=3)
+    assert plan.shards == (preamble, a)
+    assert plan.files == (frozenset(), frozenset({"a.py"}))
+    assert shard_header(plan, 1) == (
+        "[Diff part 2 of 2. Other parts of this PR are reviewed separately; "
+        "files in other parts: (none)]\n"
+    )
+
+
+def test_shard_header_lists_other_files() -> None:
+    plan = ShardPlan(
+        shards=("x", "y", "z"),
+        files=(frozenset({"b.py", "a.py"}), frozenset({"c.py"}), frozenset({"a.py", "d.py"})),
+        omitted=0,
+    )
+    assert shard_header(plan, 1) == (
+        "[Diff part 2 of 3. Other parts of this PR are reviewed separately; "
+        "files in other parts: a.py, b.py, d.py]\n"
+    )
+
+
+def test_shard_header_caps_file_list() -> None:
+    names = [f"f{i:02d}.py" for i in range(25)]
+    plan = ShardPlan(shards=("x", "y"), files=(frozenset(), frozenset(names)), omitted=0)
+    header = shard_header(plan, 0)
+    assert ", ".join(names[:20]) + ", … (+5 more)]" in header
+    assert "f20.py" not in header
