@@ -68,3 +68,19 @@ class TestEnvOverrides:
         with patch("answerable.cli.Path.cwd", return_value=cwd):
             result = _load_review_defaults()
         assert result == {"gh_timeout": 45}
+
+
+class TestMaxShardsPrecedence:
+    def test_file_then_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        (cwd / "answerable.toml").write_text("[review]\nmax_shards = 3\n")
+        with patch("answerable.cli.Path.cwd", return_value=cwd):
+            assert _load_review_defaults()["max_shards"] == 3
+            monkeypatch.setenv("ANSWERABLE_MAX_SHARDS", "5")
+            assert _load_review_defaults()["max_shards"] == 5
+
+    def test_invalid_env_value_ignored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ANSWERABLE_MAX_SHARDS", "many")
+        with patch("answerable.cli.Path.cwd", return_value=tmp_path):
+            assert _load_review_defaults() == {}

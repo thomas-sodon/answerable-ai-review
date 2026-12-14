@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -23,17 +24,19 @@ from answerable.prompt import (
     VERIFY_FINDINGS_PROMPT,
 )
 from answerable.sdk import REVIEW_EFFORT, REVIEW_MODEL, QueryOptions, query
+from answerable.shard import (
+    ShardPlan,
+    is_noise_chunk,
+    omitted_note,
+    plan_shards,
+    shard_header,
+    split_file_chunks,
+)
 
 if TYPE_CHECKING:
     from answerable.github import CodeHost
 
 logger = logging.getLogger("answerable")
-
-# File patterns to skip when truncating large diffs.
-_SKIP_PATTERNS = re.compile(
-    r"(^package-lock\.json$|^yarn\.lock$|^Pipfile\.lock$|^poetry\.lock$"
-    r"|\.min\.js$|\.min\.css$|\.generated\.|\.lock$)",
-)
 
 # Words too common to be meaningful for matching findings to issues.
 _STOP_WORDS = frozenset({
@@ -897,6 +900,7 @@ class PRReviewer:
         gh_timeout: int = 30,
         max_diff_chars: int = 80_000,
         max_files: int = 50,
+        max_shards: int = 1,
         code_host: CodeHost | None = None,
         verify_findings: bool = True,
         dedupe_findings: bool = True,
@@ -908,6 +912,7 @@ class PRReviewer:
         self._resolve_fixed = resolve_fixed
         self._max_diff_chars = max_diff_chars
         self._max_files = max_files
+        self._max_shards = max_shards
         self._host = code_host or GitHubClient(
             github_repo, timeout=gh_timeout,
         )
@@ -1185,23 +1190,11 @@ class PRReviewer:
 
         # A budget of zero or less means no diff content should be returned.
         if self._max_diff_chars <= 0:
-            raw_parts = re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE)
-            count = sum(1 for p in raw_parts if p.strip())
-            return f"\n[{count} file(s) omitted due to size limits]\n"
+            return omitted_note(len(split_file_chunks(diff)))
 
-        # Split into per-file chunks (keep the header with each chunk)
-        parts = re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE)
-        parts = [p for p in parts if p.strip()]
-
-        # Filter out noisy files
-        filtered: list[str] = []
-        for part in parts:
-            first_line = part.split("\n", 1)[0]
-            # Extract filename from "diff --git a/path b/path"
-            match = re.search(r" b/(.+)$", first_line)
-            if match and _SKIP_PATTERNS.search(match.group(1)):
-                continue
-            filtered.append(part)
+        # Split into per-file chunks (keep the header with each chunk) and
+        # filter out noisy files.
+        filtered = [p for p in split_file_chunks(diff) if not is_noise_chunk(p)]
 
         # Limit file count
         omitted = 0
@@ -1222,7 +1215,7 @@ class PRReviewer:
 
         result = "".join(filtered)
         if omitted:
-            result += f"\n[{omitted} file(s) omitted due to size limits]\n"
+            result += omitted_note(omitted)
         return result
 
     @staticmethod
@@ -1285,12 +1278,27 @@ class PRReviewer:
     # ------------------------------------------------------------------
 
     async def review(self, pr_number: int) -> ReviewResult:
-        """Run the AI code review and return structured findings."""
+        """Run the AI code review and return structured findings.
+
+        With ``max_shards`` > 1 and a diff that does not fit one shard
+        (:func:`~answerable.shard.plan_shards`), the diff is reviewed in parts
+        by :meth:`_review_sharded` instead of being truncated.
+        """
         diff = self.get_pr_diff(pr_number)
         if not diff.strip():
             return ReviewResult(summary="No changes to review.")
 
         info = self.get_pr_info(pr_number)
+        if self._max_shards > 1:
+            plan = plan_shards(
+                diff,
+                max_diff_chars=self._max_diff_chars,
+                max_files=self._max_files,
+                max_shards=self._max_shards,
+            )
+            if len(plan.shards) > 1:
+                return await self._review_sharded(pr_number, diff, info, plan)
+
         truncated_diff = self._truncate_diff(diff)
 
         prompt = CODE_REVIEW_PROMPT.format(
@@ -1313,6 +1321,25 @@ class PRReviewer:
                 diff=diff,
             )
 
+        findings, summary = self._parse_review_data(data)
+        result = ReviewResult(
+            findings=findings,
+            summary=summary,
+            tokens_used=sdk_result.usage.total_tokens,
+            cost_usd=sdk_result.usage.total_cost_usd,
+            diff=diff,
+        )
+        if self._verify_findings and result.findings:
+            await self._verify(result, info, truncated_diff)
+        if self._dedupe_findings and result.findings:
+            await self._dedupe(pr_number, result)
+        if self._resolve_fixed:
+            await self._check_fixed(pr_number, result, info, truncated_diff)
+        return result
+
+    @staticmethod
+    def _parse_review_data(data: Any) -> tuple[list[ReviewFinding], Any]:
+        """Normalise parsed review JSON into ``(findings, summary)``."""
         findings: list[ReviewFinding] = []
         if not isinstance(data, dict):
             # Model returned a non-object (e.g., a bare list).  Wrap it so
@@ -1350,20 +1377,100 @@ class PRReviewer:
                 fix_plan=item.get("fix_plan") or "",
                 suggested_code=item.get("suggested_code"),
             ))
+        return findings, data.get("summary", "")
 
-        result = ReviewResult(
-            findings=findings,
-            summary=data.get("summary", ""),
-            tokens_used=sdk_result.usage.total_tokens,
-            cost_usd=sdk_result.usage.total_cost_usd,
-            diff=diff,
-        )
+    @staticmethod
+    def _absorb_usage(target: ReviewResult, source: ReviewResult) -> None:
+        """Add *source*'s usage to *target*'s (cost stays ``None`` if both are)."""
+        target.tokens_used += source.tokens_used
+        if source.cost_usd is not None:
+            target.cost_usd = (target.cost_usd or 0.0) + source.cost_usd
+
+    async def _review_sharded(
+        self,
+        pr_number: int,
+        diff: str,
+        info: dict[str, str],
+        plan: ShardPlan,
+    ) -> ReviewResult:
+        """Review *diff* as the shards of *plan*, one concurrent query each.
+
+        Each shard's diff is prefixed with :func:`~answerable.shard.shard_header`
+        so the reviewer knows the rest of the PR is reviewed separately.  A
+        shard whose response does not parse contributes no findings and a
+        summary note; a shard whose query raises propagates.  Findings keep
+        shard order, then in-shard order.  Verification and the fix check run
+        per shard against that shard's diff; dedupe runs once over all
+        findings.  ``result.diff`` is the full diff.
+        """
+        texts = [shard_header(plan, i) + text for i, text in enumerate(plan.shards)]
+        responses = await asyncio.gather(*(
+            query(
+                prompt=CODE_REVIEW_PROMPT.format(
+                    pr_title=info["title"],
+                    pr_body=info["body"] or "(no description)",
+                    diff=text,
+                ),
+                options=_review_query_options(),
+            )
+            for text in texts
+        ))
+
+        result = ReviewResult(diff=diff)
+        per_shard: list[list[ReviewFinding]] = []
+        parsed: list[bool] = []
+        summaries: list[str] = []
+        for idx, sdk_result in enumerate(responses):
+            self._absorb_usage(result, ReviewResult(
+                tokens_used=sdk_result.usage.total_tokens,
+                cost_usd=sdk_result.usage.total_cost_usd,
+            ))
+            label = f"Part {idx + 1} of {len(texts)}"
+            try:
+                data = sdk_result.parse_json()
+            except (json.JSONDecodeError, ValueError):
+                logger.warning(
+                    "Failed to parse review JSON for diff part %d of %d; "
+                    "it contributes no findings", idx + 1, len(texts),
+                )
+                per_shard.append([])
+                parsed.append(False)
+                summaries.append(f"{label}: (review response could not be parsed)")
+                continue
+            findings, summary = self._parse_review_data(data)
+            per_shard.append(findings)
+            parsed.append(True)
+            summaries.append(f"{label}: {summary}")
+        result.summary = "\n\n".join(summaries)
+        result.findings = [f for shard in per_shard for f in shard]
+
         if self._verify_findings and result.findings:
-            await self._verify(result, info, truncated_diff)
+            verified = [ReviewResult(findings=f) for f in per_shard]
+            await asyncio.gather(*(
+                self._verify(part, info, text)
+                for part, text in zip(verified, texts, strict=True)
+                if part.findings
+            ))
+            result.findings = []
+            for part in verified:
+                result.findings.extend(part.findings)
+                result.refuted.extend(part.refuted)
+                result.revised.extend(part.revised)
+                self._absorb_usage(result, part)
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
-        if self._resolve_fixed:
-            await self._check_fixed(pr_number, result, info, truncated_diff)
+        # As in the single review, a review that did not parse runs no fix
+        # check: its findings are unknown, so the threads it would have
+        # claimed cannot be excluded.  Per shard, threads routed to an
+        # unparsed part stay open; with no part parsed the check is skipped.
+        if self._resolve_fixed and any(parsed):
+            await self._check_fixed(
+                pr_number, result, info, texts[0],
+                shards=[
+                    (text if ok else None, files)
+                    for text, files, ok in zip(texts, plan.files, parsed, strict=True)
+                ],
+            )
         return result
 
     # ------------------------------------------------------------------
@@ -1738,6 +1845,7 @@ class PRReviewer:
         result: ReviewResult,
         info: dict[str, str],
         truncated_diff: str,
+        shards: list[tuple[str | None, frozenset[str]]] | None = None,
     ) -> None:
         """Find open review threads whose defect the current code no longer has.
 
@@ -1755,6 +1863,15 @@ class PRReviewer:
         failed fetch or query, an unparseable response, a missing verdict, or
         a ``fixed`` verdict without a reason leaves the thread open.  Usage is
         added to the result's totals.
+
+        With *shards* (``(diff, files)`` per part of a sharded review), one
+        session runs per shard, concurrently, each seeing that shard's diff
+        and the candidates routed to it: a thread goes to the first shard
+        whose diff shows its path at its line, else the first shard holding
+        its path (a file split by hunk spans several), else the first shard.
+        A shard whose diff is ``None`` (its review did not parse) leaves the
+        threads routed to it open, failing closed.  A shard with no
+        candidates makes no call.  *truncated_diff* is then unused.
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
@@ -1774,7 +1891,49 @@ class PRReviewer:
         ]
         if not candidates:
             return
+        if shards is None:
+            await self._check_fixed_candidates(result, info, truncated_diff, candidates)
+            return
 
+        lines = [
+            self._parse_diff_lines(shard_diff) if shard_diff else {}
+            for shard_diff, _ in shards
+        ]
+        routed: list[list[ReviewThread]] = [[] for _ in shards]
+        for thread in candidates:
+            holding = [i for i, (_, files) in enumerate(shards) if thread.path in files]
+            idx = next(
+                (i for i in holding if thread.line in lines[i].get(thread.path, ())),
+                holding[0] if holding else 0,
+            )
+            if shards[idx][0] is None:
+                logger.info(
+                    "Fix check left the thread in %s open: the review of diff "
+                    "part %d did not parse", thread.path, idx + 1,
+                )
+                continue
+            routed[idx].append(thread)
+        parts = [ReviewResult() for _ in shards]
+        await asyncio.gather(*(
+            self._check_fixed_candidates(part, info, shard_diff, threads)
+            for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
+            if threads and shard_diff is not None
+        ))
+        for part in parts:
+            result.fixed.extend(part.fixed)
+            self._absorb_usage(result, part)
+
+    async def _check_fixed_candidates(
+        self,
+        result: ReviewResult,
+        info: dict[str, str],
+        truncated_diff: str,
+        candidates: list[ReviewThread],
+    ) -> None:
+        """Run one fix-check session over *candidates* against *truncated_diff*.
+
+        See :meth:`_check_fixed`; fixed threads and usage go to *result*.
+        """
         thread_text, shown = self._format_fix_candidates(candidates)
         prompt = FIX_CHECK_PROMPT.format(
             pr_title=info["title"],

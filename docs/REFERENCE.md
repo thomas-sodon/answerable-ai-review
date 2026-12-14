@@ -28,6 +28,7 @@ the thread open and does not fail the run, but it is logged as a warning and, un
 answerable --repo owner/repo --pr 42                     # review and post
 answerable --repo owner/repo --pr 42 --dry-run           # print findings, post nothing
 answerable --repo owner/repo --pr 42 --max-diff-chars 100000 --max-files 75
+answerable --repo owner/repo --pr 42 --max-shards 3              # review a large diff in up to 3 parts
 answerable --repo owner/repo --pr 42 --require-comment-replies   # reply-coverage audit only
 answerable --repo owner/repo --pr 42 --skip-verification         # post findings unverified
 answerable --repo owner/repo --pr 42 --skip-dedupe               # don't drop findings already raised on the PR
@@ -40,6 +41,7 @@ answerable --repo owner/repo --pr 42 --skip-resolve-fixed        # don't resolve
 | `--pr` | (required) | Pull request number |
 | `--max-diff-chars` | `80000` | Diff characters sent to the model before truncation |
 | `--max-files` | `50` | Files included from the diff |
+| `--max-shards` | `1` | Review a diff too large for one review in up to this many parts instead of truncating it (`1` = off; see [Diff sharding](#diff-sharding)) |
 | `--gh-timeout` | `30` | Timeout in seconds for each `gh` call |
 | `--dry-run` | off | Print the summary and findings to stdout instead of posting |
 | `--require-comment-replies` | off | Check-only mode: skip the review, audit reply coverage |
@@ -170,6 +172,36 @@ open thread is a candidate.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input.
 
+## Diff sharding
+
+By default a diff larger than `--max-diff-chars` (or with more than
+`--max-files` files) is truncated: lockfiles and generated files are dropped,
+then the largest files, until it fits — so the biggest changes go unreviewed.
+With `--max-shards N` (N > 1), the diff is instead packed, in its original
+file order, into at most N parts, each within `--max-diff-chars` and
+`--max-files`:
+
+- A file larger than `--max-diff-chars` is split at `@@` hunk boundaries, its
+  `diff --git`/`---`/`+++` header repeated on every piece; a single hunk larger
+  than the budget is cut with `[truncated]`, as today.
+- Each part is reviewed by its own concurrent session, told which files the
+  other parts hold so it does not report them missing. Verification and the
+  [fix check](#resolve-fixed-threads) also run per part, against that part's
+  diff; dedupe runs once over all findings. Token use and cost are summed.
+- A part whose response does not parse contributes no findings (the summary
+  says so); a part whose session fails fails the run, as a single review does.
+- What does not fit in N parts is left out, and the last part notes
+  `[N file(s) omitted due to size limits]`. Only files with no text in any
+  part are counted; a file whose later hunks were left out is truncated, not
+  omitted, and marked `[truncated]` where its text stops.
+- In the fix check, a thread goes to the part whose diff shows its line, else
+  the first part holding its file, else the first part. Threads sent to a part
+  whose review did not parse stay open, and when no part parsed the fix check
+  is skipped, as it is when a single review does not parse.
+
+A diff that fits in one part is reviewed exactly as without sharding, with a
+single session, so the option costs nothing on small PRs.
+
 ## Exit codes
 
 | Mode | Exit `0` | Exit `1` |
@@ -271,7 +303,7 @@ A finding counts as **answered** when:
 ## Configuration
 
 Command-line options always win. Defaults for `max_diff_chars`, `max_files`,
-`gh_timeout`, `require_comment_replies`, `verify_findings` and `dedupe_findings` can also come from a config file
+`max_shards`, `gh_timeout`, `require_comment_replies`, `verify_findings` and `dedupe_findings` can also come from a config file
 and/or environment variables.
 
 **Config file.** The first of these files that exists and has a non-empty
@@ -284,6 +316,7 @@ and/or environment variables.
 [review]
 max_diff_chars = 80000
 max_files = 50
+max_shards = 1                # >1 = review a large diff in up to this many parts
 gh_timeout = 30
 require_comment_replies = 0   # 1 = run in reply-coverage audit mode by default
 verify_findings = 1           # 0 = skip adversarial verification of findings
@@ -295,7 +328,7 @@ A file that fails to parse is ignored; a value that is not an integer falls
 back to its default.
 
 **Environment variables** override the config file:
-`ANSWERABLE_MAX_DIFF_CHARS`, `ANSWERABLE_MAX_FILES`,
+`ANSWERABLE_MAX_DIFF_CHARS`, `ANSWERABLE_MAX_FILES`, `ANSWERABLE_MAX_SHARDS`,
 `ANSWERABLE_GH_TIMEOUT`, `ANSWERABLE_REQUIRE_COMMENT_REPLIES`,
 `ANSWERABLE_VERIFY_FINDINGS`, `ANSWERABLE_DEDUPE_FINDINGS`,
 `ANSWERABLE_RESOLVE_FIXED_THREADS` (integers; blank or non-integer values are ignored).
@@ -317,7 +350,7 @@ The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
 | `verify-findings` | `true` | `false` skips the [adversarial verification](#adversarial-verification) pass |
 | `dedupe-findings` | `true` | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
 | `resolve-fixed-threads` | `true` | `false` skips the pass that [resolves threads whose defect is fixed](#resolve-fixed-threads) |
-| `max-diff-chars`, `max-files`, `gh-timeout` | tool defaults | Passed through to the CLI |
+| `max-diff-chars`, `max-files`, `max-shards`, `gh-timeout` | tool defaults | Passed through to the CLI |
 | `python-version` | `3.14` | Python used to run the reviewer |
 
 The step's exit status is the CLI's exit code, so the job fails exactly when

@@ -54,6 +54,10 @@ inputs:
     description: Maximum number of files included from the diff (empty = tool default).
     required: false
     default: ""
+  max-shards:
+    description: Review a diff too large for one review in up to this many parts instead of dropping its largest files (empty = tool default, 1 = off).
+    required: false
+    default: ""
   gh-timeout:
     description: Timeout in seconds for each gh CLI call (empty = tool default).
     required: false
@@ -89,6 +93,7 @@ runs:
         INPUT_RESOLVE_FIXED_THREADS: ${{ inputs.resolve-fixed-threads }}
         INPUT_MAX_DIFF_CHARS: ${{ inputs.max-diff-chars }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
+        INPUT_MAX_SHARDS: ${{ inputs.max-shards }}
         INPUT_GH_TIMEOUT: ${{ inputs.gh-timeout }}
       run: |
         set -euo pipefail
@@ -116,5 +121,6 @@ runs:
         [ "$INPUT_RESOLVE_FIXED_THREADS" = "false" ] && args+=(--skip-resolve-fixed)
         [ -n "$INPUT_MAX_DIFF_CHARS" ] && args+=(--max-diff-chars "$INPUT_MAX_DIFF_CHARS")
         [ -n "$INPUT_MAX_FILES" ] && args+=(--max-files "$INPUT_MAX_FILES")
+        [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
         answerable "${args[@]}"
