@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.4](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.3...v0.1.4) (2026-12-15)
+
+
+### Features
+
+* shard large diffs instead of truncating them ([#20](https://github.com/thomas-sodon/answerable-ai-review/issues/20)) ([2b678b3](https://github.com/thomas-sodon/answerable-ai-review/commit/2b678b3772ec7c7f2bc9b789393fc206f39bb407))
+
+
+### Documentation
+
+* add support and hire links ([#16](https://github.com/thomas-sodon/answerable-ai-review/issues/16)) ([d3142e2](https://github.com/thomas-sodon/answerable-ai-review/commit/d3142e2021a4b40a336edb1dbe3b691d47d685f9))
+* remove paid setup link from README ([#18](https://github.com/thomas-sodon/answerable-ai-review/issues/18)) ([19db44d](https://github.com/thomas-sodon/answerable-ai-review/commit/19db44dd83336a082d1f0149ed57aa6565ed4e18))
+* same offer name as the site ([#21](https://github.com/thomas-sodon/answerable-ai-review/issues/21)) ([657f388](https://github.com/thomas-sodon/answerable-ai-review/commit/657f388986cd5de3fc9747d52fd1685ed97140e8))
+* take payment for services through Upwork ([#19](https://github.com/thomas-sodon/answerable-ai-review/issues/19)) ([f11c66a](https://github.com/thomas-sodon/answerable-ai-review/commit/f11c66a1d83e3292edb7cf84364f461df079684b))
+
 ## [0.1.3](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.2...v0.1.3) (2026-12-06)
 
 
