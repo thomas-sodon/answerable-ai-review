@@ -119,7 +119,15 @@ jobs:
             [ "$state" != "completed" ] || break
             sleep 20
           done
+          if [ "$state" != "completed" ]; then
+            echo "::error::The AI review run is still going. Re-run this job once it finishes."
+            exit 1
+          fi
           job="$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "replies") | .databaseId')"
+          if [ -z "$job" ]; then
+            echo "::error::The AI review run has no replies job to re-run."
+            exit 1
+          fi
           gh api -X POST "repos/$GH_REPO/actions/jobs/$job/rerun" --silent
 ```
 
