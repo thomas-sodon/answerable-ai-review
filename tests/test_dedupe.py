@@ -282,6 +282,18 @@ async def test_runs_after_verification_on_its_output() -> None:
     assert result.duplicates[0].existing == "R0 (review summary)"
 
 
+@pytest.mark.asyncio
+async def test_finding_with_a_similar_title_is_left_to_the_session() -> None:
+    """Shared words don't settle it: the session sees the finding and decides."""
+    own_thread = _thread("\U0001f41b **Lock never released**\n\nd", line=3)
+    result, mock_query = await _run(
+        _host(threads=[own_thread]), _review(), _result({"duplicates": []}),
+    )
+    prompt = mock_query.await_args_list[1].kwargs["prompt"]
+    assert "Lock never acquired" in prompt.split("## Existing feedback")[0]
+    assert "Lock never acquired" in [f.title for f in result.findings]
+
+
 def test_long_items_are_clipped_and_budget_enforced(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

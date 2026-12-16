@@ -10,7 +10,7 @@ Counting rule for the omission note: a file is *omitted* only when none of
 its text made it into any shard.  A file split at hunk boundaries whose
 later pieces did not fit is *truncated*, not omitted: it is not counted, and
 the last shard, which ends with that file's last included piece, carries a
-``[truncated]`` marker right after it.
+``[truncated]`` marker right after it.  :class:`Unreviewed` names both kinds.
 """
 
 from __future__ import annotations
@@ -33,6 +33,19 @@ _TRUNCATED_MARKER = "\n[truncated]\n"
 # Most file names listed in a shard header before the list is clipped.
 _HEADER_FILE_CAP = 20
 
+# Most file names per list in :func:`unreviewed_note`, and most characters of one.
+_NOTE_FILE_CAP = 20
+_NAME_CHARS = 200
+
+# Characters :func:`display_name` replaces.  The PR's author picks file names,
+# and one is shown on a single line, inside a code span, in a review body that
+# :func:`~answerable.review._parse_overflow_findings` reads back: so no control
+# or text-direction characters, no backtick, and none of ``<``, ``>`` and ``*``,
+# which the overflow sentinels and the legacy overflow header are made of.
+_UNSAFE_NAME_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069<>*`]",
+)
+
 
 def split_file_chunks(diff: str) -> list[str]:
     """Split *diff* on ``diff --git`` boundaries, dropping blank chunks."""
@@ -51,6 +64,57 @@ def is_noise_chunk(chunk: str) -> bool:
     return bool(path and _SKIP_PATTERNS.search(path))
 
 
+def file_name(chunk: str) -> str:
+    """Name a chunk's file for people: :func:`chunk_path`, else its header.
+
+    Git quotes a path holding non-ASCII or special characters, and
+    :func:`chunk_path` doesn't read those, so the ``diff --git`` line stands in.
+    """
+    first_line = chunk.split("\n", 1)[0]
+    if not first_line.startswith("diff --git "):
+        return "(unnamed file)"
+    return chunk_path(chunk) or first_line.removeprefix("diff --git ").strip() or "(unnamed file)"
+
+
+def display_name(name: str) -> str:
+    """Return *name* safe to show in a log line, an annotation or a code span."""
+    return _UNSAFE_NAME_RE.sub("?", name)[:_NAME_CHARS]
+
+
+@dataclass(frozen=True)
+class Unreviewed:
+    """Names of the files the size limits kept from a full review.
+
+    ``omitted`` files were left out entirely; ``cut`` files were reviewed only
+    in part.  Noise files, which are skipped on purpose, are in neither.
+    """
+
+    omitted: tuple[str, ...] = ()
+    cut: tuple[str, ...] = ()
+
+
+def unreviewed_note(unreviewed: Unreviewed, cap: int | None = _NOTE_FILE_CAP) -> str:
+    """One line naming the files in *unreviewed*, or ``""`` if there are none.
+
+    Each list is clipped to *cap* names (``None`` for no limit).
+    """
+    lists: list[str] = []
+    for label, names in (("Left out", unreviewed.omitted), ("Cut short", unreviewed.cut)):
+        if not names:
+            continue
+        shown = ", ".join(f"`{display_name(n)}`" for n in names[:cap])
+        if cap is not None and len(names) > cap:
+            shown += f" and {len(names) - cap} more"
+        lists.append(f"{label}: {shown}.")
+    if not lists:
+        return ""
+    return (
+        "Not fully reviewed: the pull request is over the size limits. "
+        + " ".join(lists)
+        + " Raise max-diff-chars, max-files or max-shards to cover them."
+    )
+
+
 def omitted_note(count: int) -> str:
     """The note appended to a diff when *count* files were left out."""
     return f"\n[{count} file(s) omitted due to size limits]\n"
@@ -63,11 +127,15 @@ class ShardPlan:
     ``shards[i]`` is the diff text of shard ``i`` (the last one carrying the
     omission note when ``omitted`` > 0); ``files[i]`` is the set of paths it
     covers.  ``omitted`` counts files none of whose text is in any shard.
+    ``omitted_files`` names them, noise files aside, and ``cut_files`` names the
+    files only part of whose text is.
     """
 
     shards: tuple[str, ...]
     files: tuple[frozenset[str], ...]
     omitted: int
+    omitted_files: tuple[str, ...] = ()
+    cut_files: tuple[str, ...] = ()
 
 
 def _hard_cut(text: str, budget: int) -> str:
@@ -129,17 +197,22 @@ def plan_shards(
     that file's last included piece) also gets a ``[truncated]`` marker.
 
     A non-positive *max_diff_chars*, *max_files* or *max_shards* yields no
-    shards, with every non-blank chunk counted as omitted.
+    shards, with every non-blank chunk counted as omitted (and every one that
+    is not noise named).
     """
     chunks = split_file_chunks(diff)
     if max_diff_chars <= 0 or max_files <= 0 or max_shards <= 0:
-        return ShardPlan(shards=(), files=(), omitted=len(chunks))
+        return ShardPlan(
+            shards=(), files=(), omitted=len(chunks),
+            omitted_files=tuple(file_name(c) for c in chunks if not is_noise_chunk(c)),
+        )
 
     kept = [c for c in chunks if not is_noise_chunk(c)]
     shards: list[list[str]] = []
     shard_files: list[set[str]] = []
     shard_chunks: list[set[int]] = []
     included: set[int] = set()
+    cut: set[int] = set()
     done = False
     cut_short = False
     for idx, chunk in enumerate(kept):
@@ -153,6 +226,8 @@ def plan_shards(
                 if len(shards) >= max_shards:
                     done = True
                     cut_short = idx in included
+                    if cut_short:
+                        cut.add(idx)
                     break
                 shards.append([])
                 shard_files.append(set())
@@ -162,6 +237,8 @@ def plan_shards(
             if path:
                 shard_files[-1].add(path)
             included.add(idx)
+            if piece != chunk and piece.endswith(_TRUNCATED_MARKER):
+                cut.add(idx)
         if done:
             break
 
@@ -175,6 +252,8 @@ def plan_shards(
         shards=tuple(texts),
         files=tuple(frozenset(f) for f in shard_files),
         omitted=omitted,
+        omitted_files=tuple(file_name(c) for i, c in enumerate(kept) if i not in included),
+        cut_files=tuple(file_name(kept[i]) for i in sorted(cut)),
     )
 
 

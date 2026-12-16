@@ -14,6 +14,8 @@ from answerable.review import PRReviewer, ReviewFinding, ReviewThread
 # Helpers
 # ------------------------------------------------------------------
 
+LABELS = [{"name": "ai-review"}]
+
 MULTI_FILE_DIFF = """\
 diff --git a/a.py b/a.py
 --- a/a.py
@@ -88,8 +90,7 @@ class TestFindMatchingIssue:
     def test_returns_matching_issue(self) -> None:
         finding = _make_finding()
         issues = [
-            {"number": 42, "title": "review.py: unused import and dead code",
-             "body": "app/review.py has unused imports"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         result = PRReviewer._find_matching_issue(finding, issues)
         assert result is not None
@@ -108,8 +109,8 @@ class TestFindMatchingIssue:
     def test_returns_first_match(self) -> None:
         finding = _make_finding()
         issues = [
-            {"number": 1, "title": "review.py unused import", "body": "app/review.py detected"},
-            {"number": 2, "title": "review.py unused import again", "body": "app/review.py found"},
+            {"number": 1, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
+            {"number": 2, "title": "Unused import found", "body": "app/review.py", "labels": LABELS},
         ]
         result = PRReviewer._find_matching_issue(finding, issues)
         assert result is not None
@@ -127,8 +128,7 @@ class TestFilterTrackedFindingsAllSeverities:
     def test_filters_suggestion_tracked_by_issue(self) -> None:
         host = MagicMock()
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
@@ -140,8 +140,7 @@ class TestFilterTrackedFindingsAllSeverities:
     def test_filters_nit_tracked_by_issue(self) -> None:
         host = MagicMock()
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="nit")
@@ -244,6 +243,18 @@ class TestHandleDisagreements:
             "raised again on a later review, so it is now tracked as an issue."
         )
 
+    def test_similar_title_does_not_escalate(self) -> None:
+        """A new bug that only shares words with a disputed one gets posted."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]),
+        ]
+        host.list_issues.return_value = []
+        finding = _make_finding(title="Unused import in helper")
+
+        assert _reviewer(host)._handle_disagreements(10, [finding]) == ([finding], [])
+        host.create_issue.assert_not_called()
+
     def test_reply_failure_still_escalates_finding(self) -> None:
         """A transient reply failure after the issue is created must not
         propagate — the issue exists, so the finding is escalated (removed
@@ -326,8 +337,7 @@ class TestHandleDisagreements:
             ),
         ]
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py has unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
@@ -573,8 +583,7 @@ class TestHandleDisagreements:
         ]
         # Matching issue present but the 'number' key is absent.
         host.list_issues.return_value = [
-            {"title": "review.py unused import detected",
-             "body": "app/review.py unused imports detected"},
+            {"title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         host.create_issue.return_value = 55
         reviewer = _reviewer(host)

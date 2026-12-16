@@ -21,6 +21,7 @@ from answerable.review import (
     ReviewThread,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.shard import Unreviewed
 
 # ------------------------------------------------------------------
 # Helpers
@@ -303,8 +304,8 @@ def test_persisting_rechecked_against_fresh_threads(
 
 def test_persisting_tracked_by_open_issue_is_filtered() -> None:
     node = _node("PRRT_h", HUMAN)
-    issue = {"number": 7, "title": "Division by zero in app/a.py",
-             "body": "app/a.py divides by zero"}
+    issue = {"number": 7, "title": "AI Review: Division by zero",
+             "body": "app/a.py divides by zero", "labels": [{"name": "ai-review"}]}
     host = _host([node], issues=[issue])
     reviewer = PRReviewer("owner/repo", code_host=host)
     pf = _persisting(node)
@@ -400,6 +401,7 @@ class _Result:
         self.persisting = persisting
         self.fixed: list[object] = []
         self.unusable: list[str] = []
+        self.unreviewed = Unreviewed()
 
 
 ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]

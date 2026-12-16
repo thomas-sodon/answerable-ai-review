@@ -1,5 +1,5 @@
 name: Answerable AI Review
-description: AI PR review with Claude that blocks the merge until every finding is fixed, disputed or tracked.
+description: AI PR review with Claude, plus a reply check that can hold the merge until every finding gets a response.
 author: thomas-sodon
 branding:
   icon: check-circle
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: ${{ github.event.pull_request.number }}
   mode:
-    description: "'review' (review the diff and post findings) or 'replies' (read-only check that every reviewer finding has a reply; needs no Claude credential)."
+    description: "'review' (review the diff and post findings) or 'replies' (read-only check that fails while a reviewer finding has no response; needs no Claude credential)."
     required: false
     default: review
   dry-run:

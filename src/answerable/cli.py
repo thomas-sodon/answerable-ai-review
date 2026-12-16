@@ -27,9 +27,11 @@ the thread stays open. ``--skip-resolve-fixed`` turns that pass off.
 
 Exits 1 whenever the reviewer produces a comment — i.e. a finding of any
 severity (bug, suggestion, or nit) is newly posted, or a bug is flagged as
-persisting on a resolved thread — so the PR is blocked until those comments
-are addressed. Findings already tracked by open issues, escalated to issues,
-or matching an existing review thread are not freshly produced and do not
+persisting on a resolved thread. A finding is not posted when an open issue
+labelled ``ai-review`` names its file and has the same title. When the last
+reply on an open thread contains "Could not prove this defect" (or "bug") and a
+later review finds it again under the same title, it becomes such an issue
+instead. Findings held back by an issue, escalated to one, or matching an existing review thread are not freshly produced and do not
 affect the exit code, and neither do threads resolved as fixed. Infrastructure failures (API errors, SDK crashes) also
 exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
 was not given and an answer from Claude that is unusable twice in a row.
@@ -39,7 +41,11 @@ entirely: the run becomes a read-only audit that makes no model call and exits
 1 if any of the reviewer's own findings (inline thread or overflow) still lack
 a reply. A gh/GraphQL outage during the audit fails the gate closed (exit 1)
 rather than being mistaken for "all comments replied" — the audit probes
-connectivity first.
+connectivity first. Today any reply counts as an answer, and so does resolving
+the thread or changing the line it is on.
+
+Files the size limits left out or cut short are named in the log, in a posted
+review and, under GitHub Actions, in an annotation and the job summary.
 
 ``--run-record PATH`` writes a small JSON summary of the run to PATH.
 """
@@ -72,6 +78,7 @@ from answerable.review import (
     PRReviewer,
     _extract_thread_title,
 )
+from answerable.shard import Unreviewed, unreviewed_note
 
 # What the reply-coverage gate says about an overflow finding it still counts
 # as unanswered.  One line each and ASCII only: the help is also printed to
@@ -174,6 +181,40 @@ def _ignore_repo_config() -> bool:
     return os.environ.get(IGNORE_REPO_CONFIG_ENV_VAR) == "1"
 
 
+def _annotate(level: str, message: str) -> None:
+    """Print *message* as a GitHub Actions annotation; do nothing elsewhere.
+
+    *message* may quote the pull request, so it is encoded as a workflow
+    command's data must be, or a line break in it could start another command.
+    ASCII only, because stdout is not UTF-8 on every runner.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    data = message.encode("ascii", "backslashreplace").decode("ascii")
+    data = data.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level} title=Answerable::{data}", flush=True)
+
+
+def _report_unreviewed(unreviewed: Unreviewed, log: logging.Logger) -> None:
+    """Name the files the size limits kept from a full review.
+
+    A run that finds nothing posts nothing, so this is the only sign that such
+    a pull request wasn't read in full.
+    """
+    note = unreviewed_note(unreviewed)
+    if not note:
+        return
+    log.warning("%s", unreviewed_note(unreviewed, cap=None))
+    _annotate("warning", note)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with open(summary, "a", encoding="utf-8") as file:
+                file.write(f"**Answerable:** {note}\n\n")
+        except OSError:
+            log.warning("Could not write the job summary", exc_info=True)
+
+
 def _log_ignored_files(log: logging.Logger) -> None:
     """Say which files in the checkout look like reviewer setup but aren't used."""
     cwd = Path.cwd()
@@ -187,8 +228,7 @@ def _log_ignored_files(log: logging.Logger) -> None:
             "can change it. Use the action's inputs instead."
         )
         log.warning("%s", message)
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            print(f"::warning title=Answerable::{message}", flush=True)
+        _annotate("warning", message)
     if any((cwd / name).is_file() for name in ("CLAUDE.md", ".claude/CLAUDE.md")):
         log.info("CLAUDE.md is not loaded as instructions; the reviewer can only read it as a file")
 
@@ -330,8 +370,11 @@ def main() -> None:
         resolve_fixed=not args.skip_resolve_fixed,
     )
 
-    # _run fills in the failure reason and findings count as it goes.
-    record: dict[str, Any] = {"failure_reason": None, "findings": None}
+    # _run fills in the failure reason and the counts as it goes.
+    record: dict[str, Any] = {
+        "failure_reason": None, "findings": None,
+        "files_left_out": None, "files_cut_short": None,
+    }
     started = time.time()
     code: object = None
     try:
@@ -378,6 +421,8 @@ def _write_run_record(
             "sessions": stats.sessions,
             "tool_counts": dict(stats.tool_counts),
             "findings": record["findings"],
+            "files_left_out": record["files_left_out"],
+            "files_cut_short": record["files_cut_short"],
             "duration_seconds": round(time.time() - started, 1),
             "estimated_cost_usd": stats.cost_usd,
         }, indent=2) + "\n", encoding="utf-8")
@@ -420,8 +465,7 @@ def _run(
             # An overflow finding has no thread, so nothing on the PR shows
             # what an answer looks like or why one was not counted.
             log.error("%s", _OVERFLOW_ANSWER_HELP)
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                print(f"::error title=Answerable::{_OVERFLOW_ANSWER_HELP}", flush=True)
+            _annotate("error", _OVERFLOW_ANSWER_HELP)
 
         unreplied = len(report.inline) + len(report.overflow)
         record["findings"] = unreplied
@@ -443,6 +487,9 @@ def _run(
         sys.exit(1)
 
     record["findings"] = len(result.findings) + len(result.persisting)
+    record["files_left_out"] = len(result.unreviewed.omitted)
+    record["files_cut_short"] = len(result.unreviewed.cut)
+    _report_unreviewed(result.unreviewed, log)
     if result.unusable:
         # Set first, so posted findings or a posting failure override it.
         record["failure_reason"] = "unusable_answer"
@@ -551,6 +598,7 @@ def _run(
             diff=result.diff or None,
             persisting=result.persisting,
             fixed=result.fixed,
+            unreviewed=result.unreviewed,
         )
     except Exception as exc:
         record["failure_reason"] = type(exc).__name__
@@ -591,8 +639,7 @@ def _run(
             "pull-requests: write."
         )
         log.warning("%s", message)
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            print(f"::warning title=Answerable::{message}", flush=True)
+        _annotate("warning", message)
 
     if post_result.skipped:
         log.info(

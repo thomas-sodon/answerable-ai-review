@@ -1,11 +1,16 @@
 # Answerable
 
-**AI code review for GitHub pull requests that blocks the merge until every
-finding is answered.** Answerable reads a PR's diff, asks Claude (via the
+**AI code review for GitHub pull requests, with a reply check that can keep a
+pull request from merging until every finding gets a response.** The check holds
+the merge once you [make it required](#make-the-checks-required). Answerable
+reads a PR's diff, asks Claude (via the
 [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)) for a structured
-review, and posts the findings as inline review comments. The check fails while
-new findings are unaddressed, so a PR stays blocked until someone fixes,
-disputes or tracks each one.
+review, and posts the findings as inline review comments.
+
+Today any reply counts as a response, and so does resolving the thread or
+changing the line it is on. Nothing checks that the reply is right. A finding
+with no line to sit on
+[needs a PR comment in a set form](docs/REFERENCE.md#what-counts-as-answered).
 
 [![CI](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml/badge.svg)](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -13,45 +18,144 @@ disputes or tracks each one.
 
 <!-- demo screenshot goes here -->
 
-## Quickstart (GitHub Action, 2 minutes)
+## Quickstart (GitHub Action)
 
 1. Add an `ANTHROPIC_API_KEY` (or a `CLAUDE_CODE_OAUTH_TOKEN`) as a repository
    secret.
-2. Commit this as `.github/workflows/ai-review.yml`:
+2. Commit these two files to your default branch. The first reviews each push
+   and then runs the reply check:
 
 ```yaml
+# .github/workflows/ai-review.yml
 name: AI review
 on:
   pull_request:
 
-permissions:
-  contents: write       # resolving a fixed thread needs it; nothing is pushed
-  pull-requests: write
-  issues: write
-
 jobs:
   review:
+    # Fork pull requests get no secrets, so they can't be reviewed.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # resolving a fixed thread needs it; nothing is pushed
+      pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: thomas-sodon/answerable-ai-review@v0
+        continue-on-error: true
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           # or: claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-      # Optional: fail while any finding is still unanswered. Run it after the
-      # review so threads the review just resolved as fixed count as answered.
+      # Findings are held by the replies job. Fail here only if the review broke.
+      - run: jq -e '.outcome == "passed" or .failure_reason == "findings"' "$RUNNER_TEMP/answerable-run-review.json"
+
+  # Fails while any finding has no response. Makes no Claude call.
+  replies:
+    needs: review
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
       - uses: thomas-sodon/answerable-ai-review@v0
         with:
           mode: replies
 ```
 
-3. Open a pull request. Findings appear as inline review comments, and the job
-   fails when something new was posted.
+   The second re-runs only the `replies` job when someone answers a finding, so
+   an answer doesn't pay for another review:
 
-The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
+```yaml
+# .github/workflows/ai-review-answers.yml
+name: AI review answers
+on:
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  actions: write          # re-runs the replies job
+  contents: read
+  pull-requests: read
+
+jobs:
+  recheck:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      (github.event.issue.pull_request && contains(toJSON(github.event), 'answerable:overflow-ack'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: ai-review-answers-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          info="$(gh pr view "$PR" --json headRefOid,isCrossRepository --jq '"\(.headRefOid) \(.isCrossRepository)"')"
+          read -r sha fork <<< "$info"
+          [ "$fork" = "false" ] || exit 0
+          # A job can be re-run only once its whole run has finished.
+          for _ in $(seq 120); do
+            info="$(gh run list --workflow ai-review.yml --event pull_request --commit "$sha" --limit 1 --json databaseId,status --jq '.[0] | "\(.databaseId) \(.status)"')"
+            read -r run state <<< "$info"
+            [ "$run" != "null" ] || exit 0
+            [ "$state" != "completed" ] || break
+            sleep 20
+          done
+          job="$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "replies") | .databaseId')"
+          gh api -X POST "repos/$GH_REPO/actions/jobs/$job/rerun" --silent
+```
+
+3. Open a pull request. Findings appear as inline review comments, and `replies`
+   fails until each one gets a response.
+4. [Make the checks required](#make-the-checks-required). Until you do, a
+   failing check doesn't stop anyone from merging.
+
+Resolving a thread starts no workflow. To count one, open the failed run and
+choose **Re-run failed jobs**; while `review` is green that re-runs only
+`replies`. GitHub allows
+[50 re-runs of a run, within 30 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs);
+after that, push a commit.
+
+### Make the checks required
+
+First get both checks to pass on one pull request: GitHub expects a required
+check to have
+[passed in the repository in the last seven days](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks).
+Then use one of these, as a repository admin:
+
+- **Branch protection:** go to **Settings > Branches**, and add a classic branch
+  protection rule for your default branch or edit the one it has. Select
+  **Require status checks to pass before merging**, then search for and select
+  `review` and `replies`.
+- **Ruleset:** go to **Settings > Rulesets**, choose **New ruleset > New branch
+  ruleset**, and set its enforcement status to **Active**. Add your default
+  branch as a target, select the rule that requires status checks to pass, and
+  add `review` and `replies` with the plus button.
+
+`review` says whether the review ran, and `replies` whether every finding has a
+response. What happens on some pull requests may surprise you:
+
+- **From a fork:** GitHub gives them no secrets, so `review` is skipped, which
+  counts as success, and `replies` finds nothing and passes. Both checks are
+  green and nothing was reviewed, so have a person review those.
+- **From Dependabot:** they don't get your Actions secrets either, so `review`
+  fails unless you also add the key as a
+  [Dependabot secret](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets).
+- **In GitHub's merge queue:** these workflows don't cover it. Its `merge_group`
+  event carries no pull request number, and the action needs one.
+
+The examples use the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
 inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs).
 
@@ -59,6 +163,8 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 
 - **Fetch:** reads the PR diff and metadata through the `gh` CLI, truncated to a
   configurable size and file count — or, with `--max-shards`, reviewed in parts.
+  [Files left out or cut short are named](docs/REFERENCE.md#files-not-fully-reviewed)
+  in the log, an annotation, the job summary and any review it posts.
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
   tools in the checked-out repository, so the model can look at surrounding
   code. Each finding has a severity: `bug`, `suggestion` or `nit`.
@@ -81,14 +187,17 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   replying with the evidence. A thread that a finding from this run matches is
   never resolved, and when the session is unsure the thread stays open. Turn
   it off with `resolve-fixed-threads: false`.
-- **De-duplicate:** drops findings already tracked by an issue or matching an
-  existing review thread, replies on and unresolves a resolved thread whose
-  bug is still there (whoever opened the thread), and escalates disputed findings to a GitHub issue instead
-  of re-posting them.
+- **De-duplicate:** skips a finding that an open thread already raises under the
+  same title near the same line, and replies on and unresolves a resolved thread
+  whose bug is still there (whoever opened the thread). Drops a finding when an
+  open issue labelled `ai-review` names the file and has the same title. Opens
+  such an issue when the last reply on an open thread contains *Could not prove
+  this defect* (or *bug*) and a later review finds it again under the same
+  title. Other replies, such as "not a bug", don't open one.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
-  Claude call and fails while any finding is still unanswered.
+  Claude call and fails while any finding has no response.
 
 ## Security model
 
@@ -120,7 +229,9 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   [`answerable.toml`](docs/REFERENCE.md#configuration).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
-  [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed. Someone who can
+  [size limits](docs/REFERENCE.md#files-not-fully-reviewed) aren't reviewed
+  (the run names them, but
+  doesn't fail for it). Someone who can
   change the workflow file can change or remove the review. Treat it as a check
   on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic

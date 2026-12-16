@@ -32,11 +32,14 @@ from answerable.sdk import (
 )
 from answerable.shard import (
     ShardPlan,
+    Unreviewed,
+    file_name,
     is_noise_chunk,
     omitted_note,
     plan_shards,
     shard_header,
     split_file_chunks,
+    unreviewed_note,
 )
 
 if TYPE_CHECKING:
@@ -44,11 +47,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("answerable")
 
-# Words too common to be meaningful for matching findings to issues.
-_STOP_WORDS = frozenset({
-    "the", "and", "for", "that", "this", "with", "from",
-    "not", "but", "are", "was", "has", "have", "can",
-})
+# Label on every issue the reviewer opens, and the one an issue needs before it
+# can hold a finding back (:meth:`PRReviewer._find_matching_issue`).  GitHub
+# lets only people with push access label a new issue.
+_ISSUE_LABEL = "ai-review"
+_ISSUE_TITLE_PREFIX = "AI Review:"
+
+# Most open issues with that label read per run.  ``gh issue list`` stops at 30
+# unless told otherwise.
+_ISSUE_LIMIT = 1_000
 
 # Matches GitHub issue references: full URLs or #NNN shorthand.
 _ISSUE_LINK_RE = re.compile(
@@ -102,6 +109,36 @@ def _normalize_title(title: str) -> frozenset[str]:
         for token in cleaned.split()
         if len(token) >= 2 and token not in _TITLE_STOPWORDS
     )
+
+
+# Words dropped by :func:`_title_key`.  Short on purpose: "missing", "in" and
+# the rest can tell two defects apart.
+_TITLE_FILLER = frozenset({
+    "a", "an", "the", "is", "are", "was",
+    "detected", "found", "potential", "possible",
+})
+
+# A word, a run of symbols that can carry meaning ("<", "<=", "*", "[]"), or a
+# leading minus ("-1", "--force").  Quotes, dashes and sentence punctuation are
+# left out, so "`foo()`" equals "foo" and "Off-by-one" equals "Off by one".
+_TITLE_TOKEN_RE = re.compile(
+    r"\w+|(?<!\w)-(?=\w)|[^\w\s`'\".,:;()\u2018\u2019\u201c\u201d\u2026\u2013\u2014-]+",
+)
+
+# Two findings with one title further apart than this, in lines, are taken for
+# two defects ("Unused import" at lines 10 and 200).
+_SAME_PLACE_LINES = 20
+
+
+def _title_key(title: str) -> tuple[str, ...]:
+    """Return what *title* says, in order, without filler words or punctuation.
+
+    Two titles with the same key name the same finding.  Unlike
+    :func:`_normalize_title`, whose token set feeds
+    :func:`_legacy_overflow_fingerprint` and so can't change, it keeps the
+    words, the symbols and the order that tell two findings apart.
+    """
+    return tuple(t for t in _TITLE_TOKEN_RE.findall(title.lower()) if t not in _TITLE_FILLER)
 
 
 # Stable delimiter pair wrapping the overflow-findings list in the review body.
@@ -325,7 +362,7 @@ _OVERFLOW_ANSWER_HINT = (
     "*These findings have no thread to reply on. To answer one, add a PR "
     "comment that lists its `of-…` handle with a verdict phrase, in the form "
     "[the reference describes](https://github.com/thomas-sodon/answerable-ai-review"
-    "/blob/main/docs/REFERENCE.md#exit-codes). A failing reply-coverage check "
+    "/blob/main/docs/REFERENCE.md#what-counts-as-answered). A failing reply-coverage check "
     "prints the same instructions.*"
 )
 
@@ -804,7 +841,8 @@ class ReviewResult:
     bugs it matched to a resolved thread, which posting reopens instead;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
-    answer was unusable twice, which fail the run once the findings are posted.
+    answer was unusable twice, which fail the run once the findings are posted;
+    ``unreviewed`` names the files the size limits left out or cut short.
     """
 
     findings: list[ReviewFinding] = field(default_factory=list)
@@ -818,6 +856,7 @@ class ReviewResult:
     persisting: list[PersistingFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
 
 @dataclass
@@ -981,37 +1020,47 @@ class PRReviewer:
     # Issue-aware filtering
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _extract_keywords(text: str) -> set[str]:
-        """Extract non-trivial lowercase keywords from *text*."""
-        words = re.findall(r"[a-z_][a-z0-9_]*", text.lower())
-        return {w for w in words if len(w) >= 3 and w not in _STOP_WORDS}
+    def _tracking_issues(self) -> list[dict[str, Any]] | None:
+        """Return the open issues that may track a finding, ``None`` on failure."""
+        return self._host.list_issues(
+            state="open", labels=[_ISSUE_LABEL], limit=_ISSUE_LIMIT,
+        )
 
     @staticmethod
     def _find_matching_issue(
         finding: ReviewFinding,
         issues: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
-        """Return the first open issue that tracks *finding*, or ``None``."""
-        if not issues:
-            return None
-        finding_keywords = PRReviewer._extract_keywords(finding.title)
-        if len(finding_keywords) < 2:
-            return None
-        file_lower = finding.file.lower()
-        if not file_lower:
-            return None
+        """Return the first open issue that tracks *finding*, or ``None``.
 
+        Such an issue carries :data:`_ISSUE_LABEL`, has the finding's title
+        (:func:`_title_key`, less the "AI Review:" that
+        :meth:`_create_issue_for_disputed_finding` adds) and names its file.
+        The label matters most: anyone can open an issue on a public
+        repository, and a matching one hides the finding.
+        """
+        file_lower = finding.file.lower()
+        key = _title_key(finding.title)
+        if not file_lower or not key:
+            return None
+        # "a.py" must not match "data.py", "my-a.py", "a.pylib" or "a.py.bak".
+        names_file = re.compile(
+            r"(?<![a-z0-9_/\\.-])" + re.escape(file_lower) + r"(?![a-z0-9_/\\-]|\.[a-z0-9])",
+        )
         for issue in issues:
-            issue_text = (
-                ((issue.get("title") or "") + " " + (issue.get("body") or ""))
-                .lower()
-            )
-            # Use word-boundary-aware search so "a.py" does not match "data.py".
-            if not re.search(r"(?<![a-z0-9_/\\])" + re.escape(file_lower) + r"(?![a-z0-9_]|\.(?:[a-z0-9]))", issue_text):
-                continue
-            issue_keywords = PRReviewer._extract_keywords(issue_text)
-            if len(finding_keywords & issue_keywords) >= 2:
+            labels = {
+                str(label.get("name") if isinstance(label, dict) else label).lower()
+                for label in issue.get("labels") or []
+            }
+            title = (issue.get("title") or "").strip()
+            own_title = title
+            if title.lower().startswith(_ISSUE_TITLE_PREFIX.lower()):
+                own_title = title[len(_ISSUE_TITLE_PREFIX):]
+            if (
+                _ISSUE_LABEL in labels
+                and _title_key(own_title) == key
+                and names_file.search(f"{title} {issue.get('body') or ''}".lower())
+            ):
                 return issue
         return None
 
@@ -1031,8 +1080,9 @@ class PRReviewer:
 
         Applies to every severity — once a finding has an `ai-review` issue
         the comment-remediation workflow stops needing the inline reminder.
+        Fails open: if the issues can't be read, every finding is kept.
         """
-        issues = self._host.list_issues(state="open")
+        issues = self._tracking_issues()
         if not issues:  # None (API error) or empty list
             return findings
 
@@ -1088,39 +1138,65 @@ class PRReviewer:
         return threads
 
     @staticmethod
+    def _has_title_of(thread: ReviewThread, title: str) -> bool:
+        """Return ``True`` if *thread* carries *title*, filler words aside.
+
+        Either ``**title**`` appears in its root comment, or that comment's
+        first bold block has the same :func:`_title_key`.
+        """
+        if not title:
+            return False
+        body = thread.body or ""
+        if f"**{title.lower()}**" in body.lower():
+            return True
+        key = _title_key(title)
+        return bool(key) and key == _title_key(_extract_thread_title(body) or "")
+
+    @classmethod
     def _match_finding_to_thread(
+        cls,
         finding: ReviewFinding,
         threads: list[ReviewThread],
     ) -> ReviewThread | None:
-        """Return the thread that matches *finding*, or ``None``.
+        """Return the thread that already raises *finding*, or ``None``.
 
-        Two passes per same-path thread:
+        A match keeps the finding from being posted, so it is strict: the same
+        path, the same title (:meth:`_has_title_of`), and, where both lines
+        are known, no more than :data:`_SAME_PLACE_LINES` apart.  Of several,
+        the nearest wins.  A reworded finding is left to the dedupe session; a
+        duplicate comment costs less than a hidden bug.
 
-        1. Exact bold-block substring (``**title**``) — preserves the original
-           behavior and avoids false positives on short common words.
-        2. Normalized token-overlap fallback — absorbs wording drift across
-           review runs (e.g. "Unused import" ↔ "Unused import detected"). Both
-           sides must yield at least :data:`_FUZZY_MIN_SIGNIFICANT_TOKENS`
-           tokens after stop-word removal, so single-token titles never match.
+        An outdated thread's line belongs to older code and can't be compared,
+        so such a thread matches at any distance, after the others.
         """
-        title_lower = finding.title.lower()
-        if not title_lower:
-            return None
-        same_path = [t for t in threads if t.path == finding.file]
-        for thread in same_path:
-            body_lower = (thread.body or "").lower()
-            if f"**{title_lower}**" in body_lower:
-                return thread
-        finding_tokens = _normalize_title(finding.title)
-        if len(finding_tokens) < _FUZZY_MIN_SIGNIFICANT_TOKENS:
-            return None
-        for thread in same_path:
-            thread_title = _extract_thread_title(thread.body or "")
-            if thread_title is None:
+        best: ReviewThread | None = None
+        best_distance = 0.0
+        for thread in threads:
+            if thread.path != finding.file or not cls._has_title_of(thread, finding.title):
                 continue
-            if _fuzzy_title_match(finding_tokens, _normalize_title(thread_title)):
-                return thread
-        return None
+            distance = float("inf")
+            if not thread.is_outdated and (thread.line or 0) > 0 and finding.line > 0:
+                distance = abs((thread.line or 0) - finding.line)
+                if distance > _SAME_PLACE_LINES:
+                    continue
+            if best is None or distance < best_distance:
+                best, best_distance = thread, distance
+        return best
+
+    @classmethod
+    def _may_be_same_finding(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` if *thread* might raise *finding*, however loosely.
+
+        Wider than :meth:`_match_finding_to_thread`: similar words are enough
+        and the line is ignored.  Only for keeping a thread open, where a wrong
+        match costs nothing much and a missed one could hide a real defect.
+        """
+        if thread.path != finding.file:
+            return False
+        return cls._has_title_of(thread, finding.title) or _fuzzy_title_match(
+            _normalize_title(finding.title),
+            _normalize_title(_extract_thread_title(thread.body or "") or ""),
+        )
 
     @staticmethod
     def _thread_has_issue_link(thread: ReviewThread) -> bool:
@@ -1227,44 +1303,42 @@ class PRReviewer:
     # Diff processing
     # ------------------------------------------------------------------
 
-    def _truncate_diff(self, diff: str) -> str:
-        """Truncate a diff to stay within token budget.
+    def _fit_diff(self, diff: str) -> tuple[str, Unreviewed]:
+        """Cut *diff* to the token budget; return it and the files that lost text.
 
         Splits on ``diff --git`` boundaries, removes known noisy files,
         and drops the largest chunks until under *max_diff_chars*.
         """
-        if not diff:
-            return diff
+        chunks = split_file_chunks(diff)
+        files = [c for c in chunks if not is_noise_chunk(c)]
 
         # A budget of zero or less means no diff content should be returned.
-        if self._max_diff_chars <= 0:
-            return omitted_note(len(split_file_chunks(diff)))
-
-        # Split into per-file chunks (keep the header with each chunk) and
-        # filter out noisy files.
-        filtered = [p for p in split_file_chunks(diff) if not is_noise_chunk(p)]
+        if diff and self._max_diff_chars <= 0:
+            return omitted_note(len(chunks)), Unreviewed(
+                omitted=tuple(file_name(c) for c in files),
+            )
 
         # Limit file count
-        omitted = 0
-        if len(filtered) > self._max_files:
-            omitted = len(filtered) - self._max_files
-            filtered = filtered[: self._max_files]
+        kept = list(range(len(files)))[: self._max_files]
 
         # Shrink by removing largest chunks until under limit
-        while sum(len(p) for p in filtered) > self._max_diff_chars and len(filtered) > 1:
-            # Remove the largest chunk
-            largest_idx = max(range(len(filtered)), key=lambda i: len(filtered[i]))
-            filtered.pop(largest_idx)
-            omitted += 1
+        while sum(len(files[i]) for i in kept) > self._max_diff_chars and len(kept) > 1:
+            kept.remove(max(kept, key=lambda i: len(files[i])))
 
+        omitted = tuple(file_name(c) for i, c in enumerate(files) if i not in kept)
+        cut: tuple[str, ...] = ()
+        result = "".join(files[i] for i in kept)
         # If a single remaining file still exceeds the budget, hard-truncate it.
-        if len(filtered) == 1 and len(filtered[0]) > self._max_diff_chars:
-            filtered[0] = filtered[0][:self._max_diff_chars] + "\n[truncated]\n"
-
-        result = "".join(filtered)
+        if len(kept) == 1 and len(result) > self._max_diff_chars:
+            result = result[:self._max_diff_chars] + "\n[truncated]\n"
+            cut = (file_name(files[kept[0]]),)
         if omitted:
-            result += omitted_note(omitted)
-        return result
+            result += omitted_note(len(omitted))
+        return result, Unreviewed(omitted=omitted, cut=cut)
+
+    def _truncate_diff(self, diff: str) -> str:
+        """Return *diff* cut to the token budget (see :meth:`_fit_diff`)."""
+        return self._fit_diff(diff)[0]
 
     @staticmethod
     def _parse_diff_lines(diff: str) -> dict[str, set[int]]:
@@ -1383,7 +1457,7 @@ class PRReviewer:
             if len(plan.shards) > 1:
                 return await self._review_sharded(pr_number, diff, info, plan)
 
-        truncated_diff = self._truncate_diff(diff)
+        truncated_diff, unreviewed = self._fit_diff(diff)
 
         prompt = CODE_REVIEW_PROMPT.format(
             pr_title=info["title"],
@@ -1391,7 +1465,7 @@ class PRReviewer:
             diff=truncated_diff,
         )
 
-        result = ReviewResult(diff=diff)
+        result = ReviewResult(diff=diff, unreviewed=unreviewed)
         data = await self._ask(prompt, "findings", result)
         result.findings, result.summary = self._parse_review_data(data)
         if self._verify_findings and result.findings:
@@ -1456,7 +1530,9 @@ class PRReviewer:
         findings.  ``result.diff`` is the full diff.
         """
         texts = [shard_header(plan, i) + text for i, text in enumerate(plan.shards)]
-        result = ReviewResult(diff=diff)
+        result = ReviewResult(
+            diff=diff, unreviewed=Unreviewed(omitted=plan.omitted_files, cut=plan.cut_files),
+        )
         answers = await asyncio.gather(*(
             self._ask(
                 CODE_REVIEW_PROMPT.format(
@@ -1610,7 +1686,10 @@ class PRReviewer:
         Findings the deterministic title matcher already ties to a review
         thread (:meth:`_match_finding_to_thread`) are not sent: posting routes
         those through the skip / defect-persists / dispute-escalation paths in
-        :meth:`post_review`, which must keep seeing them.
+        :meth:`post_review`, which must keep seeing them.  A merely similar
+        title is not enough for that matcher, so a reworded finding is this
+        session's to judge, and one it calls a repeat of a disputed thread is
+        dropped rather than escalated.
 
         A ``bug`` that repeats a *resolved* thread without an issue link (by any
         author) means that thread's defect is still present, so it goes to
@@ -1623,7 +1702,8 @@ class PRReviewer:
         defect: an open thread, an issue-linked one, or one being reopened.
         A bug repeating a review summary or conversation comment — which can
         neither be reopened nor gate the merge — stays in ``result.findings``
-        and is posted, so a verified, still-present bug always fails the run.
+        and goes on to posting, where an existing thread or a tracking issue
+        can still hold it back.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -1774,22 +1854,18 @@ class PRReviewer:
     ) -> set[str]:
         """Return the IDs of threads this run's findings say are still broken.
 
-        A thread a current finding matches — by title
-        (:meth:`_match_finding_to_thread`), or because the dedupe session
-        matched a finding to it — describes a defect the reviewer just found
-        again, so it must not be resolved as fixed.
+        A thread a current finding may match — every one with a similar title
+        (:meth:`_may_be_same_finding`), or one the dedupe session matched a
+        finding to — may describe a defect the reviewer just found again, so it
+        must not be resolved as fixed.
         """
-        ids: set[str] = set()
-        for finding in findings:
-            thread = self._match_finding_to_thread(finding, threads)
-            if thread is not None:
-                ids.add(thread.thread_id)
-        for dup in duplicates or []:
-            if dup.thread is not None:
-                ids.add(dup.thread.thread_id)
-            thread = self._match_finding_to_thread(dup.finding, threads)
-            if thread is not None:
-                ids.add(thread.thread_id)
+        duplicates = duplicates or []
+        raised = [*findings, *(dup.finding for dup in duplicates)]
+        ids = {
+            t.thread_id for t in threads
+            if any(self._may_be_same_finding(f, t) for f in raised)
+        }
+        ids.update(dup.thread.thread_id for dup in duplicates if dup.thread is not None)
         ids.update(p.thread.thread_id for p in persisting or [])
         return ids
 
@@ -2324,13 +2400,15 @@ class PRReviewer:
         valid_lines: dict[str, set[int]],
         summary: str,
         filtered: list[ReviewFinding] | None = None,
+        unreviewed: Unreviewed | None = None,
     ) -> dict[str, Any]:
         """Build the GitHub PR Review API payload.
 
         Findings on valid diff lines become inline comments.
         Findings on invalid lines are appended to the review body.
         If *filtered* is non-empty, a note listing issue-tracked findings
-        is appended to the review body.
+        is appended to the review body, and so is one naming the files in
+        *unreviewed*.
         """
         comments: list[dict[str, Any]] = []
         overflow: list[str] = []
@@ -2373,6 +2451,8 @@ class PRReviewer:
                 f"\n\n**Findings already covered by open issues** "
                 f"({len(filtered)} skipped):\n{items}",
             )
+        if unreviewed and (note := unreviewed_note(unreviewed)):
+            body_parts.append(f"\n\n{note}")
         body_parts.append(
             "\n\n---\n*AI-generated review by Answerable — new findings "
             "fail this check*"
@@ -2411,7 +2491,7 @@ class PRReviewer:
         finding: ReviewFinding,
     ) -> int | None:
         """Create a GitHub issue for a finding a thread reply disputed."""
-        title = f"AI Review: {finding.title}"
+        title = f"{_ISSUE_TITLE_PREFIX} {finding.title}"
         body = (
             f"## Review Finding (PR #{pr_number})\n\n"
             f"- **File:** `{finding.file}`\n"
@@ -2428,7 +2508,7 @@ class PRReviewer:
             "disputed this finding, and a later review raised it again.*"
         )
         return self._host.create_issue(
-            title, body, labels=["ai-review", finding.severity],
+            title, body, labels=[_ISSUE_LABEL, finding.severity],
         )
 
     def _handle_disagreements(
@@ -2460,7 +2540,7 @@ class PRReviewer:
         elif not threads:
             return findings, []
 
-        issues = self._host.list_issues(state="open") or []
+        issues = self._tracking_issues() or []
         escalated: list[ReviewFinding] = []
         remaining: list[ReviewFinding] = []
 
@@ -2554,6 +2634,7 @@ class PRReviewer:
         diff: str | None = None,
         persisting: list[PersistingFinding] | None = None,
         fixed: list[FixedThread] | None = None,
+        unreviewed: Unreviewed | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -2571,6 +2652,9 @@ class PRReviewer:
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
         check found fixed; each still eligible is resolved with a reply saying
         why (:meth:`_resolve_fixed_threads`).
+
+        *unreviewed* (from :attr:`ReviewResult.unreviewed`) is named in the
+        review body if a review is posted; it never causes one.
 
         Returns a :class:`PostReviewResult` describing what was posted,
         flagged as persisting on a resolved thread, filtered (tracked by
@@ -2667,6 +2751,7 @@ class PRReviewer:
 
         payload = self._build_review_payload(
             new_findings, valid_lines, summary, filtered=filtered,
+            unreviewed=unreviewed,
         )
 
         try:
@@ -2702,7 +2787,7 @@ class PRReviewer:
         if not persisting:
             return [], [], []
         by_id = {t.thread_id: t for t in threads}
-        issues = self._host.list_issues(state="open") or []
+        issues = self._tracking_issues() or []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
         skip: list[ReviewFinding] = []
         filtered: list[ReviewFinding] = []
