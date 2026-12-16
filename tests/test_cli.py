@@ -643,7 +643,6 @@ class TestRequireCommentReplies:
             comment_id=1,
             path="a.py",
             body=body,
-            all_bodies=body,
             reply_bodies=[],
         )
 
@@ -684,7 +683,7 @@ class TestRequireCommentReplies:
         reviewer.find_unreplied_comments.assert_called_once_with(1)
         reviewer.review.assert_not_called()
         mock_asyncio.run.assert_not_called()
-        assert 'Unanswered: a.py "Bare finding". No one has replied. Resolve the thread, or' in caplog.text
+        assert 'Unanswered: a.py "Bare finding". No one has replied. Someone with write access has to' in caplog.text
         assert 'Unanswered: of-abc12345 b.py:10 "Overflow finding": No PR comment' in caplog.text
         assert "Failing check: 2 unanswered finding(s)" in caplog.text
 

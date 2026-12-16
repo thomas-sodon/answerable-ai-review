@@ -193,7 +193,8 @@ different severity, folded into a broader comment, or already resolved.
   for it, because neither can be reopened. It goes on to posting, where an
   existing thread or a tracking issue
   [can still hold it back](#de-duplication-rules). Nits and suggestions that
-  repeat one are dropped.
+  repeat one are dropped. An open thread started by a person who
+  [can't answer](#who-can-answer) is treated the same way.
 - Findings that [match a thread by title and line](#de-duplication-rules) are
   not sent: posting still applies its deterministic skip, *defect persists*
   re-flag and disputed-finding escalation to them. Every other finding is,
@@ -336,21 +337,32 @@ either holds:
 | Answer | Forms |
 |---|---|
 | Fixed | `fixed in`, `fixed by`, `addressed in`, `applied in` or `resolved in` (with `automatically` or `locally` before *in* if you like), then a commit, a `#` PR, a URL or `the latest push`. Or just `fixed`, by itself or before punctuation |
-| Disputed | `disputed`, `not a bug`, `not a defect` or `false positive`, then `:` or a dash, then a reason of at least two words |
+| Disputed | `disputed`, `not a bug`, `not a defect` or `false positive`, then `:` or a dash, then a reason: two words or more, or one long one such as `intentional` |
 | Tracked | `tracked in`, `tracked as` or `tracked:`, then `#12`, `owner/repo#12`, a URL or a key such as `PROJ-12` |
 | Remediation tool phrases | `Could not prove this defect`, `Could not prove this bug`, `Fixed automatically`, `Fixed locally with implementation-plan context.`, `Declined with implementation-plan context.`, `Answered with implementation-plan context.` |
 
 The answer has to start a line, in any case except that the tool phrases are
-matched as written. A list marker or emphasis may come first, and before a fix
-*confirmed*, *valid*, *verified*, *agreed* or *right*. Any line of the reply will
-do; quoted lines and code blocks are skipped. A commit needs 7 to 40 characters
-with at least one digit.
+matched as written. A heading or list marker, a ticked checkbox, a check mark
+emoji or emphasis may come first, and before a fix *confirmed*, *valid*,
+*verified*, *agreed* or *right*. A fix that names a commit, PR or URL may also
+start a later sentence: `Good catch! Fixed in abc1234.` Any line of the reply
+will do; quoted lines, code blocks and HTML comments are skipped. A commit needs
+7 to 40 characters with at least one digit. The reason of a dispute may stand on
+the next line instead.
 
 So `ok`, `will fix`, `not fixed`, `fixed in the next push`, `disputed` without a
-reason and `tracked in the backlog` don't count. Neither does a fix whose own
-clause, up to the first `:`, `;`, spaced dash or full stop, reads as a question,
-a plan or a retraction (`fixed by #50 once it merges`, `fixed in abc1234?`). What
-comes after that clause isn't read.
+reason and `tracked in the backlog` don't count. Neither does:
+
+- an answer with a question mark in its first sentence: `not a bug - is it?`;
+- a placeholder left as it was: `disputed: <reason>`;
+- a fix that reads as a plan or a retraction. Its own clause, up to the first
+  `:`, `;`, spaced dash or full stop, may not hold a word such as *not*, *once*,
+  *will*, *until*, *pending* or *reverted*, and what follows may not start with
+  one: `fixed by #50 once it merges`, `fixed: not yet`,
+  `fixed in abc1234 - reverted in 9f8e7d6`. [Findings without a thread](#findings-without-a-thread)
+  lists the words; *not just* and *not only* are fine. This can catch an honest
+  answer, such as `fixed in abc1234 so it runs only once`. End the line after the
+  commit and explain on the next one.
 
 **The newest reply that says something decides.** Later chatter doesn't undo an
 answer. Three things do:
@@ -359,7 +371,9 @@ answer. Three things do:
   persists"* reply, when it finds the bug again on a resolved thread;
 - its *"Resolved automatically"* reply, if someone unresolves the thread after
   it;
-- a line starting with `reopened`, by someone who can answer.
+- a line starting with `reopened`, `reopened this` or `reopened it`, then
+  punctuation, *because*, *since* or the end of the line, by someone who can
+  answer.
 
 An outdated thread needs an answer like any other: a change to the line doesn't
 say that the bug is gone. The [fix check](#resolve-fixed-threads) resolves the
@@ -375,8 +389,13 @@ ignored, so they can neither pass the check nor undo an answer. One exception:
 GitHub lets a pull request's author unresolve its threads, and a thread that was
 resolved without a reply then needs an answer.
 
+A review goes by the same rule when it reads an
+[issue link or a dispute](#de-duplication-rules) on a thread. If it can't read
+someone's permission, it logs that and ignores their link or dispute.
+
 A bot's reply doesn't count unless you name it in `trusted-bots` (for example
-`trusted-bots: my-app[bot]`; with or without `[bot]`). Naming `github-actions`
+`trusted-bots: my-app[bot]`; with or without `[bot]`). Set it on the review step
+too if the bot links issues or disputes findings. Naming `github-actions`
 trusts every workflow that comments with the repository's own token, and counts
 the reviewer's "Tracked in #12" reply when it
 [opens an issue](#de-duplication-rules). An agent that comments from an ordinary
@@ -389,7 +408,13 @@ for a bot's reply, so after one, re-run the failed check.
   dispute's reason isn't judged, and an issue isn't checked to exist.
 - Resolving a thread needs no reason.
 - If a bug is found again on an open thread already answered `fixed`, nothing
-  reopens it.
+  reopens it. The same goes for an answered thread that someone who can't answer
+  has resolved.
+- A finding isn't posted when an open thread by a bot, or by someone who can
+  answer, already raises it. If that thread isn't the reviewer's, the check
+  doesn't ask for an answer on it.
+- Someone with write access can delete or edit the reviewer's comment, and the
+  check then no longer sees that finding.
 - One `of-` handle covers every overflow finding of that severity on that line.
 - Anyone can submit a review that looks like the reviewer's and turn the check
   red, until someone with write access answers it.
@@ -409,7 +434,11 @@ verdict:
   below;
 - `disputed: <reason>` or `tracked in #<issue>`, in the forms of the table above,
   with the reason on the same line;
-- one of the tool phrases above, or `Tracked in #`, anywhere on the line.
+- one of the tool phrases above, or `Tracked in #12`, anywhere on the line.
+
+The marker and the line have to be the comment's own: quoted lines, code blocks,
+other HTML comments and unticked checkboxes don't count, and neither does a
+question.
 
 For example:
 
@@ -454,7 +483,8 @@ as the cause rather than the cure doesn't count either: *broke*, *caused*,
 next (`fixed in abc1234 broke this path`), while `fixed in abc1234: a stale
 cache caused this` explains and counts. A fix taken
 back, falling short or not landed anywhere later in the line doesn't count
-either, whatever the punctuation: any negation (*not*, a word ending in
+either, whatever the punctuation: any negation (*not*, except in *not just* and
+*not only*, a word ending in
 *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
 *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
 *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
@@ -478,7 +508,7 @@ as an error annotation in GitHub Actions). When an acknowledgement was
 written but not counted, the log also says which finding and why: its author
 can't answer, its plain fix is followed by a word that makes it read as
 unfinished, it sits only on a line copied from the review, its line has no
-verdict, it follows another handle on its line, it was submitted as a review, or
+verdict or is in a quote or code block, it follows another handle on its line, it was submitted as a review, or
 its comment lacks the marker.
 
 ## Run record
@@ -570,7 +600,7 @@ The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
 | `repo` | current repository | `owner/repo` |
 | `pr-number` | triggering PR | Pull request number |
 | `mode` | `review` | `review` or `replies` (`--require-comment-replies`; needs no Claude credential) |
-| `trusted-bots` | — | Comma-separated [bots whose answers count](#who-can-answer) in `replies` mode |
+| `trusted-bots` | — | Comma-separated [bots whose answers count](#who-can-answer), in both modes |
 | `dry-run` | `false` | `true` prints findings instead of posting |
 | `verify-findings` | `true` | `false` skips the [adversarial verification](#adversarial-verification) pass |
 | `dedupe-findings` | `true` | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
@@ -612,22 +642,28 @@ Before posting, the reviewer filters findings against the PR's current state:
   further away goes to the [dedupe session](#dedupe-against-existing-feedback),
   and may get a second comment. If either has no line, the title is enough. Each
   thread holds back one finding per run, the nearest, and threads that aren't
-  outdated go first: a title reported at two places is two findings. A resolved
-  thread holds a finding back too, except for a
-  bug-severity finding whose thread was resolved without an issue link while
+  outdated go first: a title reported at two places is two findings. An open
+  thread started by a person who [can't answer](#who-can-answer) holds nothing
+  back, unless the reviewer has reopened it; otherwise a comment with the right
+  title would keep a finding from being posted. A resolved thread holds a
+  finding back too, except for a bug-severity finding whose thread was resolved without an issue link while
   the problem is still there: the reviewer replies on it that the defect
   persists and unresolves the thread, or, if it can't be unresolved, posts the
   bug as a new comment. The same happens to anyone's resolved thread that the
-  dedupe session matches a bug to. An issue link is a `#` number or issue URL in
-  the finding, or in a reply by a bot or by someone GitHub marks as owner,
-  member or collaborator, or a `tracked in` [answer](#what-counts-as-answered)
-  by one of them;
+  dedupe session matches a bug to. An issue link is a `#` number or issue
+  URL, or a `tracked in` [answer](#what-counts-as-answered). It counts in the
+  finding, in a reply by someone who [can answer](#who-can-answer) and in the
+  reviewer's own reply that it opened an issue, but not in a quote or code
+  block. A bug also leaves a resolved thread shut if it
+  was answered and then resolved by someone who can't answer: that would undo the
+  answer;
 - a finding is escalated to a GitHub issue (labels `ai-review` and the severity)
-  instead of being re-posted when the last reply on its thread contains *"Could
-  not prove this defect"* (or *"bug"*) and a later review finds it again under
-  the same title. The thread has to be open, not outdated and without an issue
-  link. Other replies don't open an issue. After `disputed: <reason>` the
-  finding is skipped as already commented, and the dispute still answers it;
+  instead of being re-posted when the last reply on its thread has a line that
+  starts with *"Could not prove this defect"* (or *"bug"*) and a later review
+  finds it again under the same title. Only replies by people and bots who
+  [can answer](#who-can-answer) are read for that. The thread has to be open, not
+  outdated and without an issue link. Other replies don't open an issue. After
+  `disputed: <reason>` the finding is skipped as already commented, and the dispute still answers it;
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.
@@ -654,9 +690,14 @@ turn red. These no longer count:
 - replies, and resolved threads, from people without write access;
 - replies from bots, unless named in [`trusted-bots`](#who-can-answer);
 - an unresolved thread that is only outdated;
-- `of-` acknowledgements by people or bots who can't answer.
+- `of-` acknowledgements by people or bots who can't answer, or in a quote or
+  code block.
+
+Reviews change too. Issue links and "Could not prove this defect" replies count
+only from people and bots who can answer, and an open thread started by a person
+who can't no longer keeps a bug from being posted.
 
 To turn the check green, resolve the thread, or add a reply that starts with
 `fixed in <commit>`, `disputed: <reason>` or `tracked in #<issue>`. The log says
 what each finding needs. If a bot answers findings for you, set `trusted-bots`
-on the `mode: replies` step first. The workflow's permissions don't change.
+on the review step and the `mode: replies` step first. The workflow's permissions don't change.

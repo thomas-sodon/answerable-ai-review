@@ -41,7 +41,7 @@ def _thread_permission_hint(text: str) -> str:
 _PAGE_INFO = "pageInfo{hasNextPage endCursor}"
 _THREAD_COMMENTS = (
     f"{_PAGE_INFO} nodes{{databaseId path body line originalLine "
-    "authorAssociation author{__typename login}}"
+    "author{__typename login}}"
 )
 
 

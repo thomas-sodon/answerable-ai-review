@@ -89,8 +89,8 @@ from answerable.shard import Unreviewed, unreviewed_note
 # stdout as a GitHub Actions annotation, which cannot span lines, and stdout is
 # not UTF-8 on every runner.
 _OVERFLOW_ANSWER_HELP = (
-    "To answer an overflow finding, add a PR comment (a conversation comment, "
-    f"not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
+    "To answer an overflow finding, someone with write access adds a PR comment "
+    f"(a conversation comment, not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
     "finding's of-<hash> handle and a verdict: fixed in <commit>, fixed by #<PR>, "
     "disputed: <reason>, tracked in #<issue>, or one of these verdict phrases: "
     + " | ".join(_ALL_COMMENT_TERMINAL_MARKERS)
@@ -117,8 +117,8 @@ _OVERFLOW_ACK_NOTES = {
     ),
     ACK_WITHOUT_VERDICT: (
         "an acknowledgement comment lists this handle, but on a line with no "
-        "verdict (no fix, dispute with a reason, issue or verdict phrase), so it "
-        "was not counted"
+        "verdict (no fix, dispute with a reason, issue or verdict phrase), or in "
+        "a quote or a code block, so it was not counted"
     ),
     ACK_NOT_FIRST: (
         "an acknowledgement comment lists this handle after another one on the "
@@ -137,7 +137,7 @@ _OVERFLOW_ACK_NOTES = {
 
 # What the gate says about a thread it counts as unanswered, after the reason.
 _INLINE_ANSWER_HELP = (
-    "Resolve the thread, or post a new reply that starts with one of: "
+    "Someone with write access has to {resolve}post a new reply that starts with one of: "
     "fixed in <commit>, disputed: <reason>, tracked in #<issue>."
 )
 
@@ -230,7 +230,8 @@ def _report_unanswered(report: UnrepliedComments, log: logging.Logger) -> None:
         title = _one_line(_extract_thread_title(thread.body or "") or "(untitled)", 120)
         where = _one_line(f"{thread.path}:{thread.line}" if thread.line else thread.path, 200)
         why = report.inline_notes.get(thread.thread_id, "")
-        messages.append(f'Unanswered: {where} "{title}". {why} {_INLINE_ANSWER_HELP}')
+        how = _INLINE_ANSWER_HELP.format(resolve="" if thread.is_resolved else "resolve the thread, or ")
+        messages.append(f'Unanswered: {where} "{title}". {why} {how}')
     for finding in report.overflow:
         title = _one_line(finding.title, 120)
         where = _one_line(f"{finding.file}:{finding.line}", 200)

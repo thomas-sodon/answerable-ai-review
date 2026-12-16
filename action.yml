@@ -31,7 +31,7 @@ inputs:
     required: false
     default: review
   trusted-bots:
-    description: "Bot logins, comma-separated, whose answers count in mode 'replies' (empty = none; only people with write access)."
+    description: "Bot logins, comma-separated, whose answers, issue links and disputes count (empty = none; only people with write access)."
     required: false
     default: ""
   dry-run:

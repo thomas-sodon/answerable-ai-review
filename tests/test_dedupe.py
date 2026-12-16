@@ -44,7 +44,7 @@ def _thread(
 ) -> dict[str, Any]:
     root: dict[str, Any] = {"databaseId": 1, "path": path, "body": body, "line": line}
     if author is not None:
-        root["author"] = {"login": author}
+        root["author"] = {"__typename": "User", "login": author}
     return {
         "id": "T", "isResolved": resolved, "isOutdated": outdated,
         "comments": {"nodes": [root, *({"body": r} for r in replies)]},
@@ -62,6 +62,7 @@ def _host(
     host.get_pr_review_threads.return_value = threads or []
     host.get_pr_review_bodies.return_value = reviews or []
     host.get_pr_comment_bodies.return_value = comments or []
+    host.get_permission.return_value = "write"
     return host
 
 

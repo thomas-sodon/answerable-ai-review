@@ -129,13 +129,12 @@ def _comments(bodies: list[str], login: str = "alice") -> list[dict[str, object]
 
 
 def _reviewer(host: MagicMock | None = None) -> PRReviewer:
-    if host is not None:
-        host.get_permission.return_value = "write"
-    else:
+    if host is None:
         host = MagicMock()
         # Defaults so filtering is a no-op unless a test configures them.
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
+    host.get_permission.return_value = "write"
     # Verification and dedupe off: these tests cover the single review call;
     # the follow-up sessions are covered in test_verification.py / test_dedupe.py.
     return PRReviewer(
@@ -1919,20 +1918,23 @@ def _make_thread(
     is_resolved: bool = False,
     thread_id: str = "PRRT_1",
     comment_id: int = 100,
-    all_bodies: str = "",
+    author: str = "github-actions[bot]",
+    reply: str | None = None,
 ) -> ReviewThread:
     return ReviewThread(
         thread_id=thread_id,
         comment_id=comment_id,
         path=path,
         body=body,
-        all_bodies=all_bodies or body,
+        author=author,
+        reply_bodies=[] if reply is None else [reply],
+        reply_authors=[] if reply is None else ["dev"],
         is_resolved=is_resolved,
     )
 
 
 def _match(finding: ReviewFinding, threads: list[ReviewThread]) -> ReviewThread | None:
-    return PRReviewer._match_findings_to_threads([finding], threads).get(id(finding))
+    return _reviewer()._match_findings_to_threads([finding], threads).get(id(finding))
 
 
 def test_parse_review_threads_null_comments() -> None:
@@ -2095,8 +2097,8 @@ def test_each_thread_matches_one_finding_the_nearest() -> None:
     far.line, near.line, other.line = 25, 12, 18
     first, second = _thread_at(10, "a"), _thread_at(40, "b")
     findings = [far, near, other]
-    assert PRReviewer._match_findings_to_threads(findings, [first]) == {id(near): first}
-    assert PRReviewer._match_findings_to_threads(findings, [first, second]) == {
+    assert _reviewer()._match_findings_to_threads(findings, [first]) == {id(near): first}
+    assert _reviewer()._match_findings_to_threads(findings, [first, second]) == {
         id(near): first, id(far): second,
     }
 
@@ -2115,7 +2117,8 @@ def test_post_review_posts_a_different_bug_with_a_similar_title(
         "id": "T", "isResolved": False, "isOutdated": False,
         "comments": {"nodes": [
             {"databaseId": 1, "path": "a.py", "line": 10,
-             "body": "\U0001f41b **Missing error handling in parse_config**\n\nd"},
+             "body": "\U0001f41b **Missing error handling in parse_config**\n\nd",
+                 "author": {"__typename": "Bot", "login": "github-actions"}},
             {"databaseId": 2, "path": "a.py", "body": "ok"},
         ]},
     }]
@@ -2284,19 +2287,19 @@ def test_extract_thread_title_returns_none_when_bold_is_blank() -> None:
 
 def test_thread_has_issue_link_url() -> None:
     thread = _make_thread(
-        all_bodies="Fixed via https://github.com/owner/repo/issues/42",
+        reply="Fixed via https://github.com/owner/repo/issues/42",
     )
-    assert PRReviewer._thread_has_issue_link(thread) is True
+    assert _reviewer()._thread_has_issue_link(thread) is True
 
 
 def test_thread_has_issue_link_hash_ref() -> None:
-    thread = _make_thread(all_bodies="Tracked in #42")
-    assert PRReviewer._thread_has_issue_link(thread) is True
+    thread = _make_thread(reply="Tracked in #42")
+    assert _reviewer()._thread_has_issue_link(thread) is True
 
 
 def test_thread_has_issue_link_no_link() -> None:
-    thread = _make_thread(all_bodies="Just a regular comment")
-    assert PRReviewer._thread_has_issue_link(thread) is False
+    thread = _make_thread(reply="Just a regular comment")
+    assert _reviewer()._thread_has_issue_link(thread) is False
 
 
 # ------------------------------------------------------------------
@@ -2315,12 +2318,12 @@ def _graphql_thread_node(
     extra_comments: list[dict[str, object]] | None = None,
     resolved_by: str | None = None,
 ) -> dict[str, object]:
-    """Build a raw GraphQL thread node dict; replies are by a member unless they say."""
+    """Build a raw GraphQL thread node dict; replies are by a person unless they say."""
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body},
+        {"databaseId": comment_id, "path": path, "body": body, "author": {"__typename": "Bot", "login": "github-actions"}},
     ]
     if extra_comments:
-        comments.extend({"authorAssociation": "MEMBER", **c} for c in extra_comments)
+        comments.extend({"author": {"__typename": "User", "login": "dev"}, **c} for c in extra_comments)
     return {
         "id": thread_id,
         "isResolved": is_resolved,

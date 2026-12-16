@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 import sys
 import time
+from dataclasses import replace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -24,19 +26,23 @@ from answerable.review import (
     ACK_NO_WRITE,
     REPLY_ANSWERS,
     REPLY_NO_ANSWER,
+    REPLY_NO_COMMIT,
     REPLY_NO_ISSUE,
     REPLY_NO_REASON,
     REPLY_REOPENS,
     REPLY_UNFINISHED,
     OverflowFinding,
+    PostReviewResult,
     PRReviewer,
     ReviewFinding,
+    ReviewResult,
     ReviewThread,
     UnrepliedComments,
     _has_verdict,
     _overflow_fingerprint,
     _read_reply,
 )
+from answerable.sdk import QueryResult, QueryUsage
 
 # ------------------------------------------------------------------
 # The words
@@ -45,7 +51,8 @@ from answerable.review import (
 
 @pytest.mark.parametrize("reply", [
     "fixed", "Fixed.", "Fixed!", "Fixed, thanks", "Fixed: the cache is cleared", "Fixed - was a typo",
-    "**Fixed**", "- fixed",
+    "**Fixed**", "- fixed", "1. Fixed in abc1234", "- [x] Fixed in abc1234", "## Fixed in abc1234",
+    "\u2705 Fixed in abc1234", "**\u2714\ufe0f Fixed** in abc1234", ":white_check_mark: fixed in abc1234",
     "fixed in abc1234", "Fixed in `abc1234`.", "**Fixed** in abc1234", "Fixed in 1234567",
     "Fixed in [abc1234](https://github.com/o/r/commit/abc1234)",
     "Fixed in https://github.com/o/r/commit/abc1234",
@@ -58,10 +65,19 @@ from answerable.review import (
     "```\nx = 1\n```\nFixed in abc1234",
     # The explanation after the clause may hold any word.
     "Fixed in abc1234: it never checked for None, and can't now", "Fixed in abc1234. Was that not tested?",
-    # A known miss: only the first clause is read.
-    "Fixed in abc1234 — reverted in 9f8e7d6",
+    "Fixed in abc1234, not just for the list view but for the grid too", "Fixed: the old `a ? b : c` is gone",
+    # A fix that names its commit may start a later sentence.
+    "Good catch! Fixed in abc1234.", "Confirmed: the key omits `a.b`. Fixed in abc1234 as you suggest.",
+    # Text in a list, below a comment or after one that is never closed is prose.
+    "- done:\n\n    Fixed in abc1234", "<!-- bot -->\nFixed in abc1234", "<!-- a\nb --> Fixed in abc1234",
+    "We emit <!-- here\n\nFixed in abc1234", "```\n<!--\n```\nFixed in abc1234",
+    "It is long\n    and wraps.\nFixed in abc1234",
     "disputed: the caller holds the lock", "**Disputed:** the caller holds the lock",
     "Disputed — by design", "Disputed -- by design", "Disputed:\n\nThe caller holds the lock.",
+    "Disputed:\n- the caller holds the lock", "disputed: intentional", "disputed: `x?.y` is always set",
+    "disputed: 呼び出し元がロックを保持しています", "disputed: 设计如此", "disputed: see <https://example.com/why>",
+    "Disputed: the caller holds the lock. Is that fine with you?",
+    "disputed: by design, see https://example.com/?q=1 for why",
     "Not a bug: callers always pass a list", "not a defect - by design", "false positive: guarded on line 12",
     "tracked in #12", "Tracked: #12", "tracked in o/r#12", "tracked in https://github.com/o/r/issues/12",
     "Tracked in [#12](https://github.com/o/r/issues/12)", "tracked in PROJ-12", "Tracked as issue #12",
@@ -86,20 +102,59 @@ def test_remediation_phrases_still_answer(marker: str) -> None:
     ("> Fixed in abc1234", REPLY_NO_ANSWER), ("```\nfixed\n```", REPLY_NO_ANSWER),
     ("```\nfixed", REPLY_NO_ANSWER), ("~~~\n```\nfixed\n~~~", REPLY_NO_ANSWER),
     ("Could this be Tracked in #12?", REPLY_NO_ANSWER),
-    ("resolved", REPLY_UNFINISHED), ("addressed", REPLY_UNFINISHED), ("fixed?", REPLY_UNFINISHED),
+    # Shown as code, or not shown at all.
+    ("Reply like this:\n\n    fixed in abc1234\n", REPLY_NO_ANSWER),
+    ("1. Say:\n\n    ```\n    fixed in abc1234\n    ```", REPLY_NO_ANSWER),
+    ("<!--\nfixed in abc1234\n-->\nlooking", REPLY_NO_ANSWER), ("<!-- tracked in #12 -->", REPLY_NO_ANSWER),
+    ("<!--\nfixed in abc1234", REPLY_NO_ANSWER), ("- [ ] fixed in abc1234", REPLY_NO_ANSWER),
+    # Not the start of a sentence, or no commit named there.
+    ("Say e.g. fixed in abc1234", REPLY_NO_ANSWER), ("Say `Thanks. Fixed in abc1234`", REPLY_NO_ANSWER),
+    ("OK. Fixed.", REPLY_NO_ANSWER),
+    ("I checked. Could not prove this defect.", REPLY_NO_ANSWER),
+    ("Could not prove this defect is gone, can you?", REPLY_NO_ANSWER),
+    ("resolved", REPLY_NO_COMMIT), ("addressed", REPLY_NO_COMMIT), ("fixed?", REPLY_NO_COMMIT),
     ("fixed in abc1234?", REPLY_UNFINISHED), ("fixed by #50 once it merges", REPLY_UNFINISHED),
-    ("Fixed, will push later", REPLY_UNFINISHED), ("Fixed in the next push", REPLY_UNFINISHED),
-    ("Confirmed, and fixed in the next push", REPLY_UNFINISHED),
-    ("fixed typo in the docs", REPLY_UNFINISHED), ("fixed in decaded", REPLY_UNFINISHED),
+    ("Fixed, will push later", REPLY_UNFINISHED), ("Fixed in the next push", REPLY_NO_COMMIT),
+    ("Confirmed, and fixed in the next push", REPLY_NO_COMMIT),
+    ("fixed typo in the docs", REPLY_NO_COMMIT), ("fixed in decaded", REPLY_NO_COMMIT),
+    ("Fixed: not yet", REPLY_UNFINISHED), ("Fixed: will push tomorrow", REPLY_UNFINISHED),
+    ("fixed: TODO", REPLY_UNFINISHED), ("Fixed - once CI passes", REPLY_UNFINISHED),
+    ("fixed by #50 — once it merges", REPLY_UNFINISHED), ("Fixed. Reverted in 9f8e7d6", REPLY_UNFINISHED),
+    ("Fixed in abc1234 - reverted in 9f8e7d6", REPLY_UNFINISHED), ("Fixed: is it?", REPLY_UNFINISHED),
+    ("Thanks! Fixed in abc1234, not pushed", REPLY_UNFINISHED),
     ("fixed in abc1234 broke this path", REPLY_UNFINISHED), ("fixed by #50, not merged", REPLY_UNFINISHED),
     ("disputed", REPLY_NO_REASON), ("disputed:", REPLY_NO_REASON), ("Disputed: no", REPLY_NO_REASON),
     ("not a bug", REPLY_NO_REASON), ("not a bug-free path; investigating", REPLY_NO_REASON),
     ("disputed because the caller holds the lock", REPLY_NO_REASON), ("disputed:\n\n---\n", REPLY_NO_REASON),
+    ("Fixed in https://github.com/o/r/commit/abc1234?", REPLY_UNFINISHED),
+    ("Tracked in https://github.com/o/r/issues/12?", REPLY_NO_ISSUE),
+    ("Not a bug - is it?", REPLY_NO_REASON), ("Not a bug: what do you think?", REPLY_NO_REASON),
+    ("You can answer like this:\n\ndisputed: <reason>\n\nThanks!", REPLY_NO_REASON),
+    ("- disputed:\n- the next point", REPLY_NO_REASON), ("disputed:\n\nfixed typo in docs", REPLY_NO_REASON),
+    ("disputed: 不是", REPLY_NO_REASON), ("disputed: no\n\nSee you tomorrow", REPLY_NO_REASON),
     ("tracked", REPLY_NO_ISSUE), ("Tracked in the backlog", REPLY_NO_ISSUE),
     ("Tracked in #12?", REPLY_NO_ISSUE), ("Tracked in #", REPLY_NO_ISSUE),
 ])
 def test_reply_states_no_answer(reply: str, why: str) -> None:
     assert _read_reply(reply) == why
+
+
+@pytest.mark.parametrize("bullet", ["- ", "* ", "1. ", ""])
+def test_pasted_instructions_are_no_answer(bullet: str) -> None:
+    forms = ("fixed in <commit>", "disputed: <reason>", "tracked in #<issue>")
+    pasted = "Please resolve it or reply with one of:\n\n" + "\n".join(bullet + form for form in forms)
+    assert _read_reply(pasted) != REPLY_ANSWERS
+    assert _read_reply(_INLINE_ANSWER_HINT) != REPLY_ANSWERS
+
+
+@pytest.mark.parametrize(("reply", "reopens"), [
+    ("Reopened", True), ("Reopened.", True), ("Reopened this: still broken", True),
+    ("Reopened because it still fails", True), ("- **Reopened** — still broken", True),
+    ("Reopened the connection after the timeout so it can't leak.", False),
+    ("Reopened #12 to track this", False),
+])
+def test_only_reopening_the_finding_takes_an_answer_back(reply: str, reopens: bool) -> None:
+    assert _read_reply(f"Fixed in abc1234.\n\n{reply}") == (REPLY_REOPENS if reopens else REPLY_ANSWERS)
 
 
 def test_reopened_takes_an_answer_back() -> None:
@@ -116,6 +171,13 @@ def test_reopened_takes_an_answer_back() -> None:
     ("Tracked: o/r#12", True),
     ("disputed", False),
     ("disputed: no", False),
+    ("disputed: <reason>", False),
+    ("not a bug - is it really?", False),
+    ("disputed: intentional", True),
+    ("Tracked in #", False),
+    ("not Tracked in #12 at all", False),
+    ("Tracked in #12?", False),
+    ("Fixed automatically?", False),
     ("tracked in the backlog", False),
     ("tracked in PROJ-12?", False),
     ("won't fix: too rare", False),
@@ -132,9 +194,10 @@ def test_overflow_takes_the_same_words_for_disputed_and_tracked(text: str, count
 
 @pytest.mark.parametrize("start", [
     "", "- ", "fixed", "fixed in", "confirmed", "fixed in abc1234", "disputed", "disputed:", "tracked",
-    "tracked in", "tracked in #12", "reopened",
+    "tracked in", "tracked in #12", "reopened", "<!--", "<!-- -->", "x. Fixed in #1?", "# 1. [x] ",
 ])
-@pytest.mark.parametrize("pad", [" ", "*", "_", "`", "[", "a", ".", "/", "- ", "\n", "\n> ", "`" * 3 + "\n"])
+@pytest.mark.parametrize("pad", [" ", "*", "_", "`", "[", "a", ".", "/", "- ", "\n", "\n> ", "`" * 3 + "\n", "<!--", "<!---->", "<", ". A",
+    "! Fixed in #1?", "\u2705", "\n    "])
 def test_long_replies_are_read_fast(start: str, pad: str) -> None:
     started = time.perf_counter()
     _read_reply(start + pad * 20_000 + "x")
@@ -162,15 +225,15 @@ def _author(login: str | None) -> dict[str, str] | None:
 
 def _node(
     *replies: tuple[str | None, str], root: str = FINDING, resolved: bool = False,
-    resolved_by: str | None = None, association: str = "NONE",
+    resolved_by: str | None = None, by: str = "github-actions[bot]", thread_id: str = "T1",
 ) -> dict[str, Any]:
     return {
-        "id": "T1", "isResolved": resolved, "isOutdated": False,
+        "id": thread_id, "isResolved": resolved, "isOutdated": False,
         # GitHub types every resolver as a user, and keeps a bot's suffix here.
         "resolvedBy": {"__typename": "User", "login": resolved_by} if resolved_by else None,
         "comments": {"nodes": [
-            {"databaseId": 1, "path": "a.py", "line": 3, "body": root, "author": _author("github-actions[bot]")},
-            *({"body": b, "author": _author(a), "authorAssociation": association} for a, b in replies),
+            {"databaseId": 1, "path": "a.py", "line": 3, "body": root, "author": _author(by)},
+            *({"body": b, "author": _author(a)} for a, b in replies),
         ]},
     }
 
@@ -197,8 +260,9 @@ FIX = "Fixed in abc1234."
 
 @pytest.mark.parametrize(("node", "why"), [
     (_node(), "No one has replied."),
-    (_node(("dev", "ok")), "The latest reply, by @dev, doesn't state an answer."),
-    (_node(("dev", "fixed in the next push")), "@dev's reply starts like a fix, but reads as a plan"),
+    (_node(("dev", "ok")), "The latest reply, by @dev, has no line that starts with an answer."),
+    (_node(("dev", "fixed in the next push")), "@dev's reply starts like a fix but names no commit"),
+    (_node(("dev", "fixed in abc1234, not merged")), "@dev's reply says it is fixed, but a question mark or a word"),
     (_node(("dev", "not a bug")), "@dev disputed it without a colon and a reason"),
     (_node(("dev", "tracked")), "@dev said it is tracked but named no issue."),
     (_node(("triager", FIX)), "@triager stated an answer but doesn't have write access"),
@@ -243,6 +307,9 @@ def test_answered_thread(node: dict[str, Any]) -> None:
 
 def test_someone_elses_thread_the_reviewer_reopened_needs_an_answer() -> None:
     assert _why(_node(("github-actions[bot]", PERSISTS), root="Is this right?")) is not None
+    # Its author deleted the comment that started it.
+    assert _why(_node(root=PERSISTS)) == "No one has replied."
+    assert _why(_node(root=PERSISTS, by="stranger")) is None
 
 
 @pytest.mark.parametrize(("who", "said"), [
@@ -256,11 +323,6 @@ def test_outsiders_change_nothing(who: str | None, said: str) -> None:
     assert _why(_node((who, said))) is not None
     assert _why(_node(("dev", FIX), (who, said))) is None
     assert _why(_node((who, said), root="Is this right?")) is None
-
-
-def test_author_association_is_not_write_access() -> None:
-    assert _why(_node(("triager", FIX), association="MEMBER")) is not None
-    assert _why(_node(("dev", FIX), association="NONE")) is None
 
 
 @pytest.mark.parametrize("trusted", ["app", "app[bot]", "other, APP[bot]", "other app"])
@@ -290,20 +352,196 @@ def test_unreadable_permission_fails_the_check() -> None:
         PRReviewer("o/r", code_host=host).find_unreplied_comments(1)
 
 
-@pytest.mark.parametrize(("reply", "association", "reopens"), [
-    ("#1", "NONE", True), ("#1", "CONTRIBUTOR", True), ("#1", "MEMBER", False),
-    ("tracked in PROJ-12", "COLLABORATOR", False), ("tracked in PROJ-12", "NONE", True),
+# ------------------------------------------------------------------
+# What outsiders can make a review do
+# ------------------------------------------------------------------
+
+DISPUTE = "Could not prove this defect."
+BUG = ReviewFinding(
+    file="a.py", line=3, severity="bug", title="Cache key ignores tenant", description="d", fix_plan="",
+)
+NIT = replace(BUG, severity="nit")
+
+
+def _live_host(*nodes: dict[str, Any]) -> MagicMock:
+    """A host that keeps what the reviewer does to the threads."""
+    host = _host(*nodes)
+    by_comment = {1: nodes[0]}
+
+    def reply(pr: int, comment_id: int, body: str) -> bool:
+        by_comment[comment_id]["comments"]["nodes"].append(
+            {"body": body, "author": _author("github-actions[bot]")},
+        )
+        return True
+
+    def unresolve(thread_id: str) -> bool:
+        (node,) = (n for n in nodes if n["id"] == thread_id)
+        node.update(isResolved=False, resolvedBy=None)
+        return True
+
+    host.reply_to_review_comment.side_effect = reply
+    host.unresolve_review_thread.side_effect = unresolve
+    host.create_issue.return_value = 9
+    return host
+
+
+def _review(host: MagicMock, finding: ReviewFinding = BUG, **kwargs: Any) -> PostReviewResult:
+    return PRReviewer("o/r", code_host=host, **kwargs).post_review(1, [finding], "s")
+
+
+def _unanswered(host: MagicMock, **kwargs: Any) -> bool:
+    return bool(PRReviewer("o/r", code_host=host, **kwargs).find_unreplied_comments(1).inline)
+
+
+@pytest.mark.parametrize("trusted", ["", "github-actions"])
+@pytest.mark.parametrize("who", ["stranger", "triager", "app[bot]", None])
+def test_an_outsiders_dispute_opens_no_issue(who: str | None, trusted: str) -> None:
+    node = _node((who, DISPUTE))
+    host = _live_host(node)
+    assert _unanswered(host, trusted_bots=trusted)
+    result = _review(host, trusted_bots=trusted)
+    assert (result.skipped, result.disputed) == ([BUG], [])
+    host.create_issue.assert_not_called()
+    assert _unanswered(host, trusted_bots=trusted)
+    # Nor does it keep the bug from reopening the thread later.
+    node.update(isResolved=True, resolvedBy=_author("dev"))
+    assert _review(host, trusted_bots=trusted).reopened == [BUG]
+    assert _unanswered(host, trusted_bots=trusted)
+
+
+@pytest.mark.parametrize("replies", [
+    [("dev", DISPUTE)], [("dev", DISPUTE), ("stranger", "Nonsense")], [("dev", DISPUTE), ("app[bot]", "Hi")],
 ])
-def test_an_outsiders_issue_link_does_not_stop_a_bug_reopening_its_thread(
-    reply: str, association: str, reopens: bool,
+def test_a_dispute_by_someone_who_can_answer_opens_an_issue(replies: list[tuple[str | None, str]]) -> None:
+    node = _node(*replies)
+    host = _live_host(node)
+    assert _review(host).disputed == [BUG]
+    assert node["comments"]["nodes"][-1]["body"].startswith("Tracked in #9 ")
+    assert not _unanswered(host)
+    # The reviewer's own link holds the bug back, trusted bot or not.
+    node.update(isResolved=True, resolvedBy=_author("dev"))
+    assert _review(host).skipped == [BUG]
+    host.create_issue.assert_called_once()
+
+
+@pytest.mark.parametrize("replies", [
+    [("dev", DISPUTE), ("dev", "Looking again")],
+    [("dev", DISPUTE), ("github-actions[bot]", PERSISTS)],
+    # Escalation and the reply check go by one rule: the phrase starts a line.
+    [("dev", "I checked. " + DISPUTE)],
+])
+def test_a_dispute_that_no_longer_stands_opens_no_issue(replies: list[tuple[str | None, str]]) -> None:
+    host = _live_host(_node(*replies))
+    assert _review(host).disputed == []
+
+
+def test_a_review_survives_an_unreadable_permission(caplog: pytest.LogCaptureFixture) -> None:
+    host = _live_host(_node(("dev", DISPUTE)))
+    host.get_permission.side_effect = GitHubError("Could not read @dev's permission")
+    result = _review(host)
+    assert (result.disputed, result.skipped) == ([], [BUG])
+    assert caplog.text.count("Could not read @dev's permission") == 1
+    # A link that can't be checked doesn't hide the bug.
+    host = _live_host(_node(("dev", "tracked in #4"), resolved=True, resolved_by="dev"))
+    host.get_permission.side_effect = GitHubError("HTTP 403")
+    assert _review(host).reopened == [BUG]
+    # Nor does it let the fix check resolve a thread that an issue may track.
+    reviewer = PRReviewer("o/r", code_host=host)
+    host.get_pr_review_threads.return_value = [_node(("dev", "tracked in #4"))]
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert not reviewer._is_fix_candidate(thread)
+
+
+@pytest.mark.parametrize("reply", ["see #1", "tracked in PROJ-12"])
+@pytest.mark.parametrize(("who", "reopens"), [
+    ("dev", False), ("triager", True), ("stranger", True), (None, True), ("app[bot]", True),
+])
+def test_whose_issue_link_stops_a_bug_reopening_its_thread(who: str | None, reopens: bool, reply: str) -> None:
+    host = _live_host(_node((who, reply), resolved=True, resolved_by="dev"))
+    result = _review(host)
+    assert (result.reopened, result.skipped) == (([BUG], []) if reopens else ([], [BUG]))
+    assert _unanswered(host) is reopens
+
+
+def test_a_quoted_issue_link_is_not_the_authors() -> None:
+    host = _live_host(_node(("dev", "> see #1\n\nThat one is unrelated."), resolved=True, resolved_by="dev"))
+    assert _review(host).reopened == [BUG]
+
+
+def test_a_trusted_bots_issue_link_counts() -> None:
+    host = _live_host(_node(("app[bot]", "see #1"), resolved=True, resolved_by="dev"))
+    assert _review(host, trusted_bots="app").skipped == [BUG]
+
+
+PLANTED = "**Cache key ignores tenant** maybe?"
+
+
+@pytest.mark.parametrize(("node", "finding", "posted"), [
+    (_node(root=PLANTED, by="stranger"), BUG, True),
+    (_node(root=PLANTED, by="stranger"), NIT, True),
+    (_node(root=FINDING, by="stranger"), BUG, True),  # its author could delete it
+    (_node(("stranger", PERSISTS), root=PLANTED, by="stranger"), BUG, True),
+    (_node(root=PLANTED, by="stranger", resolved=True, resolved_by="stranger"), NIT, True),
+    # The reply check holds this one.
+    (_node(("github-actions[bot]", PERSISTS), root=PLANTED, by="stranger"), BUG, False),
+    (_node(root=PLANTED, by="dev"), BUG, False),
+    (_node(root=PLANTED, by="app[bot]"), BUG, False),
+    (_node(), BUG, False),
+])
+def test_an_outsiders_open_thread_holds_no_finding_back(
+    node: dict[str, Any], finding: ReviewFinding, posted: bool,
 ) -> None:
-    host = _host(_node(("x", reply), association=association, resolved=True, resolved_by="dev"))
-    bug = ReviewFinding(
-        file="a.py", line=3, severity="bug", title="Cache key ignores tenant", description="d", fix_plan="",
-    )
-    result = PRReviewer("o/r", code_host=host).post_review(1, [bug], "s")
-    assert (result.reopened == [bug]) is reopens
-    assert (result.skipped == [bug]) is not reopens
+    result = _review(_host(node), finding)
+    assert (result.posted, result.skipped) == (([finding], []) if posted else ([], [finding]))
+
+
+def test_an_outsiders_thread_does_not_take_the_place_of_the_reviewers() -> None:
+    planted, own = _node(root=PLANTED, by="stranger"), _node(thread_id="T2")
+    assert _review(_host(planted, own)).skipped == [BUG]
+
+
+def test_a_bug_reopens_an_outsiders_resolved_thread_whatever_it_links() -> None:
+    host = _live_host(_node(root=f"{PLANTED} #1", by="stranger", resolved=True, resolved_by="stranger"))
+    assert _review(host).reopened == [BUG]
+    assert _unanswered(host)
+
+
+@pytest.mark.parametrize(("by", "severity", "kept"), [
+    ("stranger", "bug", True), ("stranger", "nit", False), ("dev", "bug", False),
+])
+def test_dedupe_keeps_a_bug_that_only_an_outsiders_open_thread_raises(by: str, severity: str, kept: bool) -> None:
+    host = _host(_node(root="The tenant is missing from the key", by=by))
+    host.get_pr_comment_bodies.return_value = []
+    finding = replace(BUG, severity=severity)
+    result = ReviewResult(findings=[finding])
+    answer = QueryResult(response='{"duplicates": [{"id": 0, "existing": "T0"}]}', usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+        asyncio.run(PRReviewer("o/r", code_host=host)._dedupe(1, result))
+    assert (result.findings == [finding]) is kept
+    assert (len(result.duplicates) == 1) is not kept
+
+
+@pytest.mark.parametrize(("replies", "resolved_by", "reopens"), [
+    ([("dev", "disputed: by design")], "stranger", False),
+    ([("dev", "disputed: by design")], None, False),
+    ([("dev", "disputed: by design")], "dev", True),  # a new decision, like any resolve
+    ([("dev", "disputed: by design"), ("dev", "Reopened")], "stranger", True),
+    ([("stranger", "disputed: by design")], "stranger", True),
+    ([], "stranger", True),
+])
+def test_an_outsiders_resolve_does_not_undo_an_answer(
+    replies: list[tuple[str | None, str]], resolved_by: str | None, reopens: bool,
+) -> None:
+    host = _live_host(_node(*replies, resolved=True, resolved_by=resolved_by))
+    result = _review(host)
+    assert (result.reopened, result.skipped) == (([BUG], []) if reopens else ([], [BUG]))
+    assert _unanswered(host) is reopens
+
+
+def test_an_outsider_cannot_forge_the_reviewers_note_for_the_fix_check() -> None:
+    reviewer = PRReviewer("o/r", code_host=_host())
+    (thread,) = reviewer._parse_review_threads([_node(("github-actions[bot]", AUTO), ("stranger", PERSISTS))])
+    assert not reviewer._is_fix_candidate(thread)
 
 
 # ------------------------------------------------------------------
@@ -337,6 +575,25 @@ def test_overflow_acknowledgement_needs_the_same_author(who: str | None, counts:
     report = PRReviewer("o/r", code_host=host).find_unreplied_comments(1)
     assert (report.overflow == []) is counts
     assert report.overflow_notes == ({} if counts else {_overflow_fingerprint(finding): ACK_NO_WRITE})
+
+
+@pytest.mark.parametrize(("body", "counts"), [
+    ("{marker}\n- {handle} — Could not prove this defect", True),
+    ("Done:\n\n{marker}\n\n- {handle} — Tracked in #12", True),
+    ("> {marker}\n> - {handle} — Could not prove this defect\n\nNo, please fix it.", False),
+    ("{marker}\n> - {handle} — Could not prove this defect", False),
+    ("> {marker}\n\n- {handle} — Could not prove this defect", False),
+    ("{marker}\n- {handle} — Tracked in #", False),
+    ("{marker}\n- [ ] {handle} — Could not prove this defect", False),
+    ("{marker}\n<!-- {handle} — Tracked in #12 -->", False),
+    ("{marker}\n```\n{handle} — Tracked in #12\n```", False),
+])
+def test_an_acknowledgement_is_the_comments_own_words(body: str, counts: bool) -> None:
+    finding = _finding("a.py", 9)
+    text = body.format(marker=_OVERFLOW_ACK_SENTINEL, handle=_overflow_fingerprint(finding))
+    report = PRReviewer("o/r", code_host=_overflow_host([finding], ("dev", text))).find_unreplied_comments(1)
+    assert (report.overflow == []) is counts
+    assert bool(report.overflow_notes) is not counts  # and the log says why
 
 
 def test_overflow_acknowledgement_by_a_trusted_bot() -> None:
@@ -391,7 +648,7 @@ def _run_check(
 
 def _threads(count: int, title: str = "Leak", path: str = "a.py") -> UnrepliedComments:
     threads = [
-        ReviewThread(thread_id=f"T{i}", comment_id=i, path=path, body=f"\U0001f41b **{title}**", all_bodies="", line=3)
+        ReviewThread(thread_id=f"T{i}", comment_id=i, path=path, body=f"\U0001f41b **{title}**", line=3)
         for i in range(count)
     ]
     return UnrepliedComments(inline=threads, inline_notes={t.thread_id: "No one has replied." for t in threads})
@@ -403,16 +660,27 @@ def test_failing_check_says_per_finding_what_would_count(
     with caplog.at_level(logging.INFO, logger="answerable.cli"):
         _run_check(_threads(1), monkeypatch)
     message = (
-        'Unanswered: a.py:3 "Leak". No one has replied. Resolve the thread, or post a new reply that '
-        "starts with one of: fixed in <commit>, disputed: <reason>, tracked in #<issue>."
+        'Unanswered: a.py:3 "Leak". No one has replied. Someone with write access has to resolve the thread, or '
+        "post a new reply that starts with one of: fixed in <commit>, disputed: <reason>, tracked in #<issue>."
     )
     assert message in [r.getMessage() for r in caplog.records]
     assert capsys.readouterr().out == f"::error title=Answerable::{message}\n"
 
 
+def test_failing_check_does_not_ask_to_resolve_a_resolved_thread(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    report = _threads(1)
+    report.inline[0].is_resolved = True
+    _run_check(report, monkeypatch)
+    assert "Someone with write access has to post a new reply that starts with" in caplog.text
+    assert "resolve the thread" not in caplog.text
+
+
 @pytest.mark.parametrize("hint", [cli._INLINE_ANSWER_HELP, _INLINE_ANSWER_HINT, cli._OVERFLOW_ANSWER_HELP])
 def test_every_hint_offers_words_that_count(hint: str) -> None:
     for form in ("fixed in <commit>", "disputed: <reason>", "tracked in #<issue>"):
+        assert "omeone with write access" in hint
         assert form in hint
         filled = form.replace("<commit>", "abc1234").replace("<reason>", "by design").replace("<issue>", "12")
         assert _read_reply(filled) == REPLY_ANSWERS

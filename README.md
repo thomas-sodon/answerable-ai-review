@@ -139,13 +139,16 @@ jobs:
 ```
 
 3. Open a pull request. Findings appear as inline review comments, and `replies`
-   fails until each one is resolved or answered. Its log, and an annotation, say
-   for each finding why a reply didn't count and which words would.
+   fails until each one is resolved or answered. Its log says for each finding
+   why a reply didn't count and which words would; annotations show the first
+   few.
 4. [Make the checks required](#make-the-checks-required). Until you do, a
    failing check doesn't stop anyone from merging.
 
-Only an answer from someone with write access counts. A comment re-runs `replies`
-when GitHub marks it as from the repository's owner, a member or a collaborator,
+Only an answer from someone with write access counts. If a bot answers findings
+for you, name it in [`trusted-bots`](docs/REFERENCE.md#who-can-answer).
+
+A comment re-runs `replies` when GitHub marks it as from the repository's owner, a member or a collaborator,
 or when it is from the pull request's author; otherwise, on a public repository,
 any passer-by could use up the re-runs. Resolving a thread starts no workflow,
 and neither may an answer from someone whose organization membership is private.
@@ -217,11 +220,12 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** skips a finding that an open thread already raises under the
   same title near the same line, and replies on and unresolves a resolved thread
-  whose bug is still there (whoever opened the thread). Drops a finding when an
+  whose bug is still there (whoever opened the thread). An open thread started by
+  a person without write access doesn't count. Drops a finding when an
   open issue labelled `ai-review` names the file and has the same title. Opens
-  such an issue when the last reply on an open thread contains *Could not prove
-  this defect* (or *bug*) and a later review finds it again under the same
-  title. Other replies, such as "disputed: by design", don't open one.
+  such an issue when the last reply on an open thread, by someone who can answer,
+  starts with *Could not prove this defect* (or *bug*) and a later review finds
+  it again under the same title. Other replies, such as "disputed: by design", don't open one.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no

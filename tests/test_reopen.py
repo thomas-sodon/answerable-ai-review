@@ -33,7 +33,7 @@ def _node(
     replies: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     root = {"databaseId": comment_id, "path": path, "body": body, "line": 2,
-            "author": {"login": author}}
+            "author": {"__typename": "User", "login": author}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
         "comments": {"nodes": [root, *map(_reply, replies)]},
@@ -41,7 +41,7 @@ def _node(
 
 
 def _reply(body: str, login: str = "alice") -> dict[str, Any]:
-    return {"body": body, "authorAssociation": "MEMBER", "author": {"__typename": "User", "login": login}}
+    return {"body": body, "author": {"__typename": "User", "login": login}}
 
 
 def _bug(title: str = "Division by zero", severity: str = "bug") -> ReviewFinding:
@@ -58,6 +58,7 @@ def _host(nodes: list[dict[str, Any]], issues: list[dict[str, Any]] | None = Non
     host.get_pr_review_bodies.return_value = []
     host.get_pr_comment_bodies.return_value = []
     host.unresolve_review_thread.return_value = True
+    host.get_permission.return_value = "write"
     return host
 
 

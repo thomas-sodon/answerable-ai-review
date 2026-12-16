@@ -210,7 +210,7 @@ class TestGetPrReviewThreads:
             if v == "-f" and cmd[i + 1].startswith("query=")
         )
         for fragment in (
-            "line", "originalLine", "author{__typename login}", "authorAssociation",
+            "line", "originalLine", "author{__typename login}",
             "resolvedBy{__typename login}",
         ):
             assert fragment in query_arg
