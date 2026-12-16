@@ -281,6 +281,7 @@ def test_file_name(header: str, name: str) -> None:
 def test_display_name_is_inert() -> None:
     assert display_name("src/a-b_c (1)#@%.py") == "src/a-b_c (1)#@%.py"
     assert display_name("a`b*c<!--d-->\r\n\x1b\x85\u2028\u202e\u2066.py") == "a?b?c?!--d--????????.py"
+    assert display_name("##[error]#[x]###[[y].py") == "##?error]#[x]###?[y].py"
     assert len(display_name("x" * 500)) == 200
 
 

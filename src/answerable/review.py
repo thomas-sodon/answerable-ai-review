@@ -1153,41 +1153,68 @@ class PRReviewer:
         return bool(key) and key == _title_key(_extract_thread_title(body) or "")
 
     @classmethod
-    def _match_finding_to_thread(
-        cls,
-        finding: ReviewFinding,
-        threads: list[ReviewThread],
-    ) -> ReviewThread | None:
-        """Return the thread that already raises *finding*, or ``None``.
+    def _match_rank(
+        cls, finding: ReviewFinding, thread: ReviewThread,
+    ) -> tuple[bool, float, bool] | None:
+        """Rank how closely *thread* raises *finding* (lowest is best), or ``None``.
 
         A match keeps the finding from being posted, so it is strict: the same
         path, the same title (:meth:`_has_title_of`), and, where both lines
-        are known, no more than :data:`_SAME_PLACE_LINES` apart.  Of several,
-        the nearest wins.  A reworded finding is left to the dedupe session; a
-        duplicate comment costs less than a hidden bug.
+        are known, no more than :data:`_SAME_PLACE_LINES` apart.  A reworded
+        finding is left to the dedupe session; a duplicate comment costs less
+        than a hidden bug.
 
-        An outdated thread's line belongs to older code and can't be compared,
-        so such a thread matches at any distance, after the others.
+        An outdated thread's line is the one it was posted on, which may have
+        moved since, so such a thread ranks after the others.  At one distance
+        an open thread ranks before a resolved one.  A thread that can't hold
+        the finding (:meth:`_should_repost`) never matches.
         """
-        best: ReviewThread | None = None
-        best_distance = 0.0
-        for thread in threads:
-            if thread.path != finding.file or not cls._has_title_of(thread, finding.title):
-                continue
-            distance = float("inf")
-            if not thread.is_outdated and (thread.line or 0) > 0 and finding.line > 0:
-                distance = abs((thread.line or 0) - finding.line)
-                if distance > _SAME_PLACE_LINES:
-                    continue
-            if best is None or distance < best_distance:
-                best, best_distance = thread, distance
-        return best
+        if (
+            thread.path != finding.file
+            or not cls._has_title_of(thread, finding.title)
+            or cls._should_repost(finding, thread)
+        ):
+            return None
+        distance = float("inf")
+        if (thread.line or 0) > 0 and finding.line > 0:
+            distance = abs((thread.line or 0) - finding.line)
+            if distance > _SAME_PLACE_LINES:
+                return None
+        return thread.is_outdated, distance, thread.is_resolved
+
+    @classmethod
+    def _match_findings_to_threads(
+        cls,
+        findings: list[ReviewFinding],
+        threads: list[ReviewThread],
+    ) -> dict[int, ReviewThread]:
+        """Map ``id(finding)`` to the thread that already raises it.
+
+        Closest pairs first (:meth:`_match_rank`).  A thread matches one
+        finding at most: a run that reports one title twice found two places,
+        and one comment can't stand for both.  Pass every finding of the run,
+        not a part of them: with one left out, its thread would match another.
+        """
+        pairs = sorted(
+            (rank, f_idx, t_idx)
+            for f_idx, finding in enumerate(findings)
+            for t_idx, thread in enumerate(threads)
+            if (rank := cls._match_rank(finding, thread)) is not None
+        )
+        matches: dict[int, ReviewThread] = {}
+        taken: set[int] = set()
+        for _, f_idx, t_idx in pairs:
+            key = id(findings[f_idx])
+            if key not in matches and t_idx not in taken:
+                matches[key] = threads[t_idx]
+                taken.add(t_idx)
+        return matches
 
     @classmethod
     def _may_be_same_finding(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
         """Return ``True`` if *thread* might raise *finding*, however loosely.
 
-        Wider than :meth:`_match_finding_to_thread`: similar words are enough
+        Wider than :meth:`_match_rank`: similar words are enough
         and the line is ignored.  Only for keeping a thread open, where a wrong
         match costs nothing much and a missed one could hide a real defect.
         """
@@ -1204,8 +1231,8 @@ class PRReviewer:
         return bool(_ISSUE_LINK_RE.search(thread.all_bodies or ""))
 
     @classmethod
-    def _should_reopen(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
-        """Return ``True`` when *finding* re-raises *thread* and should reopen it.
+    def _persists_on_resolved(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` when *finding*, if *thread* raised it, was never fixed.
 
         The thread must be resolved without an issue link (a linked issue
         already tracks it), and the finding must be a ``bug`` — nits and
@@ -1217,13 +1244,32 @@ class PRReviewer:
             and finding.severity == "bug"
         )
 
+    @classmethod
+    def _should_reopen(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` when *finding* re-raises *thread* and should reopen it."""
+        return cls._persists_on_resolved(finding, thread) and not thread.is_outdated
+
+    @classmethod
+    def _should_repost(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` when *finding* re-raises *thread* but needs a new comment.
+
+        The reply-coverage gate skips an outdated thread even when it is
+        reopened (:meth:`_is_unreplied_ai_thread`), so nothing would hold the
+        bug there.
+        """
+        return cls._persists_on_resolved(finding, thread) and thread.is_outdated
+
     def _reopen_thread(
         self,
         pr_number: int,
         finding: ReviewFinding,
         thread: ReviewThread,
-    ) -> None:
-        """Reply on resolved *thread* that *finding*'s defect persists, then unresolve it."""
+    ) -> bool:
+        """Reply on resolved *thread* that *finding*'s defect persists, then unresolve it.
+
+        Returns ``False`` if GitHub refused either: the reply-coverage gate
+        then takes the thread for answered, so the caller posts the finding.
+        """
         logger.info(
             "Replying to thread for '%s' in %s — defect persists; unresolving",
             finding.title, finding.file,
@@ -1232,21 +1278,24 @@ class PRReviewer:
             f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n"
             + self._format_finding_body(finding)
         )
-        self._host.reply_to_review_comment(
+        replied = self._host.reply_to_review_comment(
             pr_number, thread.comment_id, reply_body,
-        )
+        ) is not False
         if not self._host.unresolve_review_thread(thread.thread_id):
             logger.warning(
                 "Replied on resolved thread for '%s' in %s but could not "
-                "unresolve it",
+                "unresolve it; posting the finding as a new comment",
                 finding.title, finding.file,
             )
+            return False
+        return replied
 
     def _categorize_by_thread_state(
         self,
         pr_number: int,
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
+        matches: dict[int, ReviewThread] | None = None,
     ) -> tuple[
         list[ReviewFinding],
         list[ReviewFinding],
@@ -1254,7 +1303,8 @@ class PRReviewer:
     ]:
         """Split *findings* into ``(new, skip, reopen)`` based on thread state.
 
-        * **new** — no matching thread; post as new inline comment.
+        * **new** — no matching thread, or only a resolved and outdated one
+          that can't hold a bug; post as new inline comment.
         * **skip** — matching thread is unresolved, or resolved with an issue link.
         * **reopen** — matching thread is resolved without an issue link and
           the finding is a bug (defect persists after a code-fix attempt);
@@ -1262,7 +1312,9 @@ class PRReviewer:
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
-        avoid a duplicate GraphQL round-trip.
+        avoid a duplicate GraphQL round-trip.  *matches* is needed when
+        *findings* is only part of the run's
+        (:meth:`_match_findings_to_threads`).
         """
         if threads is None:
             raw = self._host.get_pr_review_threads(pr_number)
@@ -1274,9 +1326,11 @@ class PRReviewer:
         new: list[ReviewFinding] = []
         skip: list[ReviewFinding] = []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
+        if matches is None:
+            matches = self._match_findings_to_threads(findings, threads)
 
         for finding in findings:
-            thread = self._match_finding_to_thread(finding, threads)
+            thread = matches.get(id(finding))
             if thread is None:
                 new.append(finding)
             elif not thread.is_resolved:
@@ -1684,7 +1738,7 @@ class PRReviewer:
         ``result.findings`` to ``result.duplicates``.
 
         Findings the deterministic title matcher already ties to a review
-        thread (:meth:`_match_finding_to_thread`) are not sent: posting routes
+        thread (:meth:`_match_findings_to_threads`) are not sent: posting routes
         those through the skip / defect-persists / dispute-escalation paths in
         :meth:`post_review`, which must keep seeing them.  A merely similar
         title is not enough for that matcher, so a reworded finding is this
@@ -1700,10 +1754,10 @@ class PRReviewer:
 
         A ``bug`` is dropped only when the item it repeats still carries the
         defect: an open thread, an issue-linked one, or one being reopened.
-        A bug repeating a review summary or conversation comment — which can
-        neither be reopened nor gate the merge — stays in ``result.findings``
-        and goes on to posting, where an existing thread or a tracking issue
-        can still hold it back.
+        A bug repeating a review summary or conversation comment, or a resolved
+        thread that is outdated (:meth:`_should_repost`) — none of which can
+        gate the merge — stays in ``result.findings`` and goes on to posting,
+        where an existing thread or a tracking issue can still hold it back.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -1712,9 +1766,10 @@ class PRReviewer:
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
             threads = self._parse_review_threads(raw_threads) if raw_threads else []
+            matches = self._match_findings_to_threads(result.findings, threads)
             candidates = [
                 (idx, f) for idx, f in enumerate(result.findings)
-                if self._match_finding_to_thread(f, threads) is None
+                if id(f) not in matches
             ]
             if not candidates:
                 return
@@ -1781,14 +1836,16 @@ class PRReviewer:
                     existing=labels[existing_id], reason=reason,
                 ))
                 continue
-            if thread is None and finding.severity == "bug":
-                # A review summary or conversation comment can't be reopened
-                # and nothing gates on it, so dropping a verified bug that
-                # repeats one would let a still-present defect pass the run.
-                # Post it instead.
+            if finding.severity == "bug" and (
+                thread is None or self._should_repost(finding, thread)
+            ):
+                # Nothing gates on a review summary, a conversation comment or
+                # an outdated thread, reopened or not, so dropping a verified
+                # bug that repeats one would let a still-present defect pass
+                # the run.  Post it instead.
                 logger.info(
-                    "Dedupe matched bug '%s' in %s:%d to %s, which cannot be "
-                    "reopened — posting it anyway: %s",
+                    "Dedupe matched bug '%s' in %s:%d to %s, which cannot hold "
+                    "it — posting it anyway: %s",
                     finding.title, finding.file, finding.line,
                     labels[existing_id], reason or "(no reason given)",
                 )
@@ -1854,17 +1911,21 @@ class PRReviewer:
     ) -> set[str]:
         """Return the IDs of threads this run's findings say are still broken.
 
-        A thread a current finding may match — every one with a similar title
-        (:meth:`_may_be_same_finding`), or one the dedupe session matched a
-        finding to — may describe a defect the reviewer just found again, so it
-        must not be resolved as fixed.
+        Such a thread may describe a defect the reviewer just found again, so
+        it must not be resolved as fixed.  It is the thread a finding matches
+        (:meth:`_match_findings_to_threads`) or, for a finding with no match,
+        every one with a similar title (:meth:`_may_be_same_finding`), plus
+        any the dedupe session matched a finding to.
         """
         duplicates = duplicates or []
         raised = [*findings, *(dup.finding for dup in duplicates)]
-        ids = {
+        matches = self._match_findings_to_threads(raised, threads)
+        ids = {t.thread_id for t in matches.values()}
+        unmatched = [f for f in raised if id(f) not in matches]
+        ids.update(
             t.thread_id for t in threads
-            if any(self._may_be_same_finding(f, t) for f in raised)
-        }
+            if any(self._may_be_same_finding(f, t) for f in unmatched)
+        )
         ids.update(dup.thread.thread_id for dup in duplicates if dup.thread is not None)
         ids.update(p.thread.thread_id for p in persisting or [])
         return ids
@@ -2516,6 +2577,7 @@ class PRReviewer:
         pr_number: int,
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
+        matches: dict[int, ReviewThread] | None = None,
     ) -> tuple[list[ReviewFinding], list[ReviewFinding]]:
         """Escalate findings a thread reply previously disputed.
 
@@ -2543,9 +2605,11 @@ class PRReviewer:
         issues = self._tracking_issues() or []
         escalated: list[ReviewFinding] = []
         remaining: list[ReviewFinding] = []
+        if matches is None:
+            matches = self._match_findings_to_threads(findings, threads)
 
         for finding in findings:
-            thread = self._match_finding_to_thread(finding, threads)
+            thread = matches.get(id(finding))
             if (
                 thread is None
                 or thread.is_resolved
@@ -2609,10 +2673,8 @@ class PRReviewer:
                 )
                 escalated.append(finding)
                 continue
-            # Mirror the just-posted reply into the in-memory thread state so
-            # that any subsequent finding matching the same thread short-circuits
-            # via `_thread_has_issue_link` instead of creating a duplicate
-            # issue and reply (#stale-issue-link guard).
+            # Mirror the just-posted reply into the in-memory thread state, so
+            # later steps see the issue link (#stale-issue-link guard).
             thread.reply_bodies.append(reply_body)
             thread.all_bodies = (
                 f"{thread.all_bodies}\n{reply_body}" if thread.all_bodies
@@ -2644,10 +2706,11 @@ class PRReviewer:
         *persisting* (from :attr:`ReviewResult.persisting`) are bugs the dedupe
         session matched to resolved threads.  Each is re-checked against the
         freshly fetched threads — skipped if its thread is gone, no longer
-        resolved, or now issue-linked, filtered if an open issue tracks it —
-        and otherwise its thread gets a "defect persists" reply and is
-        unresolved, exactly like a ``reopen`` from
-        :meth:`_categorize_by_thread_state`.  One reply per thread.
+        resolved, or now issue-linked, filtered if an open issue tracks it,
+        posted as a new comment if its thread is outdated now — and otherwise
+        its thread gets a "defect persists" reply and is unresolved, exactly
+        like a ``reopen`` from :meth:`_categorize_by_thread_state`.  One reply
+        per thread.  A bug whose thread can't be reopened is posted too.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
         check found fixed; each still eligible is resolved with a reply saying
@@ -2672,14 +2735,16 @@ class PRReviewer:
         # When no diff was provided at all (None), treat all lines as valid.
         # But if a diff WAS provided (even empty string) and parsed to empty
         # (e.g., binary diff), leave valid_lines empty so findings go to overflow.
-        if diff is None and not valid_lines and findings:
-            for f in findings:
+        if diff is None and not valid_lines:
+            for f in [*findings, *(p.finding for p in persisting or [])]:
                 valid_lines.setdefault(f.file, set()).add(f.line)
 
         # Fetch and parse PR review threads once — both the disagreement
         # handler and the thread-state categorizer consume them.
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
+        # Made once, from every finding, before the steps below take some out.
+        matches = self._match_findings_to_threads(findings, threads)
 
         # Resolve threads whose defect is gone, unless a finding of this run
         # matches one.  Done first so no early return below skips it.
@@ -2695,7 +2760,7 @@ class PRReviewer:
         # escalation first lets the reviewer post `Tracked in #N` on the
         # thread (reusing the existing issue) before the filter removes it.
         findings, disputed = self._handle_disagreements(
-            pr_number, findings, threads=threads,
+            pr_number, findings, threads=threads, matches=matches,
         )
 
         # Filter out remaining findings already tracked by open GitHub issues.
@@ -2703,10 +2768,11 @@ class PRReviewer:
         findings = self._filter_tracked_findings(findings)
         filtered = [f for f in post_disagreement if f not in findings]
 
-        persist_reopen, persist_skip, persist_filtered = self._recheck_persisting(
-            persisting or [], threads,
+        persist_reopen, persist_skip, persist_filtered, persist_new = (
+            self._recheck_persisting(persisting or [], threads)
         )
         filtered.extend(persist_filtered)
+        findings = [*findings, *persist_new]
 
         if not findings and not persist_reopen:
             logger.info(
@@ -2722,7 +2788,7 @@ class PRReviewer:
         # Categorize remaining findings by review thread state
         if findings:
             new_findings, skip, reopen = self._categorize_by_thread_state(
-                pr_number, findings, threads=threads,
+                pr_number, findings, threads=threads, matches=matches,
             )
         else:
             new_findings, skip, reopen = [], [], []
@@ -2737,8 +2803,10 @@ class PRReviewer:
                 skip.append(finding)
                 continue
             reopened_threads.add(thread.thread_id)
-            self._reopen_thread(pr_number, finding, thread)
-            reopened_findings.append(finding)
+            if self._reopen_thread(pr_number, finding, thread):
+                reopened_findings.append(finding)
+            else:
+                new_findings.append(finding)
 
         if not new_findings:
             logger.info("No new findings to post")
@@ -2775,26 +2843,29 @@ class PRReviewer:
         list[tuple[ReviewFinding, ReviewThread]],
         list[ReviewFinding],
         list[ReviewFinding],
+        list[ReviewFinding],
     ]:
-        """Split *persisting* into ``(reopen, skip, filtered)`` against fresh state.
+        """Split *persisting* into ``(reopen, skip, filtered, new)`` against fresh state.
 
         The dedupe session saw the threads as they were during the review; by
         posting time a thread may have been unresolved, linked to an issue, or
         deleted.  Each entry is looked up again by thread ID in *threads* and
-        re-checked with :meth:`_should_reopen`; an entry whose finding an open
-        issue now tracks is filtered.
+        re-checked with :meth:`_persists_on_resolved`; an entry whose finding an
+        open issue now tracks is filtered, and one whose thread is outdated now
+        (:meth:`_should_repost`) is new.
         """
         if not persisting:
-            return [], [], []
+            return [], [], [], []
         by_id = {t.thread_id: t for t in threads}
         issues = self._tracking_issues() or []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
         skip: list[ReviewFinding] = []
         filtered: list[ReviewFinding] = []
+        new: list[ReviewFinding] = []
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            if thread is None or not self._should_reopen(finding, thread):
+            if thread is None or not self._persists_on_resolved(finding, thread):
                 logger.info(
                     "Not reopening thread for '%s' in %s — it is gone, open, "
                     "or issue-linked now",
@@ -2807,9 +2878,11 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 filtered.append(finding)
+            elif self._should_repost(finding, thread):
+                new.append(finding)
             else:
                 reopen.append((finding, thread))
-        return reopen, skip, filtered
+        return reopen, skip, filtered, new
 
     # ------------------------------------------------------------------
     # Reply-coverage audit (read-only, makes no model call)

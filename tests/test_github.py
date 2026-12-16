@@ -226,10 +226,13 @@ class TestGetPrReviewThreads:
 
         assert result == nodes
 
-    def test_no_repo_returns_empty(self) -> None:
-        """get_pr_review_threads returns [] when no repo is configured."""
-        client = GitHubClient(repo=None)
-        assert client.get_pr_review_threads(1) == []
+    @pytest.mark.parametrize("repo", [None, "repo", "org/repo/extra", "github.com/owner/repo", "/repo"])
+    def test_repo_not_owner_slash_name_raises(self, repo: str | None) -> None:
+        """An empty list would read as "every finding is answered"."""
+        client = GitHubClient(repo=repo)
+        with patch.object(client, "_run") as run, pytest.raises(GitHubError, match="owner/repo"):
+            client.get_pr_review_threads(1)
+        run.assert_not_called()
 
     def test_github_error_raises(self) -> None:
         """get_pr_review_threads raises when the gh CLI fails."""
@@ -610,8 +613,8 @@ class TestCheckConnectivity:
     def test_no_repo_omits_flag_and_skips_graphql(self) -> None:
         """No repo: only the REST probe runs; the GraphQL probe is skipped.
 
-        get_pr_review_threads makes no GraphQL call without a valid repo
-        (returns ``[]`` unconditionally), so there is nothing to fail closed on.
+        get_pr_review_threads raises without a valid repo, so the gate still
+        fails closed.
         """
         client = GitHubClient(repo=None)
         mock_result = MagicMock()
@@ -719,14 +722,3 @@ class TestCommentOnIssue:
         client = GitHubClient(repo="owner/repo")
         with patch.object(client, "_run", side_effect=GitHubError("fail")):
             client.comment_on_issue(42, "Hello")  # should not raise
-
-
-class TestRepoWithMultipleSlashes:
-    """Repos with multiple slashes (e.g. 'org/repo/extra') pass the
-    '/' check but split(/, 1) gives wrong repo_name for GraphQL."""
-
-    def test_review_threads_multi_slash_returns_empty(self) -> None:
-        client = GitHubClient(repo="org/repo/extra")
-        result = client.get_pr_review_threads(1)
-        assert result == []
-

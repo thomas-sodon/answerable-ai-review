@@ -190,9 +190,8 @@ class GitHubClient:
         endpoint (``gh pr view``, behind the overflow review bodies and the
         ack roll-up) and the GraphQL endpoint (``gh api graphql``, behind the
         inline review threads — the audit's primary data source).
-        The GraphQL probe is skipped only when no valid repo is
-        configured, mirroring :meth:`get_pr_review_threads`, which then makes no
-        GraphQL call at all (returns ``[]`` unconditionally).
+        The GraphQL probe is skipped only when the repo isn't ``owner/repo``;
+        :meth:`get_pr_review_threads` then raises.
         """
         self._run([
             "gh", "pr", "view", str(pr_number),
@@ -322,7 +321,9 @@ class GitHubClient:
         """
         parts = self._valid_repo_parts()
         if parts is None:
-            return []
+            raise GitHubError(
+                f"Could not read review threads: repo must be owner/repo, not {self._repo!r}",
+            )
         owner, repo = parts
         error = f"Could not read all review threads for PR #{pr_number}"
         threads = self._graphql_pages(

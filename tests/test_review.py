@@ -1900,7 +1900,7 @@ def test_filter_tracked_findings_no_issues() -> None:
 
 
 # ------------------------------------------------------------------
-# _match_finding_to_thread
+# _match_findings_to_threads
 # ------------------------------------------------------------------
 
 
@@ -1921,6 +1921,10 @@ def _make_thread(
         all_bodies=all_bodies or body,
         is_resolved=is_resolved,
     )
+
+
+def _match(finding: ReviewFinding, threads: list[ReviewThread]) -> ReviewThread | None:
+    return PRReviewer._match_findings_to_threads([finding], threads).get(id(finding))
 
 
 def test_parse_review_threads_null_comments() -> None:
@@ -1957,46 +1961,46 @@ def test_match_finding_to_thread_empty_title_returns_none() -> None:
     """A finding with an empty title cannot match any thread."""
     thread = _make_thread()
     finding = _make_finding(title="")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_match() -> None:
     thread = _make_thread()
     finding = _make_finding()
-    result = PRReviewer._match_finding_to_thread(finding, [thread])
+    result = _match(finding, [thread])
     assert result is thread
 
 
 def test_match_finding_to_thread_no_match() -> None:
     thread = _make_thread(path="app/agent.py")
     finding = _make_finding()
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_case_insensitive() -> None:
     thread = _make_thread(body="**UNUSED IMPORT DETECTED**")
     finding = _make_finding()
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is not None
+    assert _match(finding, [thread]) is not None
 
 
 def test_match_finding_to_thread_different_title() -> None:
     thread = _make_thread(body="**Race condition**\nConcurrent writes")
     finding = _make_finding()
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_variant_wording() -> None:
     """Wording drift on the same defect still matches the existing thread."""
     thread = _make_thread(body="\U0001f41b **Unused import detected**\n\nos is unused")
     finding = _make_finding(title="Unused import")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is thread
+    assert _match(finding, [thread]) is thread
 
 
 def test_match_finding_to_thread_fuzzy_reordered_tokens() -> None:
     """Token order matters ("int to str", "str to int"): dedupe judges rewording."""
     thread = _make_thread(body="\U0001f41b **Unused import**")
     finding = _make_finding(title="Import is unused")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 _SAME_TITLE_CASES = [
@@ -2022,7 +2026,7 @@ _SAME_TITLE_CASES = [
 def test_match_finding_to_thread_same_title(title: str, thread_title: str, same: bool) -> None:
     thread = _make_thread(body=f"\U0001f41b **{thread_title}**\n\nd")
     finding = _make_finding(title=title)
-    assert (PRReviewer._match_finding_to_thread(finding, [thread]) is thread) is same
+    assert (_match(finding, [thread]) is thread) is same
 
 
 @pytest.mark.parametrize(("title", "thread_title"), [c[:2] for c in _SAME_TITLE_CASES if c[2]])
@@ -2043,13 +2047,14 @@ def _thread_at(line: int | None, thread_id: str, *, outdated: bool = False) -> R
 
 @pytest.mark.parametrize(("line", "outdated", "matches"), [
     (25, False, True), (30, False, True), (31, False, False), (200, False, False),
-    (200, True, True), (None, False, True), (0, False, True),
+    (30, True, True), (31, True, False), (200, True, False),
+    (None, False, True), (0, False, True), (None, True, True),
 ])
 def test_match_finding_to_thread_same_title_by_distance(
     line: int | None, outdated: bool, matches: bool,
 ) -> None:
     thread = _thread_at(line, "T", outdated=outdated)
-    matched = PRReviewer._match_finding_to_thread(_make_finding(), [thread])  # at line 10
+    matched = _match(_make_finding(), [thread])  # at line 10
     assert (matched is thread) is matches
 
 
@@ -2057,17 +2062,47 @@ def test_match_finding_to_thread_without_a_line_matches_anywhere() -> None:
     finding = _make_finding()
     finding.line = 0
     thread = _thread_at(200, "T")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is thread
+    assert _match(finding, [thread]) is thread
 
 
 def test_match_finding_to_thread_picks_the_nearest() -> None:
     old, first, second = _thread_at(10, "old", outdated=True), _thread_at(20, "a"), _thread_at(12, "b")
     finding = _make_finding()
-    assert PRReviewer._match_finding_to_thread(finding, [old, first, second]) is second
+    assert _match(finding, [old, first, second]) is second
     finding.line = 21
-    assert PRReviewer._match_finding_to_thread(finding, [old, first, second]) is first
+    assert _match(finding, [old, first, second]) is first
+    assert _match(finding, [old]) is old
     finding.line = 300
-    assert PRReviewer._match_finding_to_thread(finding, [old, first, second]) is old
+    assert _match(finding, [old, first, second]) is None
+
+
+def test_match_prefers_an_open_thread_at_the_same_distance() -> None:
+    resolved, still_open = _thread_at(10, "resolved"), _thread_at(10, "open")
+    resolved.is_resolved = True
+    assert _match(_make_finding(), [resolved, still_open]) is still_open
+
+
+def test_each_thread_matches_one_finding_the_nearest() -> None:
+    far, near, other = _make_finding(), _make_finding(), _make_finding()
+    far.line, near.line, other.line = 25, 12, 18
+    first, second = _thread_at(10, "a"), _thread_at(40, "b")
+    findings = [far, near, other]
+    assert PRReviewer._match_findings_to_threads(findings, [first]) == {id(near): first}
+    assert PRReviewer._match_findings_to_threads(findings, [first, second]) == {
+        id(near): first, id(far): second,
+    }
+
+
+def test_match_skips_a_resolved_outdated_thread_for_bugs_only() -> None:
+    """Reopened or not, it can't hold a bug: the reply check skips it."""
+    thread = _thread_at(10, "T", outdated=True)
+    thread.is_resolved = True
+    bug, suggestion = _make_finding(), _make_finding()
+    bug.severity, suggestion.severity = "bug", "suggestion"
+    assert _match(bug, [thread]) is None
+    assert _match(suggestion, [thread]) is thread
+    thread.all_bodies += "\nTracked in #12"
+    assert _match(bug, [thread]) is thread
 
 
 @pytest.mark.parametrize(("title", "line", "posted"), [
@@ -2098,18 +2133,45 @@ def test_post_review_posts_a_different_bug_with_a_similar_title(
     assert (result.skipped == [finding]) is not posted
 
 
-def test_claimed_threads_are_matched_loosely() -> None:
-    """Matching more strictly for posting must not resolve more threads: every
-    thread with a similar title stays open, wherever it is."""
+def _titled(thread_id: str, title: str, line: int) -> ReviewThread:
+    thread = _make_thread(thread_id=thread_id, body=f"\U0001f41b **{title}**")
+    thread.line = line
+    return thread
+
+
+def test_claimed_threads_are_only_the_matched_one() -> None:
+    """Finding one of several alike threads again must not keep the fixed ones
+    from the fix check."""
+    threads = [
+        _titled("parse", "Missing error handling in parse_config", 10),
+        _titled("load", "Missing error handling in load_config", 80),
+        _titled("import-1", "Unused import", 1),
+        _titled("import-90", "Unused import", 90),
+    ]
+    load = _make_finding(title="Missing error handling in load_config")
+    unused = _make_finding(title="Unused import")
+    load.line, unused.line = 82, 88
+    claimed = _reviewer()._claimed_thread_ids
+    assert claimed([load, unused], threads) == {"load", "import-90"}
+    # A second one, which no thread is left for, protects every similar thread.
+    again = _make_finding(title="Unused import")
+    again.line = 95
+    assert claimed([unused, again], threads) == {"import-1", "import-90"}
+
+
+def test_claimed_threads_are_matched_loosely_without_a_match() -> None:
+    """Matching more strictly for posting must not resolve more threads: with
+    no match, every thread with a similar title stays open, wherever it is."""
     threads = [
         _make_thread(thread_id="reworded", body="\U0001f41b **Import is unused**"),
         _thread_at(400, "far"),
+        _thread_at(500, "far-outdated", outdated=True),
         _make_thread(thread_id="similar", body="\U0001f41b **Unused import in helper**"),
         _make_thread(thread_id="other", body="\U0001f41b **Race condition**"),
         _make_thread(thread_id="elsewhere", path="app/agent.py"),
     ]
     assert _reviewer()._claimed_thread_ids([_make_finding()], threads) == {
-        "reworded", "far", "similar",
+        "reworded", "far", "far-outdated", "similar",
     }
 
 
@@ -2126,28 +2188,28 @@ def test_match_finding_to_thread_fuzzy_filler_only_difference() -> None:
     """Differences confined to filler/stop words still fuzzy-match."""
     thread = _make_thread(body="\U0001f41b **Race condition detected**")
     finding = _make_finding(title="Possible race condition")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is thread
+    assert _match(finding, [thread]) is thread
 
 
 def test_match_finding_to_thread_fuzzy_distinct_findings_no_match() -> None:
     """Semantically distinct findings on the same file do not fuzzy-match."""
     thread = _make_thread(body="\U0001f41b **Race condition in shared cache**")
     finding = _make_finding(title="Unused import")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_single_significant_token_rejected() -> None:
     """A single-token finding never fuzzy-matches another single-token thread."""
     thread = _make_thread(body="\U0001f41b **Memory leak**")
     finding = _make_finding(title="Leak")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_partial_overlap_below_threshold() -> None:
     """Token overlap below the 0.6 coefficient threshold is treated as distinct."""
     thread = _make_thread(body="\U0001f41b **Unannotated return type**")
     finding = _make_finding(title="Missing type hint on parameter")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_requires_path_match() -> None:
@@ -2157,21 +2219,21 @@ def test_match_finding_to_thread_fuzzy_requires_path_match() -> None:
         body="\U0001f41b **Unused import detected**",
     )
     finding = _make_finding(file="app/review.py", title="Unused import")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_skips_thread_without_bold_block() -> None:
     """A thread body with no bold block is ignored by the fuzzy pass."""
     thread = _make_thread(body="plain text with no bold marker about an unused import")
     finding = _make_finding(title="Unused import in module")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_match_finding_to_thread_fuzzy_empty_normalized_set() -> None:
     """A title made entirely of stop-words yields no fuzzy match."""
     thread = _make_thread(body="\U0001f41b **Unused import detected**")
     finding = _make_finding(title="The possible issue")
-    assert PRReviewer._match_finding_to_thread(finding, [thread]) is None
+    assert _match(finding, [thread]) is None
 
 
 def test_normalize_title_strips_punctuation_and_stopwords() -> None:

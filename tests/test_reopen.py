@@ -336,18 +336,108 @@ def test_one_reply_per_thread_across_both_paths() -> None:
     assert other in result.skipped
 
 
-def test_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize(("replied", "unresolved"), [(True, False), (False, True)])
+def test_bug_is_posted_when_its_thread_cannot_be_reopened(
+    replied: bool, unresolved: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The reply check would take such a thread for answered."""
     node = _node("PRRT_h", HUMAN)
     host = _host([node])
-    host.unresolve_review_thread.return_value = False
+    host.reply_to_review_comment.return_value = replied
+    host.unresolve_review_thread.return_value = unresolved
     reviewer = PRReviewer("owner/repo", code_host=host)
+    pf = _persisting(node)
 
     with caplog.at_level(logging.WARNING, logger="answerable"):
-        result = reviewer.post_review(1, [], "S", diff="", persisting=[_persisting(node)])
+        result = reviewer.post_review(1, [], "S", persisting=[pf])
 
     host.reply_to_review_comment.assert_called_once()
-    assert len(result.reopened) == 1
-    assert "could not unresolve" in caplog.text
+    assert (result.reopened, result.posted) == ([], [pf.finding])
+    (comment,) = host.post_pr_review.call_args[0][1]["comments"]
+    assert comment["line"] == 2
+    assert ("could not unresolve" in caplog.text) is not unresolved
+
+
+class _LiveHost:
+    """Holds threads like GitHub does, so the reply check can read them back."""
+
+    def __init__(self, nodes: list[dict[str, Any]]) -> None:
+        self.nodes = nodes
+        self.mock = _host(nodes)
+        self.mock.post_pr_review.side_effect = self._post
+        self.mock.unresolve_review_thread.side_effect = self._unresolve
+
+    def _post(self, _pr: int, payload: dict[str, Any]) -> None:
+        for c in payload["comments"]:
+            node = _node(f"N{len(self.nodes)}", c["body"], resolved=False, path=c["path"])
+            node["comments"]["nodes"][0]["line"] = c["line"]
+            self.nodes.append(node)
+
+    def _unresolve(self, thread_id: str) -> bool:
+        for node in self.nodes:
+            if node["id"] == thread_id:
+                node["isResolved"] = False
+        return True
+
+
+@pytest.mark.parametrize("by_title", [True, False])
+def test_bug_on_a_resolved_outdated_thread_is_held_by_the_reply_check(by_title: bool) -> None:
+    """Reopening it would not turn the reply check red, so the bug gets a new
+    comment, once, whether the title or the dedupe session matched it."""
+    body = PRReviewer._format_finding_body(_bug()) if by_title else HUMAN
+    node = _node("PRRT_old", body, outdated=True)
+    live = _LiveHost([node])
+    reviewer = PRReviewer("owner/repo", code_host=live.mock)
+    bug = _bug()
+    findings = [bug] if by_title else []
+    persisting = [] if by_title else [_persisting(node, bug)]
+
+    result = reviewer.post_review(1, findings, "S", persisting=persisting)
+
+    assert (result.posted, result.reopened) == ([bug], [])
+    assert node["isResolved"] is True
+    assert [t.thread_id for t in reviewer.find_unreplied_comments(1).inline] == ["N1"]
+    again = reviewer.post_review(1, [_bug()], "S")
+    assert (again.posted, len(again.skipped)) == ([], 1)
+
+
+@pytest.mark.asyncio
+async def test_dedupe_keeps_a_bug_repeating_a_resolved_outdated_thread() -> None:
+    node = _node("PRRT_h", HUMAN, outdated=True)
+    cited = [{"id": 0, "existing": "T0", "reason": "r"}]
+    result = await _dedupe([node], [_bug()], cited)
+    assert (len(result.findings), result.persisting, result.duplicates) == (1, [], [])
+    result = await _dedupe([node], [_bug(severity="nit")], cited)
+    assert (result.findings, len(result.duplicates)) == ([], 1)
+
+
+@pytest.mark.asyncio
+async def test_dedupe_judges_the_second_place_of_a_title() -> None:
+    """One thread stands for one finding: the other goes to the session, and is
+    posted unless that calls it a repeat."""
+    node = _node("T", PRReviewer._format_finding_body(_bug()), resolved=False, replies=("ok",))
+    first, second = _bug(), _bug()
+    second.line = 15
+    result = await _dedupe([node], [first, second], [])
+    assert result.findings == [first, second]
+    host = _host([node])
+    posted = PRReviewer("owner/repo", code_host=host).post_review(1, result.findings, "S")
+    assert (posted.posted, posted.skipped) == ([second], [first])
+    # The session saw only the second, as finding 0.
+    result = await _dedupe([node], [first, second], [{"id": 0, "existing": "T0"}])
+    assert result.findings == [first]
+    assert [d.finding for d in result.duplicates] == [second]
+
+
+def test_a_thread_taken_by_a_tracked_finding_holds_back_no_other() -> None:
+    node = _node("T", PRReviewer._format_finding_body(_bug()), resolved=False, replies=("ok",))
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    first, second = _bug(), _bug()
+    second.line = 15
+    with patch.object(reviewer, "_filter_tracked_findings", side_effect=lambda fs: [f for f in fs if f is not first]):
+        result = reviewer.post_review(1, [first, second], "S")
+    assert (result.posted, result.filtered) == ([second], [first])
 
 
 # ------------------------------------------------------------------

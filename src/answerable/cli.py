@@ -372,7 +372,7 @@ def main() -> None:
 
     # _run fills in the failure reason and the counts as it goes.
     record: dict[str, Any] = {
-        "failure_reason": None, "findings": None,
+        "failure_reason": None, "unusable_passes": None, "findings": None,
         "files_left_out": None, "files_cut_short": None,
     }
     started = time.time()
@@ -418,6 +418,7 @@ def _write_run_record(
             "version": __version__,
             "outcome": "failed" if failed else "passed",
             "failure_reason": record["failure_reason"],
+            "unusable_passes": record["unusable_passes"],
             "sessions": stats.sessions,
             "tool_counts": dict(stats.tool_counts),
             "findings": record["findings"],
@@ -487,6 +488,7 @@ def _run(
         sys.exit(1)
 
     record["findings"] = len(result.findings) + len(result.persisting)
+    record["unusable_passes"] = result.unusable
     record["files_left_out"] = len(result.unreviewed.omitted)
     record["files_cut_short"] = len(result.unreviewed.cut)
     _report_unreviewed(result.unreviewed, log)
@@ -523,23 +525,24 @@ def _run(
 
     if args.dry_run:
         # Apply the same filtering as the real run so the exit code matches.
-        # _filter_tracked_findings removes findings already tracked by open
-        # GitHub issues; _categorize_by_thread_state further skips findings
-        # with existing unresolved review threads.  Any finding that survives
-        # both filters (i.e. would actually be posted or cause a reopen)
-        # triggers exit 1, regardless of severity.
+        # _categorize_by_thread_state skips findings with existing unresolved
+        # review threads (it needs all of them, to match each thread to one);
+        # _filter_tracked_findings removes the ones already tracked by open
+        # GitHub issues.  Any finding that survives both filters (i.e. would
+        # actually be posted or cause a reopen) triggers exit 1, regardless of
+        # severity.
         # Bugs the dedupe matched to a resolved thread would get a reply and
         # reopen it, so they count too unless an open issue tracks them.
         persisting = [p.finding for p in result.persisting]
         try:
-            filtered_findings = reviewer._filter_tracked_findings(result.findings)
-            if filtered_findings:
+            actioned = []
+            if result.findings:
                 new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
-                    args.pr, filtered_findings,
+                    args.pr, result.findings,
                 )
                 actioned = new_findings + [f for f, _ in reopen]
-            else:
-                actioned = []
+            if actioned:
+                actioned = reviewer._filter_tracked_findings(actioned)
             if persisting:
                 actioned += reviewer._filter_tracked_findings(persisting)
         except Exception:

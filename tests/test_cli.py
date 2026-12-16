@@ -354,9 +354,8 @@ class TestDryRun:
             reviewer.post_review.assert_not_called()
 
     def test_dry_run_filter_with_findings_uses_categorize_result(self) -> None:
-        """Covers the success path of dry-run filtering (cli.py:116): the
-        filtered list is non-empty so _categorize_by_thread_state is invoked
-        and its ``new`` + ``reopen`` findings become the actioned set."""
+        """Covers the success path of dry-run filtering: the ``new`` and
+        ``reopen`` findings that no issue tracks become the actioned set."""
         result = FakeResult(summary="s", findings=[BUG_FINDING, SUGGESTION_FINDING])
 
         with (
@@ -375,16 +374,13 @@ class TestDryRun:
 
             # A bug survived filtering → exit 1.
             assert exc.value.code == 1
-            reviewer._filter_tracked_findings.assert_called_once_with(
-                result.findings,
-            )
-            reviewer._categorize_by_thread_state.assert_called_once()
+            # Threads are matched against every finding, as in a real run.
+            reviewer._categorize_by_thread_state.assert_called_once_with(1, result.findings)
+            reviewer._filter_tracked_findings.assert_called_once_with([BUG_FINDING])
             reviewer.post_review.assert_not_called()
 
-    def test_dry_run_filter_empty_skips_categorize(self) -> None:
-        """Covers the else branch of dry-run filtering (cli.py:117-118): when
-        _filter_tracked_findings returns an empty list, the code takes the
-        ``actioned = []`` path and never calls _categorize_by_thread_state."""
+    def test_dry_run_all_tracked_passes(self) -> None:
+        """Findings that open issues track would not be posted: exit 0."""
         result = FakeResult(summary="s", findings=[BUG_FINDING])
 
         with (
@@ -394,6 +390,7 @@ class TestDryRun:
         ):
             mock_asyncio.run.return_value = result
             reviewer = mock_cls.return_value
+            reviewer._categorize_by_thread_state.return_value = ([BUG_FINDING], [], [])
             reviewer._filter_tracked_findings.return_value = []
 
             with pytest.raises(SystemExit) as exc:
@@ -404,7 +401,6 @@ class TestDryRun:
             reviewer._filter_tracked_findings.assert_called_once_with(
                 result.findings,
             )
-            reviewer._categorize_by_thread_state.assert_not_called()
 
 
 class TestPostReviewLogBranches:
@@ -1171,7 +1167,7 @@ class TestRunRecord:
             "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
             "outcome": "passed", "failure_reason": None, "sessions": 2,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
-            "files_left_out": 0, "files_cut_short": 0,
+            "files_left_out": 0, "files_cut_short": 0, "unusable_passes": [],
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:
@@ -1188,6 +1184,13 @@ class TestRunRecord:
         assert json.loads(path.read_text())["failure_reason"] == "unusable_answer"
         assert self._main(path, "--dry-run", result=FakeResult("s", [], unusable=["fix check"])) == 1
         assert json.loads(path.read_text())["mode"] == "dry-run"
+
+    def test_unusable_pass_is_recorded_next_to_findings(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        result = FakeResult("s", [BUG_FINDING], unusable=["dedupe"])
+        assert self._main(path, result=result, posted=[BUG_FINDING]) == 1
+        record = json.loads(path.read_text())
+        assert (record["failure_reason"], record["unusable_passes"]) == ("findings", ["dedupe"])
 
     def test_failed_audit_names_only_the_exception_class(self, tmp_path: Path) -> None:
         path = tmp_path / "run.json"
@@ -1377,6 +1380,17 @@ class TestFilesNotFullyReviewed:
         assert lines[0].startswith("::warning title=Answerable::")
         assert "`a%250A::error::x.py`, `b?::error::forged`, `c????b?.py`, `caf\\xe9.py`" in lines[0]
         assert "`caf\u00e9.py`" in self.summary.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("name", ["##[stop-commands]x.py", "##[add-mask]x.py", "a/##[error]x.py"])
+    def test_file_names_hold_no_legacy_workflow_command(
+        self, name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The runner reads "##[command]" anywhere in a line, the log's included."""
+        self._run(tmp_path, Unreviewed(omitted=(name,), cut=(name,)))
+        shown = name.replace("[", "?")
+        for text in (capsys.readouterr().out, caplog.text, self.summary.read_text(encoding="utf-8")):
+            assert "##[" not in text
+            assert text.count(f"`{shown}`") == 2
 
     def test_unwritable_summary_does_not_change_the_result(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,

@@ -24,7 +24,8 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
 unresolve them (GitHub refuses those mutations as FORBIDDEN, "Resource not accessible by integration", without it,
 even with `pull-requests: write`), and `issues: write` for the disputed-finding escalation. A refused resolve leaves
-the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated.
+the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated. When an
+unresolve is refused, the bug is posted as a new comment, so that the reply check still holds it.
 
 ## Claude sessions
 
@@ -178,7 +179,9 @@ different severity, folded into a broader comment, or already resolved.
   thread's defect was never fixed. At posting time the thread is re-checked —
   still there, still resolved, still no issue link, and no open issue tracking
   the finding — and then gets a reply that the defect persists and is
-  unresolved. One reply per thread. `--dry-run` prints these under *Still
+  unresolved. One reply per thread. If the thread is also outdated, the bug is
+  posted as a new comment instead: the [reply check](#what-counts-as-answered)
+  skips outdated threads, reopened or not. `--dry-run` prints the rest under *Still
   broken on resolved threads (would reopen)*; they fail the run like a newly
   posted finding. Nits and suggestions that repeat a resolved thread are plain
   duplicates.
@@ -219,7 +222,9 @@ reviewer's to close:
 
 Threads that a finding from this run may match are never sent, because the
 reviewer may just have found that defect again. That covers a dedupe match and
-every thread on the file with a similar title, wherever its line is. The session
+the thread the finding [matches by title and line](#de-duplication-rules). For a
+finding with no such match, it covers every thread on the file with a similar
+title, wherever its line is. The session
 also runs when the review produced no findings, which is the usual case once
 every finding has been fixed. It is skipped only when no open thread is a
 candidate.
@@ -230,7 +235,7 @@ candidate.
   Threads past the 60,000-character context budget are not checked and stay
   open.
 - At posting time each thread is re-checked. It is skipped if it is gone,
-  resolved, now issue-linked, similar in title to a finding being posted, or has
+  resolved, now issue-linked, matched by a finding in the same way, or has
   new replies since the check (someone may have said it is not fixed). Otherwise
   it is resolved, and once GitHub confirms that, it gets a reply starting
   *"Resolved automatically: this defect is no longer present"* with the
@@ -286,10 +291,10 @@ or without sharding:
 - in the review body, when a review is posted. A run with nothing to post
   doesn't post a comment for this.
 
-The last three show up to 20 names per list. Characters that could be read as
-markup or as a workflow command are shown as `?`. Git quotes a name that holds
-non-ASCII or special characters, so such a file is shown by its `diff --git`
-line. The [run record](#run-record) holds the two counts.
+The last three show up to 20 names per list. Characters in these names that
+could be read as markup or as a workflow command are shown as `?`. Git quotes a
+name that holds non-ASCII or special characters, so such a file is shown by its
+`diff --git` line. The [run record](#run-record) holds the two counts.
 
 It is a warning: the exit code doesn't change. To cover the files, raise
 `--max-diff-chars` or `--max-files`, or set `--max-shards`. Lockfiles and
@@ -427,7 +432,8 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; `unusable_passes` then still names the passes |
+| `unusable_passes` | Passes after the review whose answer was [unusable twice](#claude-sessions): any of `verification`, `dedupe` and `fix check`, or empty. `null` in `replies` mode or if the review failed first |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
@@ -504,7 +510,8 @@ The step's exit status is the CLI's exit code, so it fails exactly when the
 table under [Exit codes](#exit-codes) says it does. The README's quickstart sets
 `continue-on-error` on the review step and reads the [run record](#run-record)
 instead, so that posted findings are held by the `replies` check alone and an
-answer doesn't need another review. Pull requests from
+answer doesn't need another review. Its `review` check still fails when the
+review, or a pass after it, broke. Pull requests from
 forks do not receive repository secrets, so the review step cannot run there.
 
 The action runs `actions/setup-python`, which puts the chosen `python-version`
@@ -528,14 +535,18 @@ Before posting, the reviewer filters findings against the PR's current state:
   `ai-review` by itself: with one of those, anyone can hide a finding. Up to
   1,000 such issues are read; if they can't be read, the finding is posted;
 - a finding is skipped when an open review thread on the same file has the same
-  title and is at most 20 lines away. An outdated thread matches at any
-  distance, since its line is from older code. Where several match, the nearest
-  counts. A resolved thread holds a finding back too, except for a
+  title and is at most 20 lines away. For an outdated thread that is measured
+  from the line it was posted on, which may have moved since; a bug found again
+  further away goes to the [dedupe session](#dedupe-against-existing-feedback),
+  and may get a second comment. If either has no line, the title is enough. Each
+  thread holds back one finding per run, the nearest, and threads that aren't
+  outdated go first: a title reported at two places is two findings. A resolved
+  thread holds a finding back too, except for a
   bug-severity finding whose thread was resolved without an issue link while
   the problem is still there: the reviewer replies on it that the defect
-  persists and unresolves the thread. The same happens to anyone's resolved
-  thread that the [dedupe session](#dedupe-against-existing-feedback) matches
-  a bug to;
+  persists and unresolves the thread, or, if the thread is outdated or can't be
+  unresolved, posts the bug as a new comment. The same happens to anyone's
+  resolved thread that the dedupe session matches a bug to;
 - a finding is escalated to a GitHub issue (labels `ai-review` and the severity)
   instead of being re-posted when the last reply on its thread contains *"Could
   not prove this defect"* (or *"bug"*) and a later review finds it again under

@@ -50,8 +50,12 @@ jobs:
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           # or: claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-      # Findings are held by the replies job. Fail here only if the review broke.
-      - run: jq -e '.outcome == "passed" or .failure_reason == "findings"' "$RUNNER_TEMP/answerable-run-review.json"
+      # Findings are held by the replies job. Fail here only if the review, or a
+      # pass after it, broke.
+      - run: >-
+          jq -e '(.outcome == "passed" or .failure_reason == "findings")
+          and (.unusable_passes // [] | length == 0)'
+          "$RUNNER_TEMP/answerable-run-review.json"
 
   # Fails while any finding has no response. Makes no Claude call.
   replies:
@@ -86,9 +90,12 @@ permissions:
 
 jobs:
   recheck:
+    # Only these people can start it, because it holds an actions: write token.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository ||
-      (github.event.issue.pull_request && contains(toJSON(github.event), 'answerable:overflow-ack'))
+      (github.event.pull_request.head.repo.full_name == github.repository ||
+       (github.event.issue.pull_request && contains(toJSON(github.event), 'answerable:overflow-ack'))) &&
+      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
+       github.event.comment.user.login == (github.event.pull_request.user.login || github.event.issue.user.login))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     concurrency:
@@ -121,9 +128,12 @@ jobs:
 4. [Make the checks required](#make-the-checks-required). Until you do, a
    failing check doesn't stop anyone from merging.
 
-Resolving a thread starts no workflow. To count one, open the failed run and
-choose **Re-run failed jobs**; while `review` is green that re-runs only
-`replies`. GitHub allows
+A comment re-runs `replies` when it is from the repository's owner, a member or
+a collaborator, or from the pull request's author. Anyone else's reply counts
+too, but only the next time `replies` runs: otherwise, on a public repository,
+any passer-by could use up its re-runs. Resolving a thread starts no workflow.
+To count either, open the failed run and choose **Re-run failed jobs**; while
+`review` is green that re-runs only `replies`. GitHub allows
 [50 re-runs of a run, within 30 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs);
 after that, push a commit.
 
@@ -143,8 +153,9 @@ Then use one of these, as a repository admin:
   branch as a target, select the rule that requires status checks to pass, and
   add `review` and `replies` with the plus button.
 
-`review` says whether the review ran, and `replies` whether every finding has a
-response. What happens on some pull requests may surprise you:
+`review` fails when the review, or one of the passes after it, broke, and
+`replies` when a finding has no response. What happens on some pull requests may
+surprise you:
 
 - **From a fork:** GitHub gives them no secrets, so `review` is skipped, which
   counts as success, and `replies` finds nothing and passes. Both checks are
@@ -189,7 +200,9 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** skips a finding that an open thread already raises under the
   same title near the same line, and replies on and unresolves a resolved thread
-  whose bug is still there (whoever opened the thread). Drops a finding when an
+  whose bug is still there (whoever opened the thread). If that thread is also
+  outdated, it posts the bug as a new comment instead, because the reply check
+  skips outdated threads. Drops a finding when an
   open issue labelled `ai-review` names the file and has the same title. Opens
   such an issue when the last reply on an open thread contains *Could not prove
   this defect* (or *bug*) and a later review finds it again under the same

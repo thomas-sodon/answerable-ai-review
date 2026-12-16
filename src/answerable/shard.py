@@ -41,9 +41,11 @@ _NAME_CHARS = 200
 # and one is shown on a single line, inside a code span, in a review body that
 # :func:`~answerable.review._parse_overflow_findings` reads back: so no control
 # or text-direction characters, no backtick, and none of ``<``, ``>`` and ``*``,
-# which the overflow sentinels and the legacy overflow header are made of.
+# which the overflow sentinels and the legacy overflow header are made of.  The
+# bracket of ``##[`` goes too: the Actions runner reads ``##[command]`` as a
+# workflow command anywhere in a log line, not only at its start.
 _UNSAFE_NAME_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069<>*`]",
+    r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069<>*`]|(?<=##)\[",
 )
 
 
