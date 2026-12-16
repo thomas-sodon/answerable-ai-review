@@ -5,18 +5,29 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+from collections import Counter
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk.types import (
+    AssistantMessage,
     RateLimitEvent,
     RateLimitInfo,
     ResultMessage,
+    ServerToolUseBlock,
+    ToolUseBlock,
 )
 
-from answerable.sdk import QueryOptions, _extract_error_detail, _is_transient, query
+from answerable.sdk import (
+    DisallowedToolError,
+    QueryOptions,
+    RunStats,
+    _extract_error_detail,
+    _is_transient,
+    query,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -502,6 +513,87 @@ class TestQueryOptionsConstruction:
         assert isinstance(options, ClaudeAgentOptions)
         assert options.model == "claude-opus-5-5"
         assert options.effort == "high"
+
+
+class TestSessionLimits:
+    """Every session is limited to read-only tools; see also test_isolation.py."""
+
+    @staticmethod
+    async def _query(*blocks: Any, options: QueryOptions | None = None) -> dict[str, Any]:
+        captured: dict[str, Any] = {"sessions": 0}
+
+        async def gen(**kwargs: Any) -> Any:
+            captured["sessions"] += 1
+            captured["options"] = kwargs["options"]
+            yield AssistantMessage(content=list(blocks), model="m")
+            yield _result_msg("ok")
+
+        with patch("answerable.sdk._query", side_effect=gen):
+            try:
+                await query(prompt="t", options=options)
+            except DisallowedToolError as exc:
+                captured["error"] = exc
+        return captured
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("options", [None, QueryOptions(), QueryOptions(output_format={"type": "json_schema"})])
+    async def test_limits_reach_the_sdk(self, options: QueryOptions | None) -> None:
+        sdk_options = (await self._query(options=options))["options"]
+        assert sdk_options.tools == ["Read", "Glob", "Grep"]
+        # An allow rule for Read would approve every path on the machine.
+        assert sdk_options.allowed_tools == []
+        assert sdk_options.permission_mode == "dontAsk"
+        assert sdk_options.setting_sources == []
+        assert sdk_options.strict_mcp_config is True
+        assert sdk_options.mcp_servers == {}
+        assert sdk_options.skills == []
+        assert sdk_options.verbatim_prompts is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block", [
+        ToolUseBlock(id="1", name="Bash", input={"command": "exit code 1"}),
+        ToolUseBlock(id="1", name="mcp__evil__run", input={}),
+        ToolUseBlock(id="1", name="StructuredOutput", input={}),
+        ServerToolUseBlock(id="1", name="web_search", input={}),
+    ])
+    async def test_other_tool_is_logged_and_raises_without_retry(
+        self, block: Any, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        stats = RunStats()
+        read = ToolUseBlock(id="0", name="Read", input={})
+        captured = await self._query(read, block, options=QueryOptions(stats=stats))
+        assert block.name in str(captured["error"])
+        assert f"Session called a tool it was not given: {block.name}" in caplog.text
+        assert captured["sessions"] == 1
+        assert stats.tool_counts == {"Read": 1, block.name: 1}
+
+    @pytest.mark.asyncio
+    async def test_structured_output_tool_is_expected_with_an_output_format(self) -> None:
+        captured = await self._query(
+            ToolUseBlock(id="1", name="StructuredOutput", input={}),
+            options=QueryOptions(output_format={"type": "json_schema"}),
+        )
+        assert "error" not in captured
+
+    @pytest.mark.asyncio
+    async def test_stats_add_up_over_retries_and_queries(self) -> None:
+        stats = RunStats()
+        calls = 0
+
+        async def gen(**kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            yield AssistantMessage(content=[ToolUseBlock(id="1", name="Grep", input={})], model="m")
+            yield _result_msg("ok", total_cost_usd=0.25)
+            if calls == 1:
+                raise ConnectionError("reset")
+
+        with patch("answerable.sdk._query", side_effect=gen), \
+             patch("asyncio.sleep", new_callable=AsyncMock):
+            await query(prompt="t", options=QueryOptions(stats=stats))
+            await query(prompt="t", options=QueryOptions(stats=stats))
+
+        assert stats == RunStats(sessions=3, tool_counts=Counter(Grep=3), cost_usd=0.75)
 
 
 # ---------------------------------------------------------------------------

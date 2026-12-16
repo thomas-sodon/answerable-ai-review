@@ -31,7 +31,8 @@ persisting on a resolved thread — so the PR is blocked until those comments
 are addressed. Findings already tracked by open issues, escalated to issues,
 or matching an existing review thread are not freshly produced and do not
 affect the exit code, and neither do threads resolved as fixed. Infrastructure failures (API errors, SDK crashes) also
-exit 1 so CI surfaces broken review runs.
+exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
+was not given and an answer from Claude that is unusable twice in a row.
 
 With ``--require-comment-replies`` the diff review and posting are skipped
 entirely: the run becomes a read-only audit that makes no model call and exits
@@ -39,6 +40,8 @@ entirely: the run becomes a read-only audit that makes no model call and exits
 a reply. A gh/GraphQL outage during the audit fails the gate closed (exit 1)
 rather than being mistaken for "all comments replied" — the audit probes
 connectivity first.
+
+``--run-record PATH`` writes a small JSON summary of the run to PATH.
 """
 
 from __future__ import annotations
@@ -46,12 +49,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import sys
+import time
 import tomllib
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from answerable import __version__
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
@@ -144,6 +152,9 @@ _CONFIG_KEYS: dict[str, int] = {
 
 # Environment variable naming an explicit config file (searched first).
 CONFIG_ENV_VAR = "ANSWERABLE_CONFIG"
+# Set to 1 by action.yml, where the working directory is the PR's checkout:
+# ./answerable.toml is then skipped, since the PR's author could write it.
+IGNORE_REPO_CONFIG_ENV_VAR = "ANSWERABLE_IGNORE_REPO_CONFIG"
 # Per-key environment overrides: ANSWERABLE_MAX_DIFF_CHARS, etc.
 _ENV_PREFIX = "ANSWERABLE_"
 
@@ -154,10 +165,32 @@ def _config_candidates() -> list[Path]:
     explicit = os.environ.get(CONFIG_ENV_VAR)
     if explicit:
         candidates.append(Path(explicit))
-    candidates.extend((
-        Path.cwd() / "answerable.toml",
-    ))
+    if not _ignore_repo_config():
+        candidates.append(Path.cwd() / "answerable.toml")
     return candidates
+
+
+def _ignore_repo_config() -> bool:
+    return os.environ.get(IGNORE_REPO_CONFIG_ENV_VAR) == "1"
+
+
+def _log_ignored_files(log: logging.Logger) -> None:
+    """Say which files in the checkout look like reviewer setup but aren't used."""
+    cwd = Path.cwd()
+    if (
+        _ignore_repo_config()
+        and not os.environ.get(CONFIG_ENV_VAR)
+        and (cwd / "answerable.toml").is_file()
+    ):
+        message = (
+            "answerable.toml in the checkout is ignored, because the pull request "
+            "can change it. Use the action's inputs instead."
+        )
+        log.warning("%s", message)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::warning title=Answerable::{message}", flush=True)
+    if any((cwd / name).is_file() for name in ("CLAUDE.md", ".claude/CLAUDE.md")):
+        log.info("CLAUDE.md is not loaded as instructions; the reviewer can only read it as a file")
 
 
 def _load_toml_defaults() -> dict[str, int]:
@@ -273,10 +306,18 @@ def main() -> None:
             "defect is no longer in the current code"
         ),
     )
+    parser.add_argument(
+        "--run-record", metavar="PATH",
+        help=(
+            "Write a JSON summary of the run (outcome, session and tool "
+            "counts, cost; no code or finding text) to PATH"
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     log = logging.getLogger("answerable.cli")
+    _log_ignored_files(log)
 
     reviewer = PRReviewer(
         github_repo=args.repo,
@@ -289,13 +330,76 @@ def main() -> None:
         resolve_fixed=not args.skip_resolve_fixed,
     )
 
+    # _run fills in the failure reason and findings count as it goes.
+    record: dict[str, Any] = {"failure_reason": None, "findings": None}
+    started = time.time()
+    code: object = None
+    try:
+        _run(args, reviewer, log, record)
+    except SystemExit as exc:
+        code = exc.code
+        raise
+    except BaseException as exc:
+        code = 1
+        record["failure_reason"] = type(exc).__name__
+        raise
+    finally:
+        if args.run_record:
+            _write_run_record(args, reviewer, log, record, started, failed=bool(code))
+
+
+def _write_run_record(
+    args: argparse.Namespace,
+    reviewer: PRReviewer,
+    log: logging.Logger,
+    record: dict[str, Any],
+    started: float,
+    *,
+    failed: bool,
+) -> None:
+    """Write the run record. A failure is logged and never changes the result.
+
+    Holds counts, names and fixed words only: an exception contributes its
+    class name, not its message, which can quote code or a response.
+    """
+    try:
+        mode = "replies" if args.require_comment_replies else "dry-run" if args.dry_run else "review"
+        stats = reviewer.stats
+        path = Path(args.run_record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "time": datetime.fromtimestamp(started, UTC).isoformat(timespec="seconds"),
+            "repo": args.repo,
+            "pr": args.pr,
+            "mode": mode,
+            "version": __version__,
+            "outcome": "failed" if failed else "passed",
+            "failure_reason": record["failure_reason"],
+            "sessions": stats.sessions,
+            "tool_counts": dict(stats.tool_counts),
+            "findings": record["findings"],
+            "duration_seconds": round(time.time() - started, 1),
+            "estimated_cost_usd": stats.cost_usd,
+        }, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        log.warning("Could not write the run record", exc_info=True)
+
+
+def _run(
+    args: argparse.Namespace,
+    reviewer: PRReviewer,
+    log: logging.Logger,
+    record: dict[str, Any],
+) -> None:
+    """Run the selected mode, exiting 1 on failure and noting why in *record*."""
     if args.require_comment_replies:
         # Check-only mode: skip the diff review and posting entirely. This is a
         # read-only audit of reply state — it makes no model call and posts
         # nothing, so reviewer.review / asyncio.run never run.
         try:
             report = reviewer.find_unreplied_comments(args.pr)
-        except Exception:
+        except Exception as exc:
+            record["failure_reason"] = type(exc).__name__
             log.exception("Reply-coverage check failed")
             sys.exit(1)  # infrastructure failure — surface in CI
 
@@ -320,7 +424,9 @@ def main() -> None:
                 print(f"::error title=Answerable::{_OVERFLOW_ANSWER_HELP}", flush=True)
 
         unreplied = len(report.inline) + len(report.overflow)
+        record["findings"] = unreplied
         if unreplied:
+            record["failure_reason"] = "unanswered_findings"
             log.error(
                 "Failing review: %d unreplied comment(s) on PR #%d",
                 unreplied, args.pr,
@@ -331,9 +437,19 @@ def main() -> None:
 
     try:
         result = asyncio.run(reviewer.review(args.pr))
-    except Exception:
+    except Exception as exc:
+        record["failure_reason"] = type(exc).__name__
         log.exception("Review failed")
         sys.exit(1)
+
+    record["findings"] = len(result.findings) + len(result.persisting)
+    if result.unusable:
+        # Set first, so posted findings or a posting failure override it.
+        record["failure_reason"] = "unusable_answer"
+        log.error(
+            "Failing review: Claude's answer was unusable twice in: %s",
+            ", ".join(result.unusable),
+        )
 
     if result.refuted or result.revised:
         log.info(
@@ -425,7 +541,9 @@ def main() -> None:
                 where = f"{t.path}:{t.line}" if t.line else t.path
                 title = _extract_thread_title(t.body or "") or "(untitled)"
                 print(f"  {where} — {title}: {ft.reason}")
-        sys.exit(1 if has_findings else 0)
+        if has_findings:
+            record["failure_reason"] = "findings"
+        sys.exit(1 if has_findings or result.unusable else 0)
 
     try:
         post_result = reviewer.post_review(
@@ -434,7 +552,8 @@ def main() -> None:
             persisting=result.persisting,
             fixed=result.fixed,
         )
-    except Exception:
+    except Exception as exc:
+        record["failure_reason"] = type(exc).__name__
         log.exception("Failed to post review comment")
         # Print to CI log as fallback
         print(f"Summary: {result.summary}")
@@ -488,10 +607,13 @@ def main() -> None:
     # (disputed), or matching an existing review thread (skipped) are not
     # freshly produced, so they do not block.
     if actioned:
+        record["failure_reason"] = "findings"
         log.error(
             "Failing review: %d comment(s) posted on PR #%d",
             len(actioned), args.pr,
         )
+        sys.exit(1)
+    if result.unusable:
         sys.exit(1)
 
 

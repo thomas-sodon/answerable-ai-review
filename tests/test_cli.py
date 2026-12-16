@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
+import subprocess
 import sys
+from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
 
+from answerable import __version__
 from answerable import cli as review_pr_mod
+from answerable.github import GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
@@ -25,6 +34,7 @@ from answerable.review import (
     UnrepliedComments,
     _parse_overflow_ack,
 )
+from answerable.sdk import RunStats
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,6 +53,7 @@ class FakeResult:
     duplicates: list[object] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
     fixed: list[object] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1051,3 +1062,215 @@ class TestActionMaxShards:
         assert "\n  max-shards:\n" in text
         assert "INPUT_MAX_SHARDS: ${{ inputs.max-shards }}" in text
         assert '[ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")' in text
+
+
+class TestActionIgnoresTheCheckout:
+    """The action's steps start in the PR checkout, which must not steer them."""
+
+    TEXT = TestActionMaxShards.ACTION.read_text(encoding="utf-8")
+
+    def test_install_step_does_not_run_a_pip_package_from_the_checkout(self, tmp_path: Path) -> None:
+        match = re.search(r"run: (python .*-m pip install) ", self.TEXT)
+        assert match is not None
+        (tmp_path / "pip").mkdir()
+        for name in ("pip/__init__.py", "pip/__main__.py", "runpy.py"):
+            (tmp_path / name).write_text("open('ran-hostile', 'w').close()\n")
+
+        python = f'python() {{ "{sys.executable}" "$@"; }}\n'
+        done = subprocess.run(
+            ["bash", "-ec", f"{python}{match[1]} --help"],  # --help: nothing is installed
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+
+        assert not (tmp_path / "ran-hostile").exists()
+        assert "--requirement" in done.stdout  # the real pip's help
+
+    def test_answerable_toml_in_the_checkout_cannot_switch_the_review_off(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        env = dict(re.findall(r'^ +(ANSWERABLE_\w+): "(.*)"$', self.TEXT, re.MULTILINE))
+        assert env == {"ANSWERABLE_IGNORE_REPO_CONFIG": "1"}
+        (tmp_path / "answerable.toml").write_text(
+            "[review]\nrequire_comment_replies = 1\nmax_files = 0\nmax_diff_chars = 1\n",
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        with (
+            patch.object(sys, "argv", BASE_ARGV),
+            patch("answerable.cli.PRReviewer") as mock_cls,
+            patch("answerable.cli.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.run.return_value = FakeResult(summary="s", findings=[])
+            mock_cls.return_value.post_review.return_value = _post_result()
+            review_pr_mod.main()
+
+        mock_cls.return_value.find_unreplied_comments.assert_not_called()
+        mock_asyncio.run.assert_called_once()
+        assert mock_cls.call_args.kwargs["max_files"] == review_pr_mod._DEFAULT_MAX_FILES
+        assert mock_cls.call_args.kwargs["max_diff_chars"] == review_pr_mod._DEFAULT_MAX_DIFF_CHARS
+        assert "::warning title=Answerable::answerable.toml in the checkout is ignored" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["CLAUDE.md", ".claude/CLAUDE.md", None])
+def test_log_says_that_claude_md_is_not_loaded(
+    name: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if name:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text("Use tabs.\n")
+    with (
+        patch.object(sys, "argv", BASE_ARGV),
+        patch("answerable.cli.PRReviewer") as mock_cls,
+        patch("answerable.cli.asyncio") as mock_asyncio,
+        caplog.at_level(logging.INFO),
+    ):
+        mock_asyncio.run.return_value = FakeResult(summary="s", findings=[])
+        mock_cls.return_value.post_review.return_value = _post_result()
+        review_pr_mod.main()
+    assert ("CLAUDE.md is not loaded" in caplog.text) is bool(name)
+
+
+class TestRunRecord:
+    """--run-record writes one JSON summary and never changes the result."""
+
+    @staticmethod
+    def _main(
+        path: Path, *argv: str, result: FakeResult | None = None,
+        posted: list[object] | None = None, **reviewer: object,
+    ) -> int:
+        stats = RunStats(sessions=2, tool_counts=Counter(Read=3, Grep=1), cost_usd=0.5)
+        mock = MagicMock(stats=stats, **reviewer)
+        mock.review = AsyncMock(return_value=result)
+        mock.post_review.return_value = PostReviewResult(
+            posted=posted or [], reopened=[], filtered=[], skipped=[],  # type: ignore[arg-type]
+        )
+        with (
+            patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(path), *argv]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.cli.PRReviewer", return_value=mock),
+        ):
+            try:
+                review_pr_mod.main()
+            except SystemExit as exc:
+                return int(exc.code or 0)
+        return 0
+
+    def test_passing_run(self, tmp_path: Path) -> None:
+        path = tmp_path / "new" / "run.json"
+        assert self._main(path, result=FakeResult("s", [])) == 0
+        record = json.loads(path.read_text())
+        assert datetime.fromisoformat(record.pop("time")).tzinfo is not None
+        assert record.pop("duration_seconds") >= 0
+        assert record == {
+            "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
+            "outcome": "passed", "failure_reason": None, "sessions": 2,
+            "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
+        }
+
+    def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        finding = FakeFinding("bug", file="secret.py", title="SECRET-T", description="SECRET-D")
+        assert self._main(path, result=FakeResult("SECRET-S", [finding]), posted=[finding]) == 1
+        record = json.loads(path.read_text())
+        assert (record["outcome"], record["failure_reason"], record["findings"]) == ("failed", "findings", 1)
+        assert "secret" not in path.read_text().lower()
+
+    def test_unusable_answer_fails_after_posting(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        assert self._main(path, result=FakeResult("s", [], unusable=["fix check"])) == 1
+        assert json.loads(path.read_text())["failure_reason"] == "unusable_answer"
+        assert self._main(path, "--dry-run", result=FakeResult("s", [], unusable=["fix check"])) == 1
+        assert json.loads(path.read_text())["mode"] == "dry-run"
+
+    def test_failed_audit_names_only_the_exception_class(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        error = GitHubError("SECRET response")
+        assert self._main(
+            path, "--require-comment-replies", **{"find_unreplied_comments.side_effect": error},
+        ) == 1
+        record = json.loads(path.read_text())
+        assert (record["mode"], record["failure_reason"]) == ("replies", "GitHubError")
+        assert "SECRET" not in path.read_text()
+
+    @pytest.mark.parametrize("unusable", [[], ["dedupe"]])
+    def test_unwritable_record_does_not_change_the_result(
+        self, tmp_path: Path, unusable: list[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        result = FakeResult("s", [], unusable=unusable)
+        assert self._main(tmp_path, result=result) == len(unusable)  # a directory, not a file
+        assert "Could not write the run record" in caplog.text
+
+    def test_failed_diff_fetch_fails_the_run(self, tmp_path: Path) -> None:
+        """End to end from the gh call: no session, exit 1, and a record."""
+        path = tmp_path / "run.json"
+        with (
+            patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(path)]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.github.GitHubClient._run", side_effect=GitHubError("HTTP 502")),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            review_pr_mod.main()
+        assert exc_info.value.code == 1
+        record = json.loads(path.read_text())
+        assert (record["outcome"], record["failure_reason"], record["sessions"]) == ("failed", "GitHubError", 0)
+
+    def test_counts_come_from_the_sessions_that_ran(self, tmp_path: Path) -> None:
+        """Nothing mocked between the CLI and the SDK call."""
+        path = tmp_path / "run.json"
+        host = MagicMock()
+        host.get_pr_diff.return_value = "diff --git a/a.py b/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n a\n+b\n"
+        host.get_pr_info.return_value = {"title": "T", "body": ""}
+        host.get_pr_review_threads.return_value = []
+        answers = iter(["not JSON", '{"findings": [], "summary": "ok"}'])
+
+        async def session(**kwargs: object) -> AsyncIterator[object]:
+            yield AssistantMessage(content=[ToolUseBlock(id="1", name="Read", input={})], model="m")
+            yield ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                session_id="s", total_cost_usd=0.25, result=next(answers),
+            )
+
+        with (
+            patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(path)]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.review.GitHubClient", return_value=host),
+            patch("answerable.sdk._query", side_effect=session),
+        ):
+            review_pr_mod.main()
+        record = json.loads(path.read_text())
+        assert (record["outcome"], record["sessions"]) == ("passed", 2)
+        assert (record["tool_counts"], record["estimated_cost_usd"]) == ({"Read": 2}, 0.5)
+
+    @pytest.mark.parametrize(("argv", "result", "reviewer", "reason", "findings"), [
+        ([], FakeResult("s", [BUG_FINDING]), {"post_review.side_effect": GitHubError("x")}, "GitHubError", 1),
+        (["--dry-run"], FakeResult("s", [BUG_FINDING]), {
+            "_filter_tracked_findings.side_effect": lambda found: found,
+            "_categorize_by_thread_state.side_effect": lambda _pr, found: (found, [], []),
+        }, "findings", 1),
+        (["--require-comment-replies"], None, {
+            "find_unreplied_comments.return_value": UnrepliedComments(
+                inline=[], overflow=[OverflowFinding("of-1", "a.py", 1, "bug", "T", "D")],
+            ),
+        }, "unanswered_findings", 1),
+        ([], FakeResult("s", [], persisting=[MagicMock()]), {}, None, 1),
+    ])
+    def test_reason_and_count_per_path(
+        self, tmp_path: Path, argv: list[str], result: FakeResult | None,
+        reviewer: dict[str, object], reason: str | None, findings: int,
+    ) -> None:
+        path = tmp_path / "run.json"
+        code = self._main(path, *argv, result=result, **reviewer)
+        record = json.loads(path.read_text())
+        assert (record["failure_reason"], record["findings"]) == (reason, findings)
+        assert (code, record["outcome"]) == ((1, "failed") if reason else (0, "passed"))
+
+    def test_unexpected_crash_is_recorded(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        with pytest.raises(KeyboardInterrupt):
+            self._main(path, "--require-comment-replies", **{"find_unreplied_comments.side_effect": KeyboardInterrupt()})
+        record = json.loads(path.read_text())
+        assert (record["outcome"], record["failure_reason"]) == ("failed", "KeyboardInterrupt")

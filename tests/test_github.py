@@ -107,14 +107,22 @@ class TestGetPrDiff:
         cmd = mock_run.call_args[0][0]
         assert cmd == ["gh", "pr", "diff", "42", "--repo", "owner/repo"]
 
-    def test_get_pr_diff_github_error_returns_empty(self) -> None:
-        """get_pr_diff returns '' when _run raises GitHubError."""
+    def test_get_pr_diff_failure_raises(self) -> None:
+        """A failed fetch must not look like a PR with no changes."""
         client = GitHubClient(repo="owner/repo")
 
-        with patch.object(client, "_run", side_effect=GitHubError("timeout")):
-            result = client.get_pr_diff(42)
+        with (
+            patch.object(client, "_run", side_effect=GitHubError("timeout")),
+            pytest.raises(GitHubError, match="timeout"),
+        ):
+            client.get_pr_diff(42)
 
-        assert result == ""
+    def test_get_pr_diff_empty_diff_is_returned(self) -> None:
+        """A PR that really changes nothing is not a failure."""
+        client = GitHubClient(repo="owner/repo")
+
+        with patch.object(client, "_run", return_value=MagicMock(stdout="")):
+            assert client.get_pr_diff(42) == ""
 
     def test_get_pr_diff_no_repo_omits_flag(self) -> None:
         """get_pr_diff omits --repo when no repo is configured."""
@@ -216,39 +224,62 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo=None)
         assert client.get_pr_review_threads(1) == []
 
-    def test_github_error_returns_empty(self) -> None:
-        """get_pr_review_threads returns [] when gh CLI fails."""
+    def test_github_error_raises(self) -> None:
+        """get_pr_review_threads raises when the gh CLI fails."""
         client = GitHubClient(repo="owner/repo")
 
-        with patch.object(client, "_run", side_effect=GitHubError("fail")):
-            result = client.get_pr_review_threads(1)
+        with (
+            patch.object(client, "_run", side_effect=GitHubError("fail")),
+            pytest.raises(GitHubError, match="fail"),
+        ):
+            client.get_pr_review_threads(1)
 
-        assert result == []
-
-    def test_graphql_errors_returns_empty(self) -> None:
-        """get_pr_review_threads returns [] when GraphQL returns null data with errors."""
+    @pytest.mark.parametrize("data", [
+        None,
+        {"repository": {"pullRequest": None}},
+        {"repository": {"pullRequest": {"reviewThreads": {"nodes": None}}}},
+    ])
+    def test_graphql_errors_raise(self, data: object) -> None:
+        """get_pr_review_threads raises when GraphQL returns no thread list."""
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": None,
+            "data": data,
             "errors": [{"message": "Something went wrong"}],
         })
 
-        with patch.object(client, "_run", return_value=mock_result):
-            result = client.get_pr_review_threads(1)
+        with (
+            patch.object(client, "_run", return_value=mock_result),
+            pytest.raises(GitHubError, match="Something went wrong"),
+        ):
+            client.get_pr_review_threads(1)
 
-        assert result == []
-
-    def test_invalid_json_returns_empty(self) -> None:
-        """get_pr_review_threads returns [] on malformed JSON response."""
+    def test_invalid_json_raises(self) -> None:
+        """get_pr_review_threads raises on malformed JSON."""
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = "not-json"
 
-        with patch.object(client, "_run", return_value=mock_result):
-            result = client.get_pr_review_threads(1)
+        with (
+            patch.object(client, "_run", return_value=mock_result),
+            pytest.raises(GitHubError),
+        ):
+            client.get_pr_review_threads(1)
 
-        assert result == []
+
+class TestGetPrInfo:
+    """Tests for GitHubClient.get_pr_info."""
+
+    @pytest.mark.parametrize("run", [
+        {"side_effect": GitHubError("fail")},
+        {"return_value": MagicMock(stdout="not-json")},
+        {"return_value": MagicMock(stdout="[]")},
+    ])
+    def test_failure_raises(self, run: dict[str, object]) -> None:
+        client = GitHubClient(repo="owner/repo")
+
+        with patch.object(client, "_run", **run), pytest.raises(GitHubError):
+            client.get_pr_info(42)
 
 
 class TestGetPrReviewBodies:
@@ -296,25 +327,27 @@ class TestGetPrReviewBodies:
 
         assert result == ["", "kept"]
 
-    def test_github_error_returns_empty(self) -> None:
-        """get_pr_review_bodies returns [] when _run raises GitHubError."""
+    def test_github_error_raises(self) -> None:
+        """get_pr_review_bodies raises when the gh CLI fails."""
         client = GitHubClient(repo="owner/repo")
 
-        with patch.object(client, "_run", side_effect=GitHubError("timeout")):
-            result = client.get_pr_review_bodies(42)
+        with (
+            patch.object(client, "_run", side_effect=GitHubError("fail")),
+            pytest.raises(GitHubError, match="fail"),
+        ):
+            client.get_pr_review_bodies(42)
 
-        assert result == []
-
-    def test_invalid_json_returns_empty(self) -> None:
-        """get_pr_review_bodies returns [] on malformed JSON."""
+    def test_invalid_json_raises(self) -> None:
+        """get_pr_review_bodies raises on malformed JSON."""
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = "not-json"
 
-        with patch.object(client, "_run", return_value=mock_result):
-            result = client.get_pr_review_bodies(42)
-
-        assert result == []
+        with (
+            patch.object(client, "_run", return_value=mock_result),
+            pytest.raises(GitHubError),
+        ):
+            client.get_pr_review_bodies(42)
 
     def test_no_repo_omits_flag(self) -> None:
         """get_pr_review_bodies omits --repo when no repo is configured."""
@@ -376,25 +409,27 @@ class TestGetPrCommentBodies:
 
         assert result == ["", "kept"]
 
-    def test_github_error_returns_empty(self) -> None:
-        """get_pr_comment_bodies returns [] when _run raises GitHubError."""
+    def test_github_error_raises(self) -> None:
+        """get_pr_comment_bodies raises when the gh CLI fails."""
         client = GitHubClient(repo="owner/repo")
 
-        with patch.object(client, "_run", side_effect=GitHubError("timeout")):
-            result = client.get_pr_comment_bodies(42)
+        with (
+            patch.object(client, "_run", side_effect=GitHubError("fail")),
+            pytest.raises(GitHubError, match="fail"),
+        ):
+            client.get_pr_comment_bodies(42)
 
-        assert result == []
-
-    def test_invalid_json_returns_empty(self) -> None:
-        """get_pr_comment_bodies returns [] on malformed JSON."""
+    def test_invalid_json_raises(self) -> None:
+        """get_pr_comment_bodies raises on malformed JSON."""
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = "not-json"
 
-        with patch.object(client, "_run", return_value=mock_result):
-            result = client.get_pr_comment_bodies(42)
-
-        assert result == []
+        with (
+            patch.object(client, "_run", return_value=mock_result),
+            pytest.raises(GitHubError),
+        ):
+            client.get_pr_comment_bodies(42)
 
     def test_no_repo_omits_flag(self) -> None:
         """get_pr_comment_bodies omits --repo when no repo is configured."""
@@ -454,9 +489,8 @@ class TestCheckConnectivity:
     def test_graphql_outage_propagates_github_error(self) -> None:
         """REST up but GraphQL down (separate failure domain) still fails closed.
 
-        Regression guard for the fail-closed hole: without the GraphQL probe a
-        GraphQL-only outage passed the REST probe, get_pr_review_threads
-        swallowed it to ``[]``, and the gate exited 0 (false all-clear).
+        Regression guard for the fail-closed hole: a GraphQL-only outage must
+        not pass the probe.
         """
         client = GitHubClient(repo="owner/repo")
         rest_ok = MagicMock()
