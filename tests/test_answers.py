@@ -278,6 +278,8 @@ FIX = "Fixed in abc1234."
     (_node(("app[bot]", AUTO), resolved=True, resolved_by="app[bot]"), "@app[bot] resolved it; bots count only"),
     (_node(("github-actions[bot]", PERSISTS), root="Is this right?", resolved=True, resolved_by="app[bot]"),
      "@app[bot] resolved it; bots count only"),
+    (_node(("github-actions[bot]", PERSISTS), ("app[bot]", PERSISTS), root="Is this right?", resolved=True,
+           resolved_by="app[bot]"), "@app[bot] resolved it; bots count only"),
     (_node(resolved=True), "It is resolved, but GitHub doesn't say by whom."),
     # A near miss is worth more than the chatter after it.
     (_node(("dev", "disputed"), ("dev", "thanks")), "@dev disputed it without a colon"),

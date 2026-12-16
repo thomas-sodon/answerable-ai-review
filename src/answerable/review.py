@@ -3349,21 +3349,22 @@ class PRReviewer:
         That is someone who may answer (:meth:`_can_answer`, where *unread* is
         explained), or the reviewer itself.  The reviewer doesn't know its own
         login, so it is told by the bot that wrote the finding or, on a thread
-        someone else started, the "defect persists" reply.  GitHub types the
+        someone else started, the first "defect persists" reply: a later one may
+        be a copy.  GitHub types the
         resolver as a User even when it is a bot, but keeps the suffix
         ("github-actions[bot]").
         """
         if thread.resolved_by.endswith("[bot]"):
             if _AI_FINDING_RE.match(thread.body or ""):
-                own = {thread.author}
+                own = thread.author
             else:
-                own = {
+                own = next((
                     author for body, author in zip(
                         [thread.body or "", *thread.reply_bodies],
                         [thread.author, *thread.reply_authors], strict=True,
-                    ) if body.startswith(_DEFECT_PERSISTS_MARKER)
-                }
-            if thread.resolved_by in own:
+                    ) if body.startswith(_DEFECT_PERSISTS_MARKER) and author.endswith("[bot]")
+                ), "")
+            if thread.resolved_by == own:
                 return True
         return self._can_answer(thread.resolved_by, unread=unread)
 
