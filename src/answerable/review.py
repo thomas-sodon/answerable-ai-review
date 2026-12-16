@@ -3377,6 +3377,8 @@ class PRReviewer:
             return None
         why = ""
         if thread.is_resolved:
+            # GitHub types the resolver as a User even when it is a bot, but
+            # keeps the suffix: "github-actions[bot]".
             if thread.resolved_by.endswith("[bot]") or self._can_answer(thread.resolved_by):
                 return None
             why = (
