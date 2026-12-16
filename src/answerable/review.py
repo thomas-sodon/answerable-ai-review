@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -23,7 +22,14 @@ from answerable.prompt import (
     FIX_CHECK_PROMPT,
     VERIFY_FINDINGS_PROMPT,
 )
-from answerable.sdk import REVIEW_EFFORT, REVIEW_MODEL, QueryOptions, query
+from answerable.sdk import (
+    REVIEW_EFFORT,
+    REVIEW_MODEL,
+    DisallowedToolError,
+    QueryOptions,
+    RunStats,
+    query,
+)
 from answerable.shard import (
     ShardPlan,
     is_noise_chunk,
@@ -713,6 +719,10 @@ def _fuzzy_title_match(a: frozenset[str], b: frozenset[str]) -> bool:
     return len(a & b) / smaller >= _FUZZY_THRESHOLD
 
 
+class AnswerError(RuntimeError):
+    """Claude twice gave an answer that is not the JSON the prompt asks for."""
+
+
 @dataclass
 class ReviewFinding:
     """A single issue found during code review."""
@@ -793,7 +803,8 @@ class ReviewResult:
     already on the PR, which are never posted either; ``persisting`` holds
     bugs it matched to a resolved thread, which posting reopens instead;
     ``fixed`` holds open threads the fix-check session found fixed, which
-    posting resolves.
+    posting resolves; ``unusable`` names the passes after the review whose
+    answer was unusable twice, which fail the run once the findings are posted.
     """
 
     findings: list[ReviewFinding] = field(default_factory=list)
@@ -806,6 +817,7 @@ class ReviewResult:
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[PersistingFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -867,19 +879,54 @@ class _Verdict:
     revision: dict[str, Any] | None = None
 
 
-def _review_query_options() -> QueryOptions:
+def _review_query_options(stats: RunStats) -> QueryOptions:
     """Options for every reviewer query.
 
-    Shared by the review, verification and dedupe sessions.  Read-only
-    tools only.  No resume/continue option exists on
+    Shared by every session.  :func:`query` itself limits them all to
+    read-only tools.  No resume/continue option exists on
     :class:`QueryOptions`, so every :func:`query` made with these options
     starts a fresh session.
     """
-    return QueryOptions(
-        allowed_tools=["Read", "Glob", "Grep"],
-        model=REVIEW_MODEL,
-        effort=REVIEW_EFFORT,
-    )
+    return QueryOptions(model=REVIEW_MODEL, effort=REVIEW_EFFORT, stats=stats)
+
+
+def _finding_problem(item: Any) -> str | None:
+    """Return why *item* cannot be used as a finding, or ``None`` if it can.
+
+    Without a file a finding cannot be posted anywhere, so it would be lost.
+    """
+    if not isinstance(item, dict):
+        return "is not an object"
+    for name in ("file", "title"):
+        if not isinstance(item.get(name), str) or not item[name].strip():
+            return f"has no {name}"
+    for name in ("description", "fix_plan", "suggested_code"):
+        if not isinstance(item.get(name), str | None):
+            return f"has a {name} that is not text"
+    return None
+
+
+def _answer_problem(data: Any, key: str) -> str | None:
+    """Return why *data* is not an object whose *key* is a list of objects.
+
+    ``None`` means it is.  Findings are held to :func:`_finding_problem` too.
+    The reason quotes nothing from the answer.
+    """
+    if not isinstance(data, dict):
+        return "no JSON object found"
+    items = data.get(key)
+    if not isinstance(items, list):
+        return f"no {key} list"
+    for number, item in enumerate(items, 1):
+        if key == "findings":
+            problem = _finding_problem(item)
+        else:
+            problem = None if isinstance(item, dict) else "is not an object"
+        if problem:
+            return f"{key} entry {number} {problem}"
+    if key == "findings" and not isinstance(data.get("summary"), str | None):
+        return "the summary is not text"
+    return None
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -907,6 +954,7 @@ class PRReviewer:
         resolve_fixed: bool = True,
     ) -> None:
         self._repo = github_repo
+        self.stats = RunStats()
         self._verify_findings = verify_findings
         self._dedupe_findings = dedupe_findings
         self._resolve_fixed = resolve_fixed
@@ -1277,6 +1325,42 @@ class PRReviewer:
     # Review execution
     # ------------------------------------------------------------------
 
+    async def _ask(self, prompt: str, key: str, result: ReviewResult) -> dict[str, Any]:
+        """Run *prompt* in a fresh session and return its JSON answer.
+
+        An answer that is unreadable or does not fit (:func:`_answer_problem`)
+        is asked for once more, in another fresh session; a second one raises
+        :class:`AnswerError`, after logging the findings in it that were fit to
+        post.  Usage is added to *result*'s totals.
+        """
+        problem: str | None = None
+        data: Any = None
+        for attempt in (1, 2):
+            sdk_result = await query(prompt=prompt, options=_review_query_options(self.stats))
+            self._absorb(result, ReviewResult(
+                tokens_used=sdk_result.usage.total_tokens,
+                cost_usd=sdk_result.usage.total_cost_usd,
+            ))
+            try:
+                data = sdk_result.parse_json()
+            except ValueError:
+                data = None
+            problem = _answer_problem(data, key)
+            if problem is None:
+                return data  # type: ignore[no-any-return]
+            logger.warning(
+                "Claude's answer is not the %s JSON asked for (attempt %d of 2): %s",
+                key, attempt, problem,
+            )
+        items = data.get("findings") if isinstance(data, dict) and key == "findings" else None
+        for item in items if isinstance(items, list) else []:
+            if _finding_problem(item) is None:
+                logger.error(
+                    "Not posted: [%s] %s:%s — %s: %s", item.get("severity"),
+                    item["file"], item.get("line"), item["title"], item.get("description"),
+                )
+        raise AnswerError(f"Claude's answer was not the {key} JSON asked for, twice: {problem}")
+
     async def review(self, pr_number: int) -> ReviewResult:
         """Run the AI code review and return structured findings.
 
@@ -1307,28 +1391,9 @@ class PRReviewer:
             diff=truncated_diff,
         )
 
-        sdk_result = await query(prompt=prompt, options=_review_query_options())
-
-        # Parse structured response
-        try:
-            data = sdk_result.parse_json()
-        except (json.JSONDecodeError, ValueError):
-            logger.warning("Failed to parse review JSON, using raw response")
-            return ReviewResult(
-                summary=sdk_result.response[:500],
-                tokens_used=sdk_result.usage.total_tokens,
-                cost_usd=sdk_result.usage.total_cost_usd,
-                diff=diff,
-            )
-
-        findings, summary = self._parse_review_data(data)
-        result = ReviewResult(
-            findings=findings,
-            summary=summary,
-            tokens_used=sdk_result.usage.total_tokens,
-            cost_usd=sdk_result.usage.total_cost_usd,
-            diff=diff,
-        )
+        result = ReviewResult(diff=diff)
+        data = await self._ask(prompt, "findings", result)
+        result.findings, result.summary = self._parse_review_data(data)
         if self._verify_findings and result.findings:
             await self._verify(result, info, truncated_diff)
         if self._dedupe_findings and result.findings:
@@ -1338,16 +1403,10 @@ class PRReviewer:
         return result
 
     @staticmethod
-    def _parse_review_data(data: Any) -> tuple[list[ReviewFinding], Any]:
-        """Normalise parsed review JSON into ``(findings, summary)``."""
+    def _parse_review_data(data: dict[str, Any]) -> tuple[list[ReviewFinding], Any]:
+        """Normalise review JSON that has no :func:`_answer_problem` into ``(findings, summary)``."""
         findings: list[ReviewFinding] = []
-        if not isinstance(data, dict):
-            # Model returned a non-object (e.g., a bare list).  Wrap it so
-            # the downstream code can proceed.
-            data = {"findings": data if isinstance(data, list) else [], "summary": ""}
-        for item in data.get("findings") or []:
-            if not isinstance(item, dict):
-                continue
+        for item in data["findings"]:
             try:
                 line_no = int(item.get("line", 0))
             except (TypeError, ValueError):
@@ -1357,22 +1416,11 @@ class PRReviewer:
             raw_severity = item.get("severity") or "suggestion"
             if raw_severity not in ("bug", "suggestion", "nit"):
                 raw_severity = "suggestion"
-            raw_file = item.get("file") or ""
-            if not raw_file:
-                # A finding with no file can never be placed inline, so it would
-                # route to overflow — where its identity is not re-derivable and
-                # `_overflow_fingerprint` raises, losing *every* finding in the
-                # review.  Drop just this one, loudly.
-                logger.warning(
-                    "Dropping review finding with no file path: %r",
-                    item.get("title") or "",
-                )
-                continue
             findings.append(ReviewFinding(
-                file=raw_file,
+                file=item["file"],
                 line=line_no,
                 severity=raw_severity,
-                title=item.get("title") or "",
+                title=item["title"],
                 description=item.get("description") or "",
                 fix_plan=item.get("fix_plan") or "",
                 suggested_code=item.get("suggested_code"),
@@ -1380,8 +1428,12 @@ class PRReviewer:
         return findings, data.get("summary", "")
 
     @staticmethod
-    def _absorb_usage(target: ReviewResult, source: ReviewResult) -> None:
-        """Add *source*'s usage to *target*'s (cost stays ``None`` if both are)."""
+    def _absorb(target: ReviewResult, source: ReviewResult) -> None:
+        """Add *source*'s usage and unusable passes to *target*'s.
+
+        Cost stays ``None`` if both are.
+        """
+        target.unusable.extend(u for u in source.unusable if u not in target.unusable)
         target.tokens_used += source.tokens_used
         if source.cost_usd is not None:
             target.cost_usd = (target.cost_usd or 0.0) + source.cost_usd
@@ -1397,50 +1449,32 @@ class PRReviewer:
 
         Each shard's diff is prefixed with :func:`~answerable.shard.shard_header`
         so the reviewer knows the rest of the PR is reviewed separately.  A
-        shard whose response does not parse contributes no findings and a
-        summary note; a shard whose query raises propagates.  Findings keep
+        shard whose query raises, or whose answer is unusable twice, fails the
+        whole review.  Findings keep
         shard order, then in-shard order.  Verification and the fix check run
         per shard against that shard's diff; dedupe runs once over all
         findings.  ``result.diff`` is the full diff.
         """
         texts = [shard_header(plan, i) + text for i, text in enumerate(plan.shards)]
-        responses = await asyncio.gather(*(
-            query(
-                prompt=CODE_REVIEW_PROMPT.format(
+        result = ReviewResult(diff=diff)
+        answers = await asyncio.gather(*(
+            self._ask(
+                CODE_REVIEW_PROMPT.format(
                     pr_title=info["title"],
                     pr_body=info["body"] or "(no description)",
                     diff=text,
                 ),
-                options=_review_query_options(),
+                "findings", result,
             )
             for text in texts
         ))
 
-        result = ReviewResult(diff=diff)
         per_shard: list[list[ReviewFinding]] = []
-        parsed: list[bool] = []
         summaries: list[str] = []
-        for idx, sdk_result in enumerate(responses):
-            self._absorb_usage(result, ReviewResult(
-                tokens_used=sdk_result.usage.total_tokens,
-                cost_usd=sdk_result.usage.total_cost_usd,
-            ))
-            label = f"Part {idx + 1} of {len(texts)}"
-            try:
-                data = sdk_result.parse_json()
-            except (json.JSONDecodeError, ValueError):
-                logger.warning(
-                    "Failed to parse review JSON for diff part %d of %d; "
-                    "it contributes no findings", idx + 1, len(texts),
-                )
-                per_shard.append([])
-                parsed.append(False)
-                summaries.append(f"{label}: (review response could not be parsed)")
-                continue
+        for idx, data in enumerate(answers):
             findings, summary = self._parse_review_data(data)
             per_shard.append(findings)
-            parsed.append(True)
-            summaries.append(f"{label}: {summary}")
+            summaries.append(f"Part {idx + 1} of {len(texts)}: {summary}")
         result.summary = "\n\n".join(summaries)
         result.findings = [f for shard in per_shard for f in shard]
 
@@ -1456,20 +1490,13 @@ class PRReviewer:
                 result.findings.extend(part.findings)
                 result.refuted.extend(part.refuted)
                 result.revised.extend(part.revised)
-                self._absorb_usage(result, part)
+                self._absorb(result, part)
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
-        # As in the single review, a review that did not parse runs no fix
-        # check: its findings are unknown, so the threads it would have
-        # claimed cannot be excluded.  Per shard, threads routed to an
-        # unparsed part stay open; with no part parsed the check is skipped.
-        if self._resolve_fixed and any(parsed):
+        if self._resolve_fixed:
             await self._check_fixed(
                 pr_number, result, info, texts[0],
-                shards=[
-                    (text if ok else None, files)
-                    for text, files, ok in zip(texts, plan.files, parsed, strict=True)
-                ],
+                shards=list(zip(texts, plan.files, strict=True)),
             )
         return result
 
@@ -1598,8 +1625,9 @@ class PRReviewer:
         neither be reopened nor gate the merge — stays in ``result.findings``
         and is posted, so a verified, still-present bug always fails the run.
 
-        Fails open: a failed fetch or query, an unparseable response, or a
-        duplicate citing an unknown existing item keeps the finding.
+        Fails open: a failed fetch or query, an unusable answer, or a
+        duplicate citing an unknown existing item keeps the finding.  An
+        answer unusable twice is also recorded in ``result.unusable``.
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
@@ -1625,25 +1653,16 @@ class PRReviewer:
             existing=self._format_existing_feedback(existing),
         )
         try:
-            sdk_result = await query(prompt=prompt, options=_review_query_options())
-        except Exception:
+            data = await self._ask(prompt, "duplicates", result)
+        except DisallowedToolError:
+            raise
+        except Exception as exc:
             logger.warning(
                 "Dedupe session failed; keeping all %d finding(s)",
                 len(result.findings), exc_info=True,
             )
-            return
-
-        result.tokens_used += sdk_result.usage.total_tokens
-        if sdk_result.usage.total_cost_usd is not None:
-            result.cost_usd = (result.cost_usd or 0.0) + sdk_result.usage.total_cost_usd
-
-        try:
-            data = sdk_result.parse_json()
-        except (json.JSONDecodeError, ValueError):
-            logger.warning(
-                "Failed to parse dedupe JSON; keeping all %d finding(s)",
-                len(result.findings),
-            )
+            if isinstance(exc, AnswerError):
+                result.unusable.append("dedupe")
             return
 
         labels = {item_id: f"{item_id} ({label})" for item_id, label, _ in existing}
@@ -1845,7 +1864,7 @@ class PRReviewer:
         result: ReviewResult,
         info: dict[str, str],
         truncated_diff: str,
-        shards: list[tuple[str | None, frozenset[str]]] | None = None,
+        shards: list[tuple[str, frozenset[str]]] | None = None,
     ) -> None:
         """Find open review threads whose defect the current code no longer has.
 
@@ -1860,8 +1879,9 @@ class PRReviewer:
         :meth:`post_review` resolves them.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
-        failed fetch or query, an unparseable response, a missing verdict, or
-        a ``fixed`` verdict without a reason leaves the thread open.  Usage is
+        failed fetch or query, an unusable answer, a missing verdict, or
+        a ``fixed`` verdict without a reason leaves the thread open.  An answer
+        unusable twice is also recorded in ``result.unusable``.  Usage is
         added to the result's totals.
 
         With *shards* (``(diff, files)`` per part of a sharded review), one
@@ -1869,9 +1889,7 @@ class PRReviewer:
         and the candidates routed to it: a thread goes to the first shard
         whose diff shows its path at its line, else the first shard holding
         its path (a file split by hunk spans several), else the first shard.
-        A shard whose diff is ``None`` (its review did not parse) leaves the
-        threads routed to it open, failing closed.  A shard with no
-        candidates makes no call.  *truncated_diff* is then unused.
+        A shard with no candidates makes no call.  *truncated_diff* is then unused.
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
@@ -1895,10 +1913,7 @@ class PRReviewer:
             await self._check_fixed_candidates(result, info, truncated_diff, candidates)
             return
 
-        lines = [
-            self._parse_diff_lines(shard_diff) if shard_diff else {}
-            for shard_diff, _ in shards
-        ]
+        lines = [self._parse_diff_lines(shard_diff) for shard_diff, _ in shards]
         routed: list[list[ReviewThread]] = [[] for _ in shards]
         for thread in candidates:
             holding = [i for i, (_, files) in enumerate(shards) if thread.path in files]
@@ -1906,22 +1921,16 @@ class PRReviewer:
                 (i for i in holding if thread.line in lines[i].get(thread.path, ())),
                 holding[0] if holding else 0,
             )
-            if shards[idx][0] is None:
-                logger.info(
-                    "Fix check left the thread in %s open: the review of diff "
-                    "part %d did not parse", thread.path, idx + 1,
-                )
-                continue
             routed[idx].append(thread)
         parts = [ReviewResult() for _ in shards]
         await asyncio.gather(*(
             self._check_fixed_candidates(part, info, shard_diff, threads)
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
-            if threads and shard_diff is not None
+            if threads
         ))
         for part in parts:
             result.fixed.extend(part.fixed)
-            self._absorb_usage(result, part)
+            self._absorb(result, part)
 
     async def _check_fixed_candidates(
         self,
@@ -1942,25 +1951,16 @@ class PRReviewer:
             threads=thread_text,
         )
         try:
-            sdk_result = await query(prompt=prompt, options=_review_query_options())
-        except Exception:
+            verdicts = self._parse_fix_verdicts(await self._ask(prompt, "verdicts", result))
+        except DisallowedToolError:
+            raise
+        except Exception as exc:
             logger.warning(
                 "Fix-check session failed; leaving all %d open thread(s) open",
                 len(shown), exc_info=True,
             )
-            return
-
-        result.tokens_used += sdk_result.usage.total_tokens
-        if sdk_result.usage.total_cost_usd is not None:
-            result.cost_usd = (result.cost_usd or 0.0) + sdk_result.usage.total_cost_usd
-
-        try:
-            verdicts = self._parse_fix_verdicts(sdk_result.parse_json())
-        except (json.JSONDecodeError, ValueError):
-            logger.warning(
-                "Failed to parse fix-check JSON; leaving all %d open thread(s) open",
-                len(shown),
-            )
+            if isinstance(exc, AnswerError):
+                result.unusable.append("fix check")
             return
 
         for idx, thread in enumerate(shown):
@@ -2226,11 +2226,11 @@ class PRReviewer:
         Usage is added to the result's totals.
 
         Fails open: only an explicit ``refuted`` verdict drops a finding.  A
-        failed query, an unparseable response, a missing verdict, or a
+        failed query, an unusable answer, a missing verdict, or a
         ``revised`` verdict whose revision is missing or changes nothing keeps
         the original finding, so verification can only ever reduce false
-        positives or sharpen a finding — never turn a review into an
-        infrastructure failure or silently lose a real defect.
+        positives or sharpen a finding, never silently lose a real defect.
+        An answer unusable twice is also recorded in ``result.unusable``.
         """
         findings = result.findings
         prompt = VERIFY_FINDINGS_PROMPT.format(
@@ -2240,25 +2240,16 @@ class PRReviewer:
             findings=self._format_findings_for_verification(findings),
         )
         try:
-            sdk_result = await query(prompt=prompt, options=_review_query_options())
-        except Exception:
+            verdicts = self._parse_verdicts(await self._ask(prompt, "verdicts", result))
+        except DisallowedToolError:
+            raise
+        except Exception as exc:
             logger.warning(
                 "Adversarial verification failed; keeping all %d finding(s)",
                 len(findings), exc_info=True,
             )
-            return
-
-        result.tokens_used += sdk_result.usage.total_tokens
-        if sdk_result.usage.total_cost_usd is not None:
-            result.cost_usd = (result.cost_usd or 0.0) + sdk_result.usage.total_cost_usd
-
-        try:
-            verdicts = self._parse_verdicts(sdk_result.parse_json())
-        except (json.JSONDecodeError, ValueError):
-            logger.warning(
-                "Failed to parse verification JSON; keeping all %d finding(s)",
-                len(findings),
-            )
+            if isinstance(exc, AnswerError):
+                result.unusable.append("verification")
             return
 
         kept: list[ReviewFinding] = []
@@ -2585,6 +2576,11 @@ class PRReviewer:
         flagged as persisting on a resolved thread, filtered (tracked by
         issues), skipped (existing threads), and resolved as fixed.
         """
+        if not findings and not persisting and not fixed:
+            # Nothing to post, so a failed thread read must not fail the run.
+            logger.info("No findings to post")
+            return PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
+
         valid_lines: dict[str, set[int]] = (
             self._parse_diff_lines(diff) if diff else {}
         )
@@ -2822,11 +2818,9 @@ class PRReviewer:
           :func:`_acking_handles` — is absent from the acknowledgement roll-up
           (:func:`_parse_overflow_ack` over the PR's comment bodies).
 
-        The host's read methods are best-effort and map every fetch failure to
-        an empty result, so an unreachable ``gh`` would otherwise look like "all
-        comments replied".  :meth:`CodeHost.check_connectivity` is probed first
-        and raises :class:`~answerable.github.GitHubError` on a genuine
-        outage, letting the gate fail closed rather than pass falsely.
+        :meth:`CodeHost.check_connectivity` is probed first, and it and every
+        read raise :class:`~answerable.github.GitHubError` on failure, so the
+        gate fails closed rather than pass falsely.
         """
         self._host.check_connectivity(pr_number)
         raw_threads = self._host.get_pr_review_threads(pr_number)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from answerable.prompt import CODE_REVIEW_PROMPT, FIX_CHECK_PROMPT, VERIFY_FINDINGS_PROMPT
-from answerable.review import PRReviewer, ReviewResult
+from answerable.review import AnswerError, PRReviewer, ReviewResult
 from answerable.sdk import QueryResult, QueryUsage
 
 
@@ -206,18 +205,27 @@ async def test_sharded_cost_none_only_when_every_shard_cost_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unparseable_shard_contributes_no_findings(caplog: pytest.LogCaptureFixture) -> None:
+async def test_unusable_shard_answer_twice_fails_the_review() -> None:
     def respond(kind: str, prompt: str) -> QueryResult:
         if _part(prompt) == 0:
             return QueryResult(response="not json", usage=QueryUsage(total_tokens=7))
         return _review_reply(prompt)
 
-    with caplog.at_level(logging.WARNING, logger="answerable"):
-        result, _ = await _run(respond)
-    assert [f.title for f in result.findings] == ["b.py one", "b.py two"]
-    assert result.summary == "Part 1 of 2: (review response could not be parsed)\n\nPart 2 of 2: s1"
-    assert result.tokens_used == 108
-    assert "Failed to parse review JSON for diff part 1 of 2" in caplog.text
+    with pytest.raises(AnswerError):
+        await _run(respond)
+
+
+@pytest.mark.asyncio
+async def test_unusable_shard_answer_is_asked_again() -> None:
+    bad = [QueryResult(response="not json", usage=QueryUsage(total_tokens=7))]
+
+    def respond(kind: str, prompt: str) -> QueryResult:
+        return bad.pop() if _part(prompt) == 0 and bad else _review_reply(prompt)
+
+    result, mock_query = await _run(respond)
+    assert len(_prompts(mock_query, "review")) == 3
+    assert [f.title for f in result.findings] == ["a.py one", "a.py two", "b.py one", "b.py two"]
+    assert result.tokens_used == 201 + 7
 
 
 @pytest.mark.asyncio
@@ -410,63 +418,6 @@ async def test_fix_check_routes_split_file_thread_by_line(line: int | None, part
 
 
 @pytest.mark.asyncio
-async def test_fix_check_leaves_threads_of_unparsed_shard_open(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    host = _host(threads=[_node("T_a", "a.py"), _node("T_b", "b.py"), _node("T_gone", "gone.py")])
-
-    def respond(kind: str, prompt: str) -> object:
-        if kind == "review":
-            if _part(prompt) == 1:
-                return QueryResult(response="not json", usage=QueryUsage(total_tokens=1))
-            return _result({"summary": "", "findings": []})
-        return _result({"verdicts": [
-            {"id": 0, "verdict": "fixed", "reason": "a fixed"},
-            {"id": 1, "verdict": "fixed", "reason": "gone fixed"},
-        ]})
-
-    with caplog.at_level(logging.INFO, logger="answerable"):
-        result, mock_query = await _run(respond, host=host, resolve_fixed=True)
-    fixes = _prompts(mock_query, "fix")
-    assert len(fixes) == 1
-    assert _part(fixes[0]) == 0
-    assert "b.py:2" not in fixes[0]
-    assert [f.thread.thread_id for f in result.fixed] == ["T_a", "T_gone"]
-    assert "Fix check left the thread in b.py open: the review of diff part 2" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_fix_check_orphans_stay_open_when_first_shard_unparsed() -> None:
-    host = _host(threads=[_node("T_gone", "gone.py"), _node("T_b", "b.py")])
-
-    def respond(kind: str, prompt: str) -> object:
-        if kind == "review":
-            if _part(prompt) == 0:
-                return QueryResult(response="not json", usage=QueryUsage(total_tokens=1))
-            return _result({"summary": "", "findings": []})
-        return _result({"verdicts": [{"id": 0, "verdict": "fixed", "reason": "b fixed"}]})
-
-    result, mock_query = await _run(respond, host=host, resolve_fixed=True)
-    fixes = _prompts(mock_query, "fix")
-    assert len(fixes) == 1
-    assert _part(fixes[0]) == 1
-    assert "gone.py" not in fixes[0]
-    assert [f.thread.thread_id for f in result.fixed] == ["T_b"]
-
-
-@pytest.mark.asyncio
-async def test_fix_check_skipped_when_no_shard_parsed() -> None:
-    host = _host(threads=[_node("T_a", "a.py"), _node("T_b", "b.py")])
-    result, mock_query = await _run(
-        lambda k, p: QueryResult(response="not json", usage=QueryUsage(total_tokens=1)),
-        host=host, resolve_fixed=True,
-    )
-    assert _prompts(mock_query, "fix") == []
-    host.get_pr_review_threads.assert_not_called()
-    assert result.fixed == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["raise", "unparseable"])
 async def test_fix_check_failure_in_one_shard_keeps_other_shards_fixes(failure: str) -> None:
     host = _host(threads=[_node("T_a", "a.py"), _node("T_b", "b.py")])
@@ -481,8 +432,9 @@ async def test_fix_check_failure_in_one_shard_keeps_other_shards_fixes(failure: 
         return _result({"verdicts": [{"id": 0, "verdict": "fixed", "reason": "b fixed"}]})
 
     result, mock_query = await _run(respond, host=host, resolve_fixed=True)
-    assert len(_prompts(mock_query, "fix")) == 2
+    assert len(_prompts(mock_query, "fix")) == (2 if failure == "raise" else 3)
     assert [f.thread.thread_id for f in result.fixed] == ["T_b"]
+    assert result.unusable == ([] if failure == "raise" else ["fix check"])
 
 
 @pytest.mark.asyncio

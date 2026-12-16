@@ -38,6 +38,16 @@ class TestConfigFiles:
             result = _load_review_defaults()
         assert result == {}
 
+    def test_checkout_file_can_be_ignored_but_not_an_explicit_one(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "answerable.toml").write_text("[review]\nmax_files = 0\n")
+        monkeypatch.setenv("ANSWERABLE_IGNORE_REPO_CONFIG", "1")
+        assert _load_review_defaults() == {}
+        monkeypatch.setenv("ANSWERABLE_CONFIG", "answerable.toml")
+        assert _load_review_defaults()["max_files"] == 0
+
 
 class TestEnvOverrides:
     def test_env_overrides_file_values(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

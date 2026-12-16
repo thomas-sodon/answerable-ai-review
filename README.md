@@ -92,15 +92,37 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 
 ## Security model
 
-- **What the model can do.** The review query pre-approves only the `Read`,
-  `Glob` and `Grep` tools. Earlier versions of this README said no shell or
-  network tool was allowed. That was wrong: other tools aren't removed, so
-  Claude can also run shell commands that Claude Code treats as read-only, such
-  as `git log` and `ls`, and the maintainer's logs show one web page fetched.
-  Commands that need approval are refused, because nobody is there to approve
-  them. For now, use the action on repositories and contributors you trust.
-  Fetching the PR, posting comments and opening issues are
-  done by the tool's own Python code through the `gh` CLI.
+- **What the model can do.** Every Claude session gets three tools, `Read`,
+  `Glob` and `Grep`. There is no shell, write, web, subagent or MCP tool, and
+  if a session calls any other tool the run fails. Versions up to 0.1.4 only
+  pre-approved those three and left the rest available, so Claude could also
+  use others, such as read-only shell commands, and read files anywhere on the
+  runner. Fetching the PR, posting comments and opening issues are done by the
+  tool's own Python code through the `gh` CLI.
+- **What the model can read.** Files inside the directory the action runs in,
+  normally your checkout. Reads outside it are refused, including through a
+  symlink in the repository, and so is a file path written as `@/path` in the
+  PR text or diff. This is Claude Code's own permission check, not an operating
+  system sandbox. It doesn't cover anything inside the checkout, such as a
+  token that `actions/checkout` left in `.git/config` (hence
+  `persist-credentials: false`), or some of Claude Code's own files: its
+  session files for this directory, task, team and agent-memory files from any
+  project, and its temp folder. Those are empty on a fresh GitHub-hosted
+  runner; on a self-hosted one,
+  [give each job its own](docs/REFERENCE.md#self-hosted-runners).
+- **Files in the pull request don't configure the reviewer.** User, project and
+  local Claude Code settings aren't loaded, so hooks and permissions in
+  `.claude/settings.json` and servers in `.mcp.json` do nothing. The action
+  also ignores an `answerable.toml` in the checkout, and doesn't import Python
+  packages from it. **`CLAUDE.md` isn't loaded either**. Versions up to 0.1.4
+  did all of these. See the reference on
+  [`CLAUDE.md`](docs/REFERENCE.md#claudemd-and-claude-code-settings) and
+  [`answerable.toml`](docs/REFERENCE.md#configuration).
+- **What this doesn't prevent.** The PR's text can still try to talk the model
+  into missing a defect or posting a misleading comment, and files past the
+  [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed. Someone who can
+  change the workflow file can change or remove the review. Treat it as a check
+  on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic
   credential and the GitHub token to the reviewer only as environment variables
   (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`). Empty
@@ -149,7 +171,9 @@ mypy src/
 pytest
 ```
 
-Tests mock the Claude SDK and the `gh` CLI; they make no network calls.
+Tests mock the Claude SDK and the `gh` CLI. The exception is
+`tests/test_isolation.py`, which runs the Claude Code CLI bundled with the SDK
+against a stand-in API on 127.0.0.1. No test calls the Claude API.
 
 ### Releasing
 

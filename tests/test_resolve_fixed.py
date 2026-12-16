@@ -23,7 +23,7 @@ from answerable.review import (
     ReviewResult,
     ReviewThread,
 )
-from answerable.sdk import QueryResult, QueryUsage
+from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
 
 # ------------------------------------------------------------------
 # Helpers
@@ -253,7 +253,6 @@ async def test_fixed_thread_is_recorded_even_without_new_findings() -> None:
     assert "### Thread 0 — app/a.py:2 (outdated)" in prompt
     assert "**Division by zero**" in prompt
     assert "y = x / 1" in prompt  # the diff is included
-    assert mock_query.await_args_list[1].kwargs["options"].allowed_tools == ["Read", "Glob", "Grep"]
 
 
 @pytest.mark.asyncio
@@ -292,8 +291,15 @@ async def test_query_failure_resolves_nothing(caplog: pytest.LogCaptureFixture) 
 @pytest.mark.asyncio
 async def test_unparseable_response_resolves_nothing() -> None:
     bad = QueryResult(response="not json", usage=QueryUsage())
-    result, _ = await _run(_host([_node()]), _review(), bad)
+    result, _ = await _run(_host([_node()]), _review(), bad, bad)
     assert result.fixed == []
+    assert result.unusable == ["fix check"]
+
+
+@pytest.mark.asyncio
+async def test_disallowed_tool_in_the_fix_check_is_not_swallowed() -> None:
+    with pytest.raises(DisallowedToolError):
+        await _run(_host([_node()]), _review(), DisallowedToolError("Bash"))
 
 
 @pytest.mark.asyncio
@@ -562,6 +568,7 @@ class _Result:
     revised: list[object] = field(default_factory=list)
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
 
 
 def test_cli_passes_fixed_and_resolving_does_not_fail_the_run(

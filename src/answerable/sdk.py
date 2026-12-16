@@ -13,6 +13,7 @@ import errno
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -22,6 +23,7 @@ from claude_agent_sdk.types import (
     AssistantMessage,
     RateLimitEvent,
     ResultMessage,
+    ServerToolUseBlock,
     StreamEvent,
     TaskNotificationMessage,
     TaskProgressMessage,
@@ -46,6 +48,35 @@ REVIEW_MODEL = "claude-opus-5-5"
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
 REVIEW_EFFORT: Final[Effort] = "high"
+
+# The only tools any session gets.
+READ_ONLY_TOOLS: Final = ("Read", "Glob", "Grep")
+# The CLI adds this tool itself when a session has an ``output_format``: calling
+# it is how the model returns the structured answer.
+_STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
+
+# What every session runs with. The checkout and the prompt (PR text and diff)
+# are written by whoever opened the PR, so neither may widen this.
+#
+# There is deliberately no ``allowed_tools``: allowing "Read" approves every
+# path on the machine. Without it the CLI allows reads inside the working
+# directory by itself and asks about any other path, symlinks resolved, and
+# "dontAsk" turns that question into a refusal.
+_SESSION_LIMITS: Final[dict[str, Any]] = {
+    "tools": list(READ_ONLY_TOOLS),
+    "permission_mode": "dontAsk",
+    # No settings files, so no repository hooks, permissions or CLAUDE.md.
+    "setting_sources": [],
+    "strict_mcp_config": True,
+    "skills": [],
+    # Otherwise the CLI replaces "@/any/path" in the prompt with that file's
+    # content, with no tool call and no permission check.
+    "verbatim_prompts": True,
+}
+
+
+class DisallowedToolError(RuntimeError):
+    """A session called a tool other than the ones it was given."""
 
 
 def _patch_sdk_stderr_drain() -> None:
@@ -192,16 +223,28 @@ class QueryUsage:
 
 
 @dataclass
-class QueryOptions:
-    """Vendor-neutral options for an SDK query."""
+class RunStats:
+    """Totals over every session of a run, including retried and failed ones."""
 
-    allowed_tools: list[str] | None = None
+    sessions: int = 0
+    tool_counts: Counter[str] = field(default_factory=Counter)
+    cost_usd: float | None = None
+
+
+@dataclass
+class QueryOptions:
+    """Vendor-neutral options for an SDK query.
+
+    Tools and isolation are not options: see :data:`_SESSION_LIMITS`.
+    """
+
     cwd: str | None = None
     max_turns: int | None = None
     model: str | None = None
     effort: Effort | None = None
     output_format: dict[str, Any] | None = None
     max_budget_usd: float | None = None
+    stats: RunStats | None = None  # Updated in place as sessions run
 
 
 @dataclass
@@ -271,7 +314,7 @@ def _process_content_blocks(
             logger.debug("SDK thinking: %s", _truncate(block.thinking, 200))
         elif isinstance(block, TextBlock):
             logger.debug("SDK text: %s", _truncate(block.text, 300))
-        elif isinstance(block, ToolUseBlock):
+        elif isinstance(block, ToolUseBlock | ServerToolUseBlock):
             logger.info("SDK tool call: %s", block.name)
             logger.debug(
                 "SDK tool input [%s]: %s",
@@ -303,14 +346,20 @@ async def query(
     options: QueryOptions | None = None,
     system: str | None = None,
 ) -> QueryResult:
-    """Run a claude_agent_sdk query and return the final result."""
+    """Run a claude_agent_sdk query and return the final result.
+
+    Every session runs under :data:`_SESSION_LIMITS`.  A call to any other
+    tool, even one the CLI refused, raises :class:`DisallowedToolError`.
+    """
     sdk_kwargs: dict[str, Any] = {"prompt": prompt}
-    sdk_opts: dict[str, Any] = {}
+    sdk_opts: dict[str, Any] = dict(_SESSION_LIMITS)
+    stats = RunStats()
+    expected_tools = set(READ_ONLY_TOOLS)
     if system is not None:
         sdk_opts["system_prompt"] = system
     if options is not None:
-        if options.allowed_tools is not None:
-            sdk_opts["allowed_tools"] = options.allowed_tools
+        if options.stats is not None:
+            stats = options.stats
         if options.cwd is not None:
             sdk_opts["cwd"] = options.cwd
         if options.max_turns is not None:
@@ -321,6 +370,7 @@ async def query(
             sdk_opts["effort"] = options.effort
         if options.output_format is not None:
             sdk_opts["output_format"] = options.output_format
+            expected_tools.add(_STRUCTURED_OUTPUT_TOOL)
         if options.max_budget_usd is not None:
             sdk_opts["max_budget_usd"] = options.max_budget_usd
 
@@ -349,18 +399,35 @@ async def query(
             except asyncio.CancelledError:
                 logger.warning("Retry sleep interrupted by stale cancel scope, continuing")
 
+        stats.sessions += 1
+        last: ResultMessage | None = None
         try:
-            last: ResultMessage | None = None
             tool_calls: list[ToolCall] = []
             tool_call_by_id: dict[str, ToolCall] = {}
             usage = QueryUsage()
             rate_limits: list[str] = []
 
-            async for message in _query(**sdk_kwargs):
+            messages: Any = _query(**sdk_kwargs)
+            async for message in messages:
                 if isinstance(message, AssistantMessage):
+                    seen = len(tool_calls)
                     _process_content_blocks(
                         message.content, tool_calls, tool_call_by_id,
                     )
+                    names = [call.name for call in tool_calls[seen:]]
+                    stats.tool_counts.update(names)
+                    unexpected = sorted(set(names) - expected_tools)
+                    if unexpected:
+                        logger.error(
+                            "Session called a tool it was not given: %s",
+                            ", ".join(unexpected),
+                        )
+                        # Stops the CLI now, not when the generator is collected.
+                        with contextlib.suppress(Exception):
+                            await messages.aclose()
+                        raise DisallowedToolError(
+                            f"session called a tool it was not given: {', '.join(unexpected)}",
+                        )
                 elif isinstance(message, UserMessage):
                     if isinstance(message.content, list):
                         _process_content_blocks(
@@ -430,6 +497,8 @@ async def query(
                 rate_limit_events=rate_limits,
                 structured_output=last.structured_output,
             )
+        except DisallowedToolError:
+            raise
         except Exception as exc:
             last_exc = exc
             if stderr_lines:
@@ -447,3 +516,6 @@ async def query(
             if not _is_transient(exc) or attempt == _MAX_RETRIES:
                 raise
             attempt += 1
+        finally:
+            if last is not None and last.total_cost_usd is not None:
+                stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd
