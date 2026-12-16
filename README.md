@@ -92,9 +92,14 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 
 ## Security model
 
-- **The model can only read.** The review query allows only the `Read`, `Glob`
-  and `Grep` tools; no shell, edit or network tool is allowed, and the model
-  never calls GitHub itself: fetching the PR, posting comments and opening issues are
+- **What the model can do.** The review query pre-approves only the `Read`,
+  `Glob` and `Grep` tools. Earlier versions of this README said no shell or
+  network tool was allowed. That was wrong: other tools aren't removed, so
+  Claude can also run shell commands that Claude Code treats as read-only, such
+  as `git log` and `ls`, and the maintainer's logs show one web page fetched.
+  Commands that need approval are refused, because nobody is there to approve
+  them. For now, use the action on repositories and contributors you trust.
+  Fetching the PR, posting comments and opening issues are
   done by the tool's own Python code through the `gh` CLI.
 - **Credentials stay in the environment.** The action passes your Anthropic
   credential and the GitHub token to the reviewer only as environment variables
