@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.4...v0.2.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* CLAUDE.md and Claude Code settings files are no longer loaded; the action ignores answerable.toml in the checkout, so use its inputs instead; a tool call outside Read, Glob and Grep, an answer that is unusable twice, and a diff that cannot be fetched (including one GitHub says is too large) now fail the run; claude-agent-sdk 0.2.158 or later is required.
+
+### Features
+
+* limit every Claude session to Read, Glob and Grep, and stop a pull request's own Claude Code hooks and MCP servers running in the review job, which holds the credentials; upgrade from 0.1.4 or earlier ([c00a430](https://github.com/thomas-sodon/answerable-ai-review/commit/c00a4309e3056ea5d09574cf17e029983f758335))
+
+
+### Documentation
+
+* correct what tools the reviewer can use ([#22](https://github.com/thomas-sodon/answerable-ai-review/issues/22)) ([44397ee](https://github.com/thomas-sodon/answerable-ai-review/commit/44397ee0942d0725a954379c00c7c7cc1da664f5))
+
 ## [0.1.4](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.3...v0.1.4) (2026-12-15)
 
 
