@@ -64,6 +64,7 @@ def _graphql_thread_node(
             "databaseId": comment_id + 1 + i,
             "path": path,
             "body": reply,
+            "authorAssociation": "MEMBER",
         })
     return {
         "id": thread_id,
@@ -414,8 +415,8 @@ class TestHandleDisagreements:
         host.reply_to_review_comment.assert_not_called()
 
     def test_skips_outdated_disputed_thread(self) -> None:
-        """Outdated threads (commented code has changed) must not be escalated
-        — escalation would contradict the ``skip outdated`` invariant."""
+        """Outdated threads (commented code has changed) are not escalated:
+        the code the dispute was about is gone."""
         host = MagicMock()
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(

@@ -55,7 +55,11 @@ def _node(
             "author": {"login": "github-actions"}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
-        "comments": {"nodes": [root, *({"body": r} for r in replies)]},
+        "resolvedBy": {"__typename": "User", "login": "alice"} if resolved else None,
+        "comments": {"nodes": [root, *(
+            {"body": r, "authorAssociation": "MEMBER", "author": {"__typename": "User", "login": "alice"}}
+            for r in replies
+        )]},
     }
 
 
@@ -544,12 +548,16 @@ def test_resolves_alongside_new_findings() -> None:
 @pytest.mark.parametrize(("node", "unreplied"), [
     (_node(resolved=True, replies=(AUTO,)), False),  # resolved: answered
     (_node(replies=(AUTO,)), True),  # someone reopened it without a word
-    (_node(replies=(AUTO, "It is still broken because ...")), False),
+    (_node(replies=(AUTO, "It is still broken because ...")), True),  # says why, answers nothing
+    (_node(replies=(AUTO, "Tracked in #12")), False),
 ])
 def test_gate_does_not_count_the_auto_resolve_reply(
     node: dict[str, Any], unreplied: bool,
 ) -> None:
-    assert PRReviewer._is_unreplied_ai_thread(_thread(node)) is unreplied
+    host = MagicMock()
+    host.get_permission.return_value = "write"
+    reason = PRReviewer("owner/repo", code_host=host)._unanswered_reason(_thread(node))
+    assert (reason is not None) is unreplied
 
 
 # ------------------------------------------------------------------

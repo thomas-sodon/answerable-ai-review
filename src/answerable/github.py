@@ -11,6 +11,7 @@ import logging
 import subprocess
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
 
 logger = logging.getLogger("answerable")
 
@@ -39,7 +40,8 @@ def _thread_permission_hint(text: str) -> str:
 
 _PAGE_INFO = "pageInfo{hasNextPage endCursor}"
 _THREAD_COMMENTS = (
-    f"{_PAGE_INFO} nodes{{databaseId path body line originalLine author{{login}}}}"
+    f"{_PAGE_INFO} nodes{{databaseId path body line originalLine "
+    "authorAssociation author{__typename login}}"
 )
 
 
@@ -80,6 +82,10 @@ class CodeHost(Protocol):
     def get_pr_review_bodies(self, pr_number: int) -> list[str]: ...
 
     def get_pr_comment_bodies(self, pr_number: int) -> list[str]: ...
+
+    def get_pr_comments(self, pr_number: int) -> list[dict[str, Any]]: ...
+
+    def get_permission(self, login: str) -> str: ...
 
     def check_connectivity(self, pr_number: int) -> None: ...
 
@@ -331,7 +337,7 @@ class GitHubClient:
             "repository(owner:$owner,name:$repo){"
             "pullRequest(number:$pr){"
             f"reviewThreads(first:100,after:$after){{{_PAGE_INFO} nodes{{"
-            "id isResolved isOutdated "
+            "id isResolved isOutdated resolvedBy{__typename login} "
             f"comments(first:100){{{_THREAD_COMMENTS}}}"
             "}}"
             "}}}",
@@ -374,7 +380,7 @@ class GitHubClient:
     def get_pr_comment_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's issue comments, oldest first.
 
-        Used to locate the roll-up overflow acknowledgement comment.
+        Used to show the dedupe session what was already said.
         """
         comments = self._view_pr(pr_number, "comments").get("comments") or []
         return [
@@ -382,6 +388,58 @@ class GitHubClient:
             for comment in comments
             if isinstance(comment, dict)
         ]
+
+    def get_pr_comments(self, pr_number: int) -> list[dict[str, Any]]:
+        """Return every issue comment of the PR, oldest first, with its author.
+
+        Each has a ``body`` and an ``author`` (``__typename`` and ``login``, or
+        null for a deleted account); ``gh pr view`` doesn't say which authors
+        are bots.  The reply-coverage gate reads the overflow acknowledgements
+        in them.
+        """
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError(
+                f"Could not read PR comments: repo must be owner/repo, not {self._repo!r}",
+            )
+        owner, repo = parts
+        return self._graphql_pages(
+            "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
+            "repository(owner:$owner,name:$repo){"
+            "pullRequest(number:$pr){"
+            f"comments(first:100,after:$after){{{_PAGE_INFO} nodes{{"
+            "body author{__typename login}"
+            "}}}}}",
+            ["-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"pr={pr_number}"],
+            ("repository", "pullRequest", "comments"),
+            f"Could not read all comments for PR #{pr_number}",
+        )
+
+    def get_permission(self, login: str) -> str:
+        """Return *login*'s permission on the repository.
+
+        One of ``admin``, ``write``, ``read`` and ``none``, counting every grant
+        (repository, team, organisation).  GitHub reports the base role, so
+        ``maintain`` is ``write`` and ``triage`` is ``read``.  A login that is no
+        user's has ``none``; any other failure raises.
+        """
+        if not self._repo:
+            raise GitHubError("Cannot read a permission: no repo configured")
+        try:
+            result = self._run([
+                "gh", "api",
+                f"repos/{self._repo}/collaborators/{quote(login, safe='')}/permission",
+                "--jq", ".permission",
+            ])
+        except GitHubError as exc:
+            if "is not a user" in str(exc):
+                return "none"
+            raise GitHubError(
+                f"Could not read @{login}'s permission on this repository, so their "
+                "reply can't be counted. The token needs metadata: read, which "
+                f"github.token has by default.\n{exc}"
+            ) from exc
+        return result.stdout.strip()
 
     # -- Best-effort methods ------------------------------------------------
 

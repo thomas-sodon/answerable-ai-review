@@ -39,10 +39,12 @@ was not given and an answer from Claude that is unusable twice in a row.
 With ``--require-comment-replies`` the diff review and posting are skipped
 entirely: the run becomes a read-only audit that makes no model call and exits
 1 if any of the reviewer's own findings (inline thread or overflow) still lack
-a reply. A gh/GraphQL outage during the audit fails the gate closed (exit 1)
-rather than being mistaken for "all comments replied" — the audit probes
-connectivity first. Today any reply counts as an answer, and so does resolving
-the thread or changing the line it is on.
+an answer. A thread is answered when someone with write access to the
+repository resolved it or replied "fixed in <commit>", "disputed: <reason>" or
+"tracked in #<issue>"; an overflow finding needs the same words in a PR comment.
+Bots' replies count only if named in ``--trusted-bots``. A gh/GraphQL outage
+during the audit, or a permission that can't be read, fails the gate closed
+(exit 1) rather than being mistaken for "everything answered".
 
 Files the size limits left out or cut short are named in the log, in a posted
 review and, under GitHub Actions, in an annotation and the job summary.
@@ -71,11 +73,13 @@ from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
+    ACK_NO_WRITE,
     ACK_NOT_FIRST,
     ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     PRReviewer,
+    UnrepliedComments,
     _extract_thread_title,
 )
 from answerable.shard import Unreviewed, unreviewed_note
@@ -87,13 +91,18 @@ from answerable.shard import Unreviewed, unreviewed_note
 _OVERFLOW_ANSWER_HELP = (
     "To answer an overflow finding, add a PR comment (a conversation comment, "
     f"not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
-    "finding's of-<hash> handle and a verdict: a fix in plain words (fixed in "
-    "<commit>, fixed by #<PR>) or one of these verdict phrases: "
+    "finding's of-<hash> handle and a verdict: fixed in <commit>, fixed by #<PR>, "
+    "disputed: <reason>, tracked in #<issue>, or one of these verdict phrases: "
     + " | ".join(_ALL_COMMENT_TERMINAL_MARKERS)
     + " Example line: of-1a2b3c4d - Fixed in abc1234. One finding "
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
+    ACK_NO_WRITE: (
+        "an acknowledgement comment answers this handle, but its author doesn't "
+        "have write access to this repository, or is a bot not listed in "
+        "trusted-bots, so it was not counted"
+    ),
     ACK_PASTED_FINDING: (
         "an acknowledgement comment lists this handle on a line copied from the "
         "review, which reads as the finding itself, so nothing on that line "
@@ -108,8 +117,8 @@ _OVERFLOW_ACK_NOTES = {
     ),
     ACK_WITHOUT_VERDICT: (
         "an acknowledgement comment lists this handle, but on a line with no "
-        "verdict (neither a fix in plain words nor one of the verdict phrases), "
-        "so it was not counted"
+        "verdict (no fix, dispute with a reason, issue or verdict phrase), so it "
+        "was not counted"
     ),
     ACK_NOT_FIRST: (
         "an acknowledgement comment lists this handle after another one on the "
@@ -125,6 +134,15 @@ _OVERFLOW_ACK_NOTES = {
         f"{_OVERFLOW_ACK_SENTINEL} marker, so it was not read as an acknowledgement"
     ),
 }
+
+# What the gate says about a thread it counts as unanswered, after the reason.
+_INLINE_ANSWER_HELP = (
+    "Resolve the thread, or post a new reply that starts with one of: "
+    "fixed in <commit>, disputed: <reason>, tracked in #<issue>."
+)
+
+# GitHub shows about ten error annotations per step and drops the rest.
+_MAX_ANNOTATIONS = 10
 
 # ---------------------------------------------------------------------------
 # Config defaults — optionally loaded from a TOML [review] section and/or
@@ -193,6 +211,49 @@ def _annotate(level: str, message: str) -> None:
     data = message.encode("ascii", "backslashreplace").decode("ascii")
     data = data.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     print(f"::{level} title=Answerable::{data}", flush=True)
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Return *text*, which the pull request may have chosen, safe for a log line.
+
+    One line of at most *limit* printable characters, without the ``##[`` that
+    the Actions runner reads as a workflow command anywhere in a line.
+    """
+    text = " ".join(text.split()).replace("##[", "##?")
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
+def _report_unanswered(report: UnrepliedComments, log: logging.Logger) -> None:
+    """Say, for each unanswered finding, why, and which words would answer it."""
+    messages: list[str] = []
+    for thread in report.inline:
+        title = _one_line(_extract_thread_title(thread.body or "") or "(untitled)", 120)
+        where = _one_line(f"{thread.path}:{thread.line}" if thread.line else thread.path, 200)
+        why = report.inline_notes.get(thread.thread_id, "")
+        messages.append(f'Unanswered: {where} "{title}". {why} {_INLINE_ANSWER_HELP}')
+    for finding in report.overflow:
+        title = _one_line(finding.title, 120)
+        where = _one_line(f"{finding.file}:{finding.line}", 200)
+        note = _OVERFLOW_ACK_NOTES.get(
+            report.overflow_notes.get(finding.fingerprint, ""),
+            "No PR comment acknowledges this handle",
+        )
+        messages.append(f'Unanswered: {finding.fingerprint} {where} "{title}": {note}.')
+    for message in messages:
+        log.error("%s", message)
+
+    room = _MAX_ANNOTATIONS
+    if report.overflow:
+        # An overflow finding has no thread, so nothing on the PR shows what an
+        # answer looks like.
+        log.error("%s", _OVERFLOW_ANSWER_HELP)
+        _annotate("error", _OVERFLOW_ANSWER_HELP)
+        room -= 1
+    shown = messages if len(messages) <= room else messages[: room - 1]
+    for message in shown:
+        _annotate("error", message)
+    if len(messages) > len(shown):
+        _annotate("error", f"{len(messages) - len(shown)} more unanswered finding(s): see the log.")
 
 
 def _report_unreviewed(unreviewed: Unreviewed, log: logging.Logger) -> None:
@@ -310,7 +371,14 @@ def main() -> None:
         )),
         help=(
             "Check-only: skip the diff review and exit 1 if any of the "
-            "reviewer's own findings (inline or overflow) lack a reply"
+            "reviewer's own findings (inline or overflow) lack an answer"
+        ),
+    )
+    parser.add_argument(
+        "--trusted-bots", metavar="LOGINS", default="",
+        help=(
+            "Comma-separated bot logins whose answers count, such as "
+            "my-app[bot] (default: none; only people with write access)"
         ),
     )
     parser.add_argument(
@@ -368,6 +436,7 @@ def main() -> None:
         verify_findings=not args.skip_verification,
         dedupe_findings=not args.skip_dedupe,
         resolve_fixed=not args.skip_resolve_fixed,
+        trusted_bots=args.trusted_bots,
     )
 
     # _run fills in the failure reason and the counts as it goes.
@@ -447,37 +516,21 @@ def _run(
         except Exception as exc:
             record["failure_reason"] = type(exc).__name__
             log.exception("Reply-coverage check failed")
+            why = (str(exc) or repr(exc)).splitlines()[0]
+            _annotate("error", f"Reply-coverage check failed: {why}")
             sys.exit(1)  # infrastructure failure — surface in CI
 
-        for thread in report.inline:
-            title = _extract_thread_title(thread.body or "") or "(untitled)"
-            log.error("Unreplied inline comment: %s — %s", thread.path, title)
-        for finding in report.overflow:
-            log.error(
-                "Unreplied overflow comment: %s %s:%d",
-                finding.fingerprint, finding.file, finding.line,
-            )
-            note = _OVERFLOW_ACK_NOTES.get(
-                report.overflow_notes.get(finding.fingerprint, ""),
-            )
-            if note:
-                log.error("  %s: %s", finding.fingerprint, note)
-        if report.overflow:
-            # An overflow finding has no thread, so nothing on the PR shows
-            # what an answer looks like or why one was not counted.
-            log.error("%s", _OVERFLOW_ANSWER_HELP)
-            _annotate("error", _OVERFLOW_ANSWER_HELP)
-
-        unreplied = len(report.inline) + len(report.overflow)
-        record["findings"] = unreplied
-        if unreplied:
+        _report_unanswered(report, log)
+        unanswered = len(report.inline) + len(report.overflow)
+        record["findings"] = unanswered
+        if unanswered:
             record["failure_reason"] = "unanswered_findings"
             log.error(
-                "Failing review: %d unreplied comment(s) on PR #%d",
-                unreplied, args.pr,
+                "Failing check: %d unanswered finding(s) on PR #%d",
+                unanswered, args.pr,
             )
             sys.exit(1)
-        log.info("No unreplied comments on PR #%d", args.pr)
+        log.info("No unanswered findings on PR #%d", args.pr)
         sys.exit(0)
 
     try:

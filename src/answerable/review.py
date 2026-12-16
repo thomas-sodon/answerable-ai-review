@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from answerable.github import GitHubClient, GitHubError
@@ -56,6 +56,15 @@ _ISSUE_TITLE_PREFIX = "AI Review:"
 # Most open issues with that label read per run.  ``gh issue list`` stops at 30
 # unless told otherwise.
 _ISSUE_LIMIT = 1_000
+
+# Repository permissions that let someone answer a finding.  GitHub reports the
+# base role, so "maintain" and custom roles built on write read as "write".
+_WRITE_PERMISSIONS = frozenset({"admin", "write"})
+
+# Who may link an issue on a thread, which stops a bug there from reopening it.
+# The association is no proof of write access, but a wrong "no" only reopens a
+# bug, so it isn't worth a permission lookup.
+_LINKING_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Matches GitHub issue references: full URLs or #NNN shorthand.
 _ISSUE_LINK_RE = re.compile(
@@ -170,9 +179,8 @@ _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 # (:data:`_ANSWER_PREFIX_RE`) and the fix comes right after it, past at most one
 # bracketed aside and one separator (:data:`_ANSWER_START_RE`).  It must name
 # what fixed it, a commit (with at least one digit) or a #PR, so a bare "fixed"
-# is not one.  Only fixes: a decline in plain words ("won't fix", "not a bug")
-# reads too much like the prose around it, so it still takes one of the tool's
-# phrases ("Could not prove this defect", "Declined with ...").
+# is not one.  Only fixes: a dispute or an issue takes the words it takes on a
+# thread (:data:`_DISPUTED_RE`, :data:`_TRACKED_RE`).
 _PLAIN_VERDICT_RE = re.compile(
     # Words may be split by emphasis ("**Fixed** in"), and the reference may be
     # code or a link ("`8c7464d`", "[8c7464d](https://...)", "[#42](...)").
@@ -297,10 +305,9 @@ _CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
 _REFERENCE_TAIL_RE = re.compile(r"[`*_]*(?:\](?:\([^)\s]*\))?)?[`*_]*")
 
 
-def _plain_fix_after(line: str) -> str | None:
-    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
-    starts the answer to *line*'s first handle, past the fix's reference; None
-    when the line holds no such fix.  Plain words on a quoted line or on a
+def _answer_after_handle(line: str) -> str | None:
+    """The text where the answer to *line*'s first handle starts; None when the
+    line doesn't open with a handle.  Plain words on a quoted line or on a
     pasted finding line are the finding being discussed, not an answer."""
     text = line.strip()
     if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
@@ -310,12 +317,24 @@ def _plain_fix_after(line: str) -> str | None:
         return None
     rest = text[handle.end():]
     start = _ANSWER_START_RE.match(rest)
-    verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
-    if verdict is None:
-        return None
-    after = rest[verdict.end():]
+    return rest[start.end():] if start else rest
+
+
+def _past_reference(after: str) -> str:
+    """Return *after* without the rest of the reference it starts in."""
     tail = _REFERENCE_TAIL_RE.match(after)
     return after[tail.end():] if tail else after
+
+
+def _plain_fix_after(line: str) -> str | None:
+    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
+    starts the answer to *line*'s first handle, past the fix's reference; None
+    when the line holds no such fix."""
+    answer = _answer_after_handle(line)
+    verdict = _PLAIN_VERDICT_RE.match(answer) if answer is not None else None
+    if answer is None or verdict is None:
+        return None
+    return _past_reference(answer[verdict.end():])
 
 
 def _fix_has_landed(after: str) -> bool:
@@ -344,12 +363,168 @@ def _fix_has_landed(after: str) -> bool:
 
 def _has_verdict(line: str) -> bool:
     """Whether *line* answers a finding: a remediation tool's verdict phrase, or
-    a fix in plain words that starts the answer to the line's first handle
-    (:func:`_plain_fix_after`) and has landed (:func:`_fix_has_landed`)."""
+    plain words that start the answer to the line's first handle.  Those are a
+    fix (:func:`_plain_fix_after`) that has landed (:func:`_fix_has_landed`), or
+    a dispute or an issue in the same words as on a thread
+    (:func:`_disputes`, :func:`_tracks`)."""
     if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
         return True
     after = _plain_fix_after(line)
-    return after is not None and _fix_has_landed(after)
+    if after is not None:
+        return _fix_has_landed(after)
+    answer = _answer_after_handle(line)
+    return answer is not None and (_disputes(answer) or _tracks(answer))
+
+
+# ----------------------------------------------------------------------
+# Answers on a review thread
+# ----------------------------------------------------------------------
+
+# How a reply on a thread states an answer.  A small fixed grammar, listed in
+# docs/REFERENCE.md, not a reading of the prose: an answer starts a line, after
+# an optional list marker and emphasis, so "not fixed", "I'll get this fixed in
+# the next push" and "is this tracked in #12?" hold none.
+# Anyone can post a long reply, so each run of markup is possessive ("*+"): two
+# parts that could share a run would be tried at every split of it.
+_REPLY_START = r"(?:[-*+\u2022]\s+)?[*_]*+"
+
+# "fixed in 1a2b3c4", "Fixed locally in `1a2b3c4`", "Confirmed, and fixed by
+# #42", "fixed in the latest push"; or "fixed" by itself or before punctuation.
+# A commit holds at least one digit, so that no English word is one.
+_REPLY_FIXED_RE = re.compile(
+    _REPLY_START
+    + r"(?:(?:confirmed|valid|verified|agreed|right)(?:\s*[,.:;]\s*|\s+)(?:and\s+)?)?"
+    r"(?:(?:fixed|addressed|applied|resolved)(?:\s+(?:automatically|locally))?[*_]*\s+[*_]*(?:in|by|with)\s+"
+    r"(?:(?:(?:commit|pr|pull\s+request)\s+)?[`\[*_]*"
+    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b|https?://\S+)"
+    r"|the\s+latest\s+(?:push|commit)\b)"
+    r"|fixed[*_]*(?=\s*(?:[.,:;!\u2014\u2013]|--?\s|$)))",
+    re.IGNORECASE,
+)
+
+# "disputed: the caller holds the lock", "Not a bug - callers pass a list".
+# What follows is the reason.
+_DISPUTED_RE = re.compile(
+    _REPLY_START
+    + r"(?:disputed|not\s+a\s+(?:bug|defect)|false\s+positive)[*_]*\s*(?::|\u2014|\u2013|--?(?=\s))[*_]*\s*",
+    re.IGNORECASE,
+)
+_MIN_REASON_WORDS = 2
+
+# "tracked in #12", "Tracked: owner/repo#12", "tracked in issue PROJ-12", a URL.
+_TRACKED_RE = re.compile(
+    _REPLY_START
+    + r"tracked(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:issue\s+)?[`\[<*_]*+"
+    r"(?:(?:[\w.-]+/[\w.-]+)?#\d+\b|https?://[^\s>)]+|(?-i:[A-Z][A-Z0-9]+-\d+)\b)",
+    re.IGNORECASE,
+)
+
+# Takes an earlier answer back.
+_REOPENED_RE = re.compile(_REPLY_START + r"reopened\b", re.IGNORECASE)
+
+# A line that starts like an answer without being one, so that the gate can say
+# what is missing.
+_ALMOST_FIXED_RE = re.compile(
+    _REPLY_START
+    + r"(?:(?:confirmed|valid|verified|agreed|right)(?:\s*[,.:;]\s*|\s+)(?:and\s+)?)?"
+    r"(?:fixed|addressed|applied|resolved)\b",
+    re.IGNORECASE,
+)
+_ALMOST_DISPUTED_RE = re.compile(
+    _REPLY_START + r"(?:disputed|not\s+a\s+(?:bug|defect)|false\s+positive)\b", re.IGNORECASE,
+)
+_ALMOST_TRACKED_RE = re.compile(_REPLY_START + r"tracked\b", re.IGNORECASE)
+
+# A code fence: its marker, at most three spaces in.  Backticks later on the
+# line make it inline code.
+_FENCE_RE = re.compile(r" {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$")
+
+# What a reply says, as :func:`_read_reply` returns it.
+REPLY_ANSWERS = "answers"
+REPLY_REOPENS = "reopens"
+REPLY_UNFINISHED = "unfinished"  # a fix that reads as a plan or a question, or names nothing
+REPLY_NO_REASON = "no-reason"  # disputed without a reason
+REPLY_NO_ISSUE = "no-issue"  # tracked, but no issue named
+REPLY_NO_ANSWER = "no-answer"
+
+
+def _prose_lines(body: str) -> list[str]:
+    """Return *body*'s non-blank lines, stripped, without code blocks and quotes."""
+    lines: list[str] = []
+    fence = ""
+    for line in body.splitlines():
+        match = _FENCE_RE.match(line)
+        marker = (match.group(1) or match.group(2)) if match else ""
+        if fence:
+            if marker.startswith(fence):
+                fence = ""
+        elif marker:
+            fence = marker
+        elif (text := line.strip()) and not text.startswith(">"):
+            lines.append(text)
+    return lines
+
+
+def _fixes(text: str) -> bool:
+    """Whether *text* starts with a fix that is neither planned, asked about nor
+    taken back.
+
+    Only the clause that holds the fix is read for that, up to its first
+    :data:`_CLAUSE_END_RE`.  Unlike :func:`_fix_has_landed`, which reads a
+    roll-up line to its end: on a thread most fixes are followed by an
+    explanation, which often holds a "not" or a "never".
+    """
+    match = _REPLY_FIXED_RE.match(text)
+    if match is None:
+        return False
+    clause = _CLAUSE_END_RE.split(_past_reference(text[match.end():]), maxsplit=1)[0]
+    return not (
+        _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(clause)
+    )
+
+
+def _disputes(text: str, following: str = "") -> bool:
+    """Whether *text* starts with a dispute and its reason, which may run on
+    into, or stand on, the *following* line."""
+    match = _DISPUTED_RE.match(text)
+    return match is not None and (
+        len(re.findall(r"\w+", f"{text[match.end():]} {following}")) >= _MIN_REASON_WORDS
+    )
+
+
+def _tracks(text: str) -> bool:
+    """Whether *text* starts by naming the issue that tracks the finding, other
+    than in a question."""
+    match = _TRACKED_RE.match(text)
+    return match is not None and "?" not in re.split(r"\.(?:\s|$)", text[match.end():], maxsplit=1)[0]
+
+
+def _read_reply(body: str) -> str:
+    """Return what a thread reply says, as one of the ``REPLY_*`` values.
+
+    Any line may hold the answer.  "Reopened" wins over an answer in the same
+    reply, and the first near miss is the one reported.
+    """
+    lines = _prose_lines(body)
+    if any(_REOPENED_RE.match(line) for line in lines):
+        return REPLY_REOPENS
+    near_miss = REPLY_NO_ANSWER
+    for line, following in zip(lines, [*lines[1:], ""], strict=False):
+        start = line[match.end():] if (match := re.match(_REPLY_START, line)) else line
+        if (
+            # "Tracked in #" alone names no issue; _tracks reads the number.
+            any(start.startswith(m) for m in _ALL_COMMENT_TERMINAL_MARKERS if not m.endswith("#"))
+            or _fixes(line) or _disputes(line, following) or _tracks(line)
+        ):
+            return REPLY_ANSWERS
+        if near_miss == REPLY_NO_ANSWER:
+            if _ALMOST_FIXED_RE.match(line):
+                near_miss = REPLY_UNFINISHED
+            elif _ALMOST_DISPUTED_RE.match(line):
+                near_miss = REPLY_NO_REASON
+            elif _ALMOST_TRACKED_RE.match(line):
+                near_miss = REPLY_NO_ISSUE
+    return near_miss
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,
@@ -360,10 +535,19 @@ def _has_verdict(line: str) -> bool:
 # phrase ("... says it is Tracked in #12 ...") would count as answered.
 _OVERFLOW_ANSWER_HINT = (
     "*These findings have no thread to reply on. To answer one, add a PR "
-    "comment that lists its `of-…` handle with a verdict phrase, in the form "
+    "comment that lists its `of-…` handle with `fixed in <commit>`, "
+    "`disputed: <reason>` or `tracked in #<issue>`, in the form "
     "[the reference describes](https://github.com/thomas-sodon/answerable-ai-review"
     "/blob/main/docs/REFERENCE.md#what-counts-as-answered). A failing reply-coverage check "
     "prints the same instructions.*"
+)
+
+# In the footer of every review: how to answer the findings that do have a
+# thread.  The forms are the ones :func:`_read_reply` reads.
+_INLINE_ANSWER_HINT = (
+    "To answer an inline finding, resolve its thread or reply on it with a line "
+    "that starts with `fixed in <commit>`, `disputed: <reason>` or "
+    "`tracked in #<issue>`."
 )
 
 # Why an acknowledgement someone wrote for an overflow finding was not counted
@@ -376,6 +560,7 @@ ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are re
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
 ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
 ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
+ACK_NO_WRITE = "no-write"  # a valid acknowledgement by someone who can't answer
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -630,6 +815,30 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     return acked
 
 
+def _drop_acked(findings: list[OverflowFinding], acked: set[str]) -> list[OverflowFinding]:
+    """Return the *findings* that no handle in *acked* answers.
+
+    A finding's own site handle always counts.  Its other handles
+    (:func:`_acking_handles`) count only if no other finding has them: anyone
+    can submit a review, so a block could list an open finding under a handle
+    that was acknowledged for something else.  For the same reason what is
+    returned carries the site handle, the one that will count.
+    """
+    owners: dict[str, set[str]] = {}
+    for finding in findings:
+        key = _overflow_merge_key(finding)
+        for handle in (key, finding.fingerprint):
+            owners.setdefault(handle, set()).add(key)
+
+    def is_acked(finding: OverflowFinding) -> bool:
+        key = _overflow_merge_key(finding)
+        return key in acked or any(
+            owners.get(handle, {key}) == {key} for handle in _acking_handles(finding) & acked
+        )
+
+    return [replace(f, fingerprint=_overflow_merge_key(f)) for f in findings if not is_acked(f)]
+
+
 def _parse_overflow_ack_listed(bodies: list[str]) -> set[str]:
     """Return every ``of-<hash>`` handle a roll-up body keys a line to.
 
@@ -867,12 +1076,14 @@ class ReviewThread:
     comment_id: int      # REST numeric ID for in_reply_to
     path: str            # File path
     body: str            # Root comment body text
-    all_bodies: str      # Concatenated text of all comments in the thread
+    all_bodies: str      # Text an issue link counts in: the root, and replies not by outsiders
     reply_bodies: list[str] = field(default_factory=list)  # Individual reply bodies (excludes root)
+    reply_authors: list[str] = field(default_factory=list)  # Login per reply; a bot's ends in "[bot]", "" if unknown
     is_resolved: bool = False
     is_outdated: bool = False  # True when the commented code has changed
     line: int | None = None  # Root comment's line (current, else original)
     author: str = ""         # Root comment author's login ("" when unknown)
+    resolved_by: str = ""    # Login of whoever resolved it; a bot's ends in "[bot]"
 
 
 @dataclass
@@ -890,15 +1101,16 @@ class PostReviewResult:
 
 @dataclass
 class UnrepliedComments:
-    """The reviewer's own findings still lacking a reply.
+    """The reviewer's own findings still lacking an answer.
 
-    Produced by :meth:`PRReviewer.find_unreplied_comments`.  ``inline`` holds open
-    AI review threads (root matches :data:`_AI_FINDING_RE`, neither resolved nor
-    outdated, no reply, or last reply is the reviewer's own); ``overflow`` holds overflow findings whose ``of-<hash>``
-    fingerprint is absent from the acknowledgement roll-up.  Both lists empty
-    means every posted finding has been answered.  ``overflow_notes`` explains,
-    for the overflow findings someone did try to acknowledge, why the attempt
-    did not count; it never changes which findings are reported.
+    Produced by :meth:`PRReviewer.find_unreplied_comments`.  ``inline`` holds
+    the threads nobody answered and ``inline_notes`` says why, by thread ID
+    (:meth:`PRReviewer._unanswered_reason`).  ``overflow`` holds the overflow
+    findings whose ``of-<hash>`` fingerprint is absent from the acknowledgement
+    roll-up.  Both lists empty means every posted finding has been answered.
+    ``overflow_notes`` explains, for the overflow findings someone did try to
+    acknowledge, why the attempt did not count; it never changes which findings
+    are reported.
     """
 
     inline: list[ReviewThread] = field(default_factory=list)
@@ -907,6 +1119,7 @@ class UnrepliedComments:
     # overflow finding was not counted (one of the ``ACK_*`` reasons).  Absent
     # for a finding nobody tried to acknowledge.
     overflow_notes: dict[str, str] = field(default_factory=dict)
+    inline_notes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -968,6 +1181,20 @@ def _answer_problem(data: Any, key: str) -> str | None:
     return None
 
 
+def _author_login(author: Any) -> str:
+    """Return the login of a GraphQL *author*, or ``""`` for a deleted account.
+
+    A bot's gets the ``[bot]`` suffix that GraphQL leaves out, since a person
+    may have the same login without it.
+    """
+    if not isinstance(author, dict):
+        return ""
+    login = str(author.get("login") or "")
+    if login and author.get("__typename") == "Bot" and not login.endswith("[bot]"):
+        login += "[bot]"
+    return login
+
+
 def _safe_int(value: object, default: int = 0) -> int:
     """Convert *value* to ``int``, returning *default* on failure."""
     try:
@@ -991,8 +1218,14 @@ class PRReviewer:
         verify_findings: bool = True,
         dedupe_findings: bool = True,
         resolve_fixed: bool = True,
+        trusted_bots: str = "",
     ) -> None:
         self._repo = github_repo
+        self._trusted_bots = {
+            login.lower().removesuffix("[bot]")
+            for login in trusted_bots.replace(",", " ").split()
+        }
+        self._permissions: dict[str, str] = {}
         self.stats = RunStats()
         self._verify_findings = verify_findings
         self._dedupe_findings = dedupe_findings
@@ -1117,12 +1350,17 @@ class PRReviewer:
             if not comments:
                 continue
             root = comments[0]
-            all_bodies = "\n".join(c.get("body") or "" for c in comments)
             reply_bodies = [c.get("body") or "" for c in comments[1:]]
+            reply_authors = [_author_login(c.get("author")) for c in comments[1:]]
+            # Anyone can comment on a public repository, and an issue link keeps
+            # a bug from reopening the thread.
+            all_bodies = "\n".join([root.get("body") or "", *(
+                body for c, body, login in zip(comments[1:], reply_bodies, reply_authors, strict=True)
+                if login.endswith("[bot]") or c.get("authorAssociation") in _LINKING_ASSOCIATIONS
+            )])
             raw_line = root.get("line")
             if raw_line is None:
                 raw_line = root.get("originalLine")
-            author = root.get("author")
             threads.append(ReviewThread(
                 thread_id=node.get("id", ""),
                 comment_id=_safe_int(root.get("databaseId")),
@@ -1130,10 +1368,12 @@ class PRReviewer:
                 body=root.get("body") or "",
                 all_bodies=all_bodies,
                 reply_bodies=reply_bodies,
+                reply_authors=reply_authors,
                 is_resolved=bool(node.get("isResolved", False)),
                 is_outdated=bool(node.get("isOutdated", False)),
                 line=_safe_int(raw_line) if raw_line is not None else None,
-                author=str(author.get("login") or "") if isinstance(author, dict) else "",
+                author=_author_login(root.get("author")),
+                resolved_by=_author_login(node.get("resolvedBy")),
             ))
         return threads
 
@@ -1166,14 +1406,9 @@ class PRReviewer:
 
         An outdated thread's line is the one it was posted on, which may have
         moved since, so such a thread ranks after the others.  At one distance
-        an open thread ranks before a resolved one.  A thread that can't hold
-        the finding (:meth:`_should_repost`) never matches.
+        an open thread ranks before a resolved one.
         """
-        if (
-            thread.path != finding.file
-            or not cls._has_title_of(thread, finding.title)
-            or cls._should_repost(finding, thread)
-        ):
+        if thread.path != finding.file or not cls._has_title_of(thread, finding.title):
             return None
         distance = float("inf")
         if (thread.line or 0) > 0 and finding.line > 0:
@@ -1227,12 +1462,17 @@ class PRReviewer:
 
     @staticmethod
     def _thread_has_issue_link(thread: ReviewThread) -> bool:
-        """Return ``True`` if any comment in *thread* references a GitHub issue."""
-        return bool(_ISSUE_LINK_RE.search(thread.all_bodies or ""))
+        """Return ``True`` if *thread* links the issue that tracks its finding.
+
+        That is any GitHub issue reference, or a "tracked in" answer, which may
+        name an issue elsewhere (``PROJ-12``).
+        """
+        text = thread.all_bodies or ""
+        return bool(_ISSUE_LINK_RE.search(text)) or any(map(_tracks, _prose_lines(text)))
 
     @classmethod
-    def _persists_on_resolved(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
-        """Return ``True`` when *finding*, if *thread* raised it, was never fixed.
+    def _should_reopen(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` when *finding* re-raises *thread* and should reopen it.
 
         The thread must be resolved without an issue link (a linked issue
         already tracks it), and the finding must be a ``bug`` — nits and
@@ -1243,21 +1483,6 @@ class PRReviewer:
             and not cls._thread_has_issue_link(thread)
             and finding.severity == "bug"
         )
-
-    @classmethod
-    def _should_reopen(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
-        """Return ``True`` when *finding* re-raises *thread* and should reopen it."""
-        return cls._persists_on_resolved(finding, thread) and not thread.is_outdated
-
-    @classmethod
-    def _should_repost(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
-        """Return ``True`` when *finding* re-raises *thread* but needs a new comment.
-
-        The reply-coverage gate skips an outdated thread even when it is
-        reopened (:meth:`_is_unreplied_ai_thread`), so nothing would hold the
-        bug there.
-        """
-        return cls._persists_on_resolved(finding, thread) and thread.is_outdated
 
     def _reopen_thread(
         self,
@@ -1303,8 +1528,7 @@ class PRReviewer:
     ]:
         """Split *findings* into ``(new, skip, reopen)`` based on thread state.
 
-        * **new** — no matching thread, or only a resolved and outdated one
-          that can't hold a bug; post as new inline comment.
+        * **new** — no matching thread; post as new inline comment.
         * **skip** — matching thread is unresolved, or resolved with an issue link.
         * **reopen** — matching thread is resolved without an issue link and
           the finding is a bug (defect persists after a code-fix attempt);
@@ -1754,10 +1978,10 @@ class PRReviewer:
 
         A ``bug`` is dropped only when the item it repeats still carries the
         defect: an open thread, an issue-linked one, or one being reopened.
-        A bug repeating a review summary or conversation comment, or a resolved
-        thread that is outdated (:meth:`_should_repost`) — none of which can
-        gate the merge — stays in ``result.findings`` and goes on to posting,
-        where an existing thread or a tracking issue can still hold it back.
+        A bug repeating a review summary or conversation comment — which can
+        neither be reopened nor gate the merge — stays in ``result.findings``
+        and goes on to posting, where an existing thread or a tracking issue
+        can still hold it back.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -1836,13 +2060,11 @@ class PRReviewer:
                     existing=labels[existing_id], reason=reason,
                 ))
                 continue
-            if finding.severity == "bug" and (
-                thread is None or self._should_repost(finding, thread)
-            ):
-                # Nothing gates on a review summary, a conversation comment or
-                # an outdated thread, reopened or not, so dropping a verified
-                # bug that repeats one would let a still-present defect pass
-                # the run.  Post it instead.
+            if thread is None and finding.severity == "bug":
+                # A review summary or conversation comment can't be reopened
+                # and nothing gates on it, so dropping a verified bug that
+                # repeats one would let a still-present defect pass the run.
+                # Post it instead.
                 logger.info(
                     "Dedupe matched bug '%s' in %s:%d to %s, which cannot hold "
                     "it — posting it anyway: %s",
@@ -2204,6 +2426,7 @@ class PRReviewer:
                     )
                 continue
             thread.reply_bodies.append(reply_body)
+            thread.reply_authors.append("")
             thread.all_bodies = (
                 f"{thread.all_bodies}\n{reply_body}" if thread.all_bodies
                 else reply_body
@@ -2515,8 +2738,8 @@ class PRReviewer:
         if unreviewed and (note := unreviewed_note(unreviewed)):
             body_parts.append(f"\n\n{note}")
         body_parts.append(
-            "\n\n---\n*AI-generated review by Answerable — new findings "
-            "fail this check*"
+            f"\n\n---\n{_INLINE_ANSWER_HINT}\n\n*AI-generated review by "
+            "Answerable — new findings fail this check*"
         )
 
         return {
@@ -2676,6 +2899,7 @@ class PRReviewer:
             # Mirror the just-posted reply into the in-memory thread state, so
             # later steps see the issue link (#stale-issue-link guard).
             thread.reply_bodies.append(reply_body)
+            thread.reply_authors.append("")
             thread.all_bodies = (
                 f"{thread.all_bodies}\n{reply_body}" if thread.all_bodies
                 else reply_body
@@ -2706,11 +2930,11 @@ class PRReviewer:
         *persisting* (from :attr:`ReviewResult.persisting`) are bugs the dedupe
         session matched to resolved threads.  Each is re-checked against the
         freshly fetched threads — skipped if its thread is gone, no longer
-        resolved, or now issue-linked, filtered if an open issue tracks it,
-        posted as a new comment if its thread is outdated now — and otherwise
-        its thread gets a "defect persists" reply and is unresolved, exactly
-        like a ``reopen`` from :meth:`_categorize_by_thread_state`.  One reply
-        per thread.  A bug whose thread can't be reopened is posted too.
+        resolved, or now issue-linked, filtered if an open issue tracks it —
+        and otherwise its thread gets a "defect persists" reply and is
+        unresolved, exactly like a ``reopen`` from
+        :meth:`_categorize_by_thread_state`.  One reply per thread.  A bug
+        whose thread can't be reopened is posted as a new comment.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
         check found fixed; each still eligible is resolved with a reply saying
@@ -2768,11 +2992,10 @@ class PRReviewer:
         findings = self._filter_tracked_findings(findings)
         filtered = [f for f in post_disagreement if f not in findings]
 
-        persist_reopen, persist_skip, persist_filtered, persist_new = (
-            self._recheck_persisting(persisting or [], threads)
+        persist_reopen, persist_skip, persist_filtered = self._recheck_persisting(
+            persisting or [], threads,
         )
         filtered.extend(persist_filtered)
-        findings = [*findings, *persist_new]
 
         if not findings and not persist_reopen:
             logger.info(
@@ -2843,29 +3066,26 @@ class PRReviewer:
         list[tuple[ReviewFinding, ReviewThread]],
         list[ReviewFinding],
         list[ReviewFinding],
-        list[ReviewFinding],
     ]:
-        """Split *persisting* into ``(reopen, skip, filtered, new)`` against fresh state.
+        """Split *persisting* into ``(reopen, skip, filtered)`` against fresh state.
 
         The dedupe session saw the threads as they were during the review; by
         posting time a thread may have been unresolved, linked to an issue, or
         deleted.  Each entry is looked up again by thread ID in *threads* and
-        re-checked with :meth:`_persists_on_resolved`; an entry whose finding an
-        open issue now tracks is filtered, and one whose thread is outdated now
-        (:meth:`_should_repost`) is new.
+        re-checked with :meth:`_should_reopen`; an entry whose finding an open
+        issue now tracks is filtered.
         """
         if not persisting:
-            return [], [], [], []
+            return [], [], []
         by_id = {t.thread_id: t for t in threads}
         issues = self._tracking_issues() or []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
         skip: list[ReviewFinding] = []
         filtered: list[ReviewFinding] = []
-        new: list[ReviewFinding] = []
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            if thread is None or not self._persists_on_resolved(finding, thread):
+            if thread is None or not self._should_reopen(finding, thread):
                 logger.info(
                     "Not reopening thread for '%s' in %s — it is gone, open, "
                     "or issue-linked now",
@@ -2878,42 +3098,97 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 filtered.append(finding)
-            elif self._should_repost(finding, thread):
-                new.append(finding)
             else:
                 reopen.append((finding, thread))
-        return reopen, skip, filtered, new
+        return reopen, skip, filtered
 
     # ------------------------------------------------------------------
     # Reply-coverage audit (read-only, makes no model call)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_unreplied_ai_thread(thread: ReviewThread) -> bool:
-        """Return ``True`` if *thread* is an open AI finding awaiting a reply.
+    def _can_answer(self, login: str) -> bool:
+        """Return ``True`` if *login* may answer a finding.
 
-        An inline thread must be neither resolved nor outdated (both exempt: a
-        comment-remediation run does not act on them either).  It then counts
-        as unreplied when either:
-
-        * its root matches :data:`_AI_FINDING_RE` (an icon + bold title the
-          reviewer emits) and it carries no reply; or
-        * its *last* reply is the reviewer's own "defect persists" reply
-          (:data:`_DEFECT_PERSISTS_MARKER`) — the reviewer reopened it, on its
-          own thread or anyone else's, and nobody has answered since; or
-        * its *last* reply is the reviewer's own "resolved automatically" reply
-          (:data:`_AUTO_RESOLVED_MARKER`) — the reviewer resolved it as fixed,
-          someone unresolved it again, and nobody has said why.
-
-        The reviewer's own replies must not count as the answer.
+        A person needs write access to the repository, as GitHub reports it: the
+        author association on a comment doesn't say.  A bot (``name[bot]``) has
+        to be in *trusted_bots*.  Each person is looked up once per run; a
+        failed lookup raises :class:`~answerable.github.GitHubError`, so the
+        gate fails closed.
         """
-        if thread.is_resolved or thread.is_outdated:
+        if login.endswith("[bot]"):
+            return login.removesuffix("[bot]").lower() in self._trusted_bots
+        if not login:
             return False
-        if thread.reply_bodies:
-            return thread.reply_bodies[-1].startswith(
-                (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER),
+        if login not in self._permissions:
+            self._permissions[login] = self._host.get_permission(login)
+        return self._permissions[login] in _WRITE_PERMISSIONS
+
+    def _unanswered_reason(self, thread: ReviewThread) -> str | None:
+        """Say why *thread*, if it is the reviewer's to audit, is unanswered.
+
+        ``None`` means it is answered, or not the reviewer's: its root is no
+        finding (:data:`_AI_FINDING_RE`) and the reviewer never reopened it.
+        Being outdated doesn't answer a thread.
+
+        Resolving it does, by a bot or someone who may answer
+        (:meth:`_can_answer`).  Otherwise the newest reply that says something
+        decides: an answer (:func:`_read_reply`), "reopened", or the reviewer's
+        own "defect persists" or "resolved automatically" reply
+        (:data:`_DEFECT_PERSISTS_MARKER`, :data:`_AUTO_RESOLVED_MARKER`), after
+        which the thread needs an answer again.  Anything else is skipped, so a
+        "thanks" doesn't undo an answer.  A reply by someone who may not answer
+        is skipped too, whatever it says.
+        """
+        markers = (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)
+        is_finding = _AI_FINDING_RE.match(thread.body or "") is not None
+        if not is_finding and not any(b.startswith(markers) for b in thread.reply_bodies):
+            return None
+        why = ""
+        if thread.is_resolved:
+            if thread.resolved_by.endswith("[bot]") or self._can_answer(thread.resolved_by):
+                return None
+            why = (
+                f"@{thread.resolved_by} resolved it but doesn't have write access to this repository."
+                if thread.resolved_by else "It is resolved, but GitHub doesn't say by whom."
             )
-        return _AI_FINDING_RE.match(thread.body or "") is not None
+
+        vague = ""  # what to say if no reply came close to an answer
+        replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
+        for body, author in reversed(replies):
+            who = f"@{author or 'ghost'}"  # GitHub's name for a deleted account
+            if body.startswith(markers):
+                if author.endswith("[bot]") or self._can_answer(author):
+                    return why or vague or (
+                        "The reviewer found it again, or resolved it and someone "
+                        "unresolved it, after the last answer."
+                    )
+                continue
+            said = _read_reply(body)
+            if said in (REPLY_ANSWERS, REPLY_REOPENS):
+                if self._can_answer(author):
+                    return None if said == REPLY_ANSWERS else why or vague or f"{who} reopened it."
+                if said == REPLY_ANSWERS and not why:
+                    why = (
+                        f"{who} stated an answer; bots count only if listed in trusted-bots."
+                        if author.endswith("[bot]") else
+                        f"{who} stated an answer but doesn't have write access to this repository."
+                    )
+            elif said == REPLY_NO_ANSWER:
+                vague = vague or f"The latest reply, by {who}, doesn't state an answer."
+            elif not why:
+                why = {
+                    REPLY_UNFINISHED: (
+                        f"{who}'s reply starts like a fix, but reads as a plan or a question, "
+                        "or names no commit. Push the fix first, then name its commit."
+                    ),
+                    REPLY_NO_REASON: (
+                        f"{who} disputed it without a colon and a reason of at least two words."
+                    ),
+                    REPLY_NO_ISSUE: f"{who} said it is tracked but named no issue.",
+                }[said]
+        if not is_finding:
+            return None  # only a forged marker made it look like the reviewer's
+        return why or vague or "No one has replied."
 
     def _union_overflow_findings(self, pr_number: int) -> list[OverflowFinding]:
         """Return the union of overflow findings across *every* review body.
@@ -2961,20 +3236,18 @@ class PRReviewer:
         )
 
     def find_unreplied_comments(self, pr_number: int) -> UnrepliedComments:
-        """Audit which of the reviewer's own findings still lack a reply.
+        """Audit which of the reviewer's own findings still lack an answer.
 
         Read-only: inspects the PR's current comment state and reports every
         finding the reviewer is responsible for — inline thread or overflow —
         that is still open and unanswered.  Makes no model call and posts
         nothing.
 
-        * **Inline** — AI review threads accepted by
-          :meth:`_is_unreplied_ai_thread`.
+        * **Inline** — AI review threads with an :meth:`_unanswered_reason`.
         * **Overflow** — the union of findings across every review body carrying
-          an overflow block (:meth:`_union_overflow_findings`) whose
-          ``of-<hash>`` fingerprint — current or legacy, per
-          :func:`_acking_handles` — is absent from the acknowledgement roll-up
-          (:func:`_parse_overflow_ack` over the PR's comment bodies).
+          an overflow block (:meth:`_union_overflow_findings`) that no
+          acknowledgement by someone who may answer (:meth:`_can_answer`)
+          covers (:func:`_parse_overflow_ack`, :func:`_drop_acked`).
 
         :meth:`CodeHost.check_connectivity` is probed first, and it and every
         read raise :class:`~answerable.github.GitHubError` on failure, so the
@@ -2983,30 +3256,45 @@ class PRReviewer:
         self._host.check_connectivity(pr_number)
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
-        inline = [t for t in threads if self._is_unreplied_ai_thread(t)]
+        report = UnrepliedComments()
+        for thread in threads:
+            reason = self._unanswered_reason(thread)
+            if reason is not None:
+                report.inline.append(thread)
+                report.inline_notes[thread.thread_id] = reason
 
-        comment_bodies = self._host.get_pr_comment_bodies(pr_number)
-        acked = _parse_overflow_ack(comment_bodies)
-        overflow = [
-            f for f in self._union_overflow_findings(pr_number)
-            if not _acking_handles(f) & acked
-        ]
-
-        return UnrepliedComments(
-            inline=inline,
-            overflow=overflow,
-            overflow_notes=self._overflow_ack_notes(pr_number, overflow, comment_bodies),
+        findings = self._union_overflow_findings(pr_number)
+        if not findings:
+            return report
+        counted: list[str] = []
+        uncounted: list[str] = []
+        for comment in self._host.get_pr_comments(pr_number):
+            body = str(comment.get("body") or "")
+            # A comment without the marker answers nothing, whoever wrote it.
+            if _OVERFLOW_ACK_SENTINEL in body and not self._can_answer(
+                _author_login(comment.get("author")),
+            ):
+                uncounted.append(body)
+            else:
+                counted.append(body)
+        report.overflow = _drop_acked(findings, _parse_overflow_ack(counted))
+        report.overflow_notes = self._overflow_ack_notes(
+            pr_number, report.overflow, counted, uncounted,
         )
+        return report
 
     def _overflow_ack_notes(
         self,
         pr_number: int,
         unanswered: list[OverflowFinding],
         comment_bodies: list[str],
+        uncounted_bodies: list[str],
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
-        Six mistakes are worth naming, because the roll-up gives no feedback
+        *uncounted_bodies* are roll-ups by people who may not answer; a valid
+        acknowledgement in one is named first (:data:`ACK_NO_WRITE`).  Six
+        mistakes are worth naming too, because the roll-up gives no feedback
         of its own: its plain fix is followed by a word that makes it read as
         unfinished (:data:`ACK_FIX_HELD_BACK`); the handle sits only on a line
         copied from the review, which reads as the finding itself
@@ -3024,6 +3312,7 @@ class PRReviewer:
         """
         if not unanswered:
             return {}
+        no_write = _parse_overflow_ack(uncounted_bodies)
         pasted = _parse_overflow_ack_pasted(comment_bodies)
         held_back = _parse_overflow_ack_held_back(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
@@ -3036,7 +3325,9 @@ class PRReviewer:
         notes: dict[str, str] = {}
         for finding in unanswered:
             handles = _acking_handles(finding)
-            if handles & held_back:
+            if handles & no_write:
+                notes[finding.fingerprint] = ACK_NO_WRITE
+            elif handles & held_back:
                 notes[finding.fingerprint] = ACK_FIX_HELD_BACK
             elif handles & pasted:
                 # Pasted as context, with the answer written where it isn't
