@@ -11,7 +11,10 @@ disputes or tracks each one.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
-<!-- demo screenshot goes here -->
+![A pull request thread: Answerable reports that a config change would publish releases automatically and suggests a one-line fix; the reply says the suggestion was applied.](docs/images/finding-and-fix.png)
+
+*A real finding on [this repository's own pull request](https://github.com/thomas-sodon/answerable-ai-review/pull/15#discussion_r4846963934),
+with its suggested fix. Claude Code wrote the reply and applied the fix.*
 
 ## Quickstart (GitHub Action, 2 minutes)
 
