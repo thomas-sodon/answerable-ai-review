@@ -330,8 +330,8 @@ It applies to the reviewer's own findings, and to any other thread the reviewer
 [reopened](#dedupe-against-existing-feedback). An *inline* finding counts when
 either holds:
 
-- its thread is resolved, by someone with
-  [write access](#who-can-answer) or by a bot;
+- its thread is resolved, by someone who [can answer](#who-can-answer) or by
+  the reviewer itself;
 - someone who can answer replied in one of these forms:
 
 | Answer | Forms |
@@ -393,12 +393,16 @@ A review goes by the same rule when it reads an
 [issue link or a dispute](#de-duplication-rules) on a thread. If it can't read
 someone's permission, it logs that and ignores their link or dispute.
 
-A bot's reply doesn't count unless you name it in `trusted-bots` (for example
+A bot's reply doesn't count, and neither does its resolving a thread, unless you
+name it in `trusted-bots` (for example
 `trusted-bots: my-app[bot]`; with or without `[bot]`). Set it on the review step
 too if the bot links issues or disputes findings. Naming `github-actions`
 trusts every workflow that comments with the repository's own token, and counts
 the reviewer's "Tracked in #12" reply when it
-[opens an issue](#de-duplication-rules). An agent that comments from an ordinary
+[opens an issue](#de-duplication-rules). The reviewer tells its own resolving of
+a thread by the login that posted the finding. With the repository's own token
+that is `github-actions[bot]`, which your other workflows share, so one of those
+can clear a finding by resolving its thread. An agent that comments from an ordinary
 user account counts as a person. The quickstart's second workflow doesn't start
 for a bot's reply, so after one, re-run the failed check.
 

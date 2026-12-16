@@ -1665,7 +1665,7 @@ class PRReviewer:
         Their resolving it counts for nothing, so the thread is to be treated as
         the open one it was: reopening it would undo the answer.
         """
-        if thread.resolved_by.endswith("[bot]") or self._can_answer(thread.resolved_by, unread=True):
+        if self._resolver_counts(thread, unread=True):
             return False
         try:
             return self._is_audited(thread) and self._unanswered_reason(thread) is None
@@ -3343,6 +3343,30 @@ class PRReviewer:
                 return unread
         return self._permissions[login] in _WRITE_PERMISSIONS
 
+    def _resolver_counts(self, thread: ReviewThread, *, unread: bool | None = None) -> bool:
+        """Whether resolved *thread* was resolved by someone whose resolving it counts.
+
+        That is someone who may answer (:meth:`_can_answer`, where *unread* is
+        explained), or the reviewer itself.  The reviewer doesn't know its own
+        login, so it is told by the bot that wrote the finding or, on a thread
+        someone else started, the "defect persists" reply.  GitHub types the
+        resolver as a User even when it is a bot, but keeps the suffix
+        ("github-actions[bot]").
+        """
+        if thread.resolved_by.endswith("[bot]"):
+            if _AI_FINDING_RE.match(thread.body or ""):
+                own = {thread.author}
+            else:
+                own = {
+                    author for body, author in zip(
+                        [thread.body or "", *thread.reply_bodies],
+                        [thread.author, *thread.reply_authors], strict=True,
+                    ) if body.startswith(_DEFECT_PERSISTS_MARKER)
+                }
+            if thread.resolved_by in own:
+                return True
+        return self._can_answer(thread.resolved_by, unread=unread)
+
     def _is_audited(self, thread: ReviewThread) -> bool:
         """Whether *thread* is the reviewer's to audit.
 
@@ -3364,8 +3388,8 @@ class PRReviewer:
         ``None`` means it is answered, or not the reviewer's.  Being outdated
         doesn't answer a thread.
 
-        Resolving it does, by a bot or someone who may answer
-        (:meth:`_can_answer`).  Otherwise the newest reply that says something
+        Resolving it does, by the reviewer or someone who may answer
+        (:meth:`_resolver_counts`).  Otherwise the newest reply that says something
         decides: an answer (:func:`_read_reply`), "reopened", or the reviewer's
         own "defect persists" or "resolved automatically" reply
         (:data:`_DEFECT_PERSISTS_MARKER`, :data:`_AUTO_RESOLVED_MARKER`), after
@@ -3377,14 +3401,14 @@ class PRReviewer:
             return None
         why = ""
         if thread.is_resolved:
-            # GitHub types the resolver as a User even when it is a bot, but
-            # keeps the suffix: "github-actions[bot]".
-            if thread.resolved_by.endswith("[bot]") or self._can_answer(thread.resolved_by):
+            if self._resolver_counts(thread):
                 return None
-            why = (
-                f"@{thread.resolved_by} resolved it but doesn't have write access to this repository."
-                if thread.resolved_by else "It is resolved, but GitHub doesn't say by whom."
-            )
+            if thread.resolved_by.endswith("[bot]"):
+                why = f"@{thread.resolved_by} resolved it; bots count only if listed in trusted-bots."
+            elif thread.resolved_by:
+                why = f"@{thread.resolved_by} resolved it but doesn't have write access to this repository."
+            else:
+                why = "It is resolved, but GitHub doesn't say by whom."
 
         vague = ""  # what to say if no reply came close to an answer
         replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))

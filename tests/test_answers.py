@@ -274,6 +274,10 @@ FIX = "Fixed in abc1234."
     (_node(("dev", FIX), ("github-actions[bot]", PERSISTS), ("dev", "ok")), "The latest reply, by @dev"),
     (_node(("dev", FIX), ("owner", "Reopened: still broken")), "@owner reopened it."),
     (_node(resolved=True, resolved_by="stranger"), "@stranger resolved it but doesn't have write access"),
+    (_node(resolved=True, resolved_by="app[bot]"), "@app[bot] resolved it; bots count only if listed"),
+    (_node(("app[bot]", AUTO), resolved=True, resolved_by="app[bot]"), "@app[bot] resolved it; bots count only"),
+    (_node(("github-actions[bot]", PERSISTS), root="Is this right?", resolved=True, resolved_by="app[bot]"),
+     "@app[bot] resolved it; bots count only"),
     (_node(resolved=True), "It is resolved, but GitHub doesn't say by whom."),
     # A near miss is worth more than the chatter after it.
     (_node(("dev", "disputed"), ("dev", "thanks")), "@dev disputed it without a colon"),
@@ -300,9 +304,18 @@ def test_unanswered_thread_says_why(node: dict[str, Any], why: str) -> None:
     # Not the reviewer's thread.
     _node(root="Is this right?"),
     _node(("github-actions[bot]", PERSISTS), root="Is this right?", resolved=True, resolved_by="dev"),
+    # The reviewer resolved a thread someone else started, after reopening it.
+    _node(("github-actions[bot]", PERSISTS), ("github-actions[bot]", AUTO), root="Is this right?", by="dev",
+          resolved=True, resolved_by="github-actions[bot]"),
 ])
 def test_answered_thread(node: dict[str, Any]) -> None:
     assert _why(node) is None
+
+
+def test_a_trusted_bot_may_resolve_a_thread() -> None:
+    reviewer = PRReviewer("o/r", code_host=_host(), trusted_bots="app")
+    (thread,) = reviewer._parse_review_threads([_node(resolved=True, resolved_by="app[bot]")])
+    assert reviewer._unanswered_reason(thread) is None
 
 
 def test_someone_elses_thread_the_reviewer_reopened_needs_an_answer() -> None:
@@ -523,6 +536,7 @@ def test_dedupe_keeps_a_bug_that_only_an_outsiders_open_thread_raises(by: str, s
 
 @pytest.mark.parametrize(("replies", "resolved_by", "reopens"), [
     ([("dev", "disputed: by design")], "stranger", False),
+    ([("dev", "disputed: by design")], "app[bot]", False),
     ([("dev", "disputed: by design")], None, False),
     ([("dev", "disputed: by design")], "dev", True),  # a new decision, like any resolve
     ([("dev", "disputed: by design"), ("dev", "Reopened")], "stranger", True),
