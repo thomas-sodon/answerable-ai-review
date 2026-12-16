@@ -24,6 +24,7 @@ from answerable.review import (
     ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
+    AnswerError,
     OverflowFinding,
     PostReviewResult,
     PRReviewer,
@@ -157,16 +158,6 @@ def test_get_pr_diff_success() -> None:
     host.get_pr_diff.assert_called_once_with(42)
 
 
-def test_get_pr_diff_failure() -> None:
-    host = MagicMock()
-    host.get_pr_diff.return_value = ""
-    reviewer = _reviewer(host)
-
-    diff = reviewer.get_pr_diff(42)
-
-    assert diff == ""
-
-
 # ------------------------------------------------------------------
 # get_pr_info
 # ------------------------------------------------------------------
@@ -181,16 +172,6 @@ def test_get_pr_info_success() -> None:
 
     assert info["title"] == "Fix bug"
     assert info["body"] == "Details"
-
-
-def test_get_pr_info_failure() -> None:
-    host = MagicMock()
-    host.get_pr_info.return_value = {"title": "", "body": ""}
-    reviewer = _reviewer(host)
-
-    info = reviewer.get_pr_info(10)
-
-    assert info == {"title": "", "body": ""}
 
 
 # ------------------------------------------------------------------
@@ -402,25 +383,101 @@ async def test_review_empty_diff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_review_json_parse_fallback() -> None:
-    """When SDK returns non-JSON, fall back to raw response as summary."""
+async def test_review_failed_diff_fetch_raises() -> None:
+    """A diff that could not be fetched is never "No changes to review."."""
+    host = MagicMock()
+    host.get_pr_diff.side_effect = GitHubError("HTTP 502")
+
+    with (
+        patch("answerable.review.query", new_callable=AsyncMock) as mock_query,
+        pytest.raises(GitHubError, match="HTTP 502"),
+    ):
+        await _reviewer(host).review(42)
+
+    mock_query.assert_not_awaited()
+
+
+_GOOD_FINDING = {"file": "a.py", "line": 1, "severity": "bug", "title": "X",
+                 "description": "d", "fix_plan": "f"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    "",
+    "This is not JSON, just text feedback about items[]",
+    "null",
+    "[]",
+    json.dumps([_GOOD_FINDING]),
+    json.dumps({"summary": "no findings key"}),
+    json.dumps({"findings": None}),
+    json.dumps({"findings": {"0": _GOOD_FINDING}}),
+    json.dumps({"findings": [_GOOD_FINDING, "not an object"]}),
+    json.dumps({"findings": [_GOOD_FINDING, {**_GOOD_FINDING, "file": None}]}),
+    json.dumps({"findings": [{**_GOOD_FINDING, "title": " "}]}),
+    json.dumps({"findings": [{**_GOOD_FINDING, "description": ["d"]}]}),
+    json.dumps({"findings": [{**_GOOD_FINDING, "fix_plan": {"step": 1}}]}),
+    json.dumps({"findings": [{**_GOOD_FINDING, "suggested_code": ["x = 1"]}]}),
+    json.dumps({"findings": [_GOOD_FINDING], "summary": ["s"]}),
+])
+async def test_review_unusable_answer_is_asked_again_then_raises(
+    response: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unusable answer never passes as a review with no findings."""
     host = MagicMock()
     host.get_pr_diff.return_value = SAMPLE_DIFF
     host.get_pr_info.return_value = {"title": "T", "body": ""}
-    reviewer = _reviewer(host)
-
-    raw_result = QueryResult(
-        response="This is not JSON, just text feedback",
-        usage=QueryUsage(total_tokens=500, total_cost_usd=0.02),
-    )
+    bad = QueryResult(response=response, usage=QueryUsage(total_tokens=5, total_cost_usd=0.5))
 
     with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
-        mock_query.return_value = raw_result
-        result = await reviewer.review(42)
+        mock_query.side_effect = [bad, bad]
+        with pytest.raises(AnswerError):
+            await _reviewer(host).review(42)
+    assert mock_query.await_count == 2
+    assert "attempt 2 of 2" in caplog.text
 
-    assert "not JSON" in result.summary
-    assert result.findings == []
-    assert result.diff == SAMPLE_DIFF
+    with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
+        mock_query.side_effect = [bad, _sdk_result({"summary": "ok", "findings": [_GOOD_FINDING]})]
+        result = await _reviewer(host).review(42)
+    assert [f.title for f in result.findings] == ["X"]
+    good = _sdk_result({}).usage
+    assert result.tokens_used == 5 + good.total_tokens  # both attempts count
+    assert result.cost_usd == pytest.approx(0.5 + (good.total_cost_usd or 0))
+
+
+@pytest.mark.asyncio
+async def test_review_unusable_answer_logs_why_and_the_findings_it_had(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One bad entry fails the review, but the good ones reach the log, once."""
+    host = MagicMock()
+    host.get_pr_diff.return_value = SAMPLE_DIFF
+    host.get_pr_info.return_value = {"title": "T", "body": ""}
+    answer = _sdk_result({"findings": [
+        {**_GOOD_FINDING, "title": "Leaks the handle"}, {**_GOOD_FINDING, "title": "PR-wide", "file": ""},
+    ]})
+
+    with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
+        mock_query.side_effect = [answer, answer]
+        with pytest.raises(AnswerError, match="findings entry 2 has no file"):
+            await _reviewer(host).review(42)
+
+    assert caplog.text.count("findings entry 2 has no file") == 2  # one per attempt
+    assert caplog.text.count("Not posted: [bug] a.py:1 — Leaks the handle: d") == 1
+    assert "PR-wide" not in caplog.text
+
+
+def test_post_review_with_nothing_to_do_reads_nothing() -> None:
+    """A clean review does not fail because a thread read it had no use for did."""
+    host = MagicMock()
+    host.get_pr_review_threads.side_effect = GitHubError("HTTP 502")
+
+    assert _reviewer(host).post_review(1, [], "ok", diff=SAMPLE_DIFF) == PostReviewResult(
+        posted=[], reopened=[], filtered=[], skipped=[],
+    )
+    with pytest.raises(GitHubError):  # with a finding, the threads decide where it goes
+        _reviewer(host).post_review(
+            1, [ReviewFinding("a.py", 1, "bug", "X", "d", "f")], "ok", diff=SAMPLE_DIFF,
+        )
 
 
 @pytest.mark.asyncio
@@ -473,7 +530,7 @@ async def test_review_null_string_fields_coerced_to_empty() -> None:
                 "file": "a.py",
                 "line": 10,
                 "severity": None,
-                "title": None,
+                "title": "T",
                 "description": None,
                 "fix_plan": None,
                 "suggested_code": None,
@@ -489,65 +546,15 @@ async def test_review_null_string_fields_coerced_to_empty() -> None:
     f = result.findings[0]
     assert f.file == "a.py"
     assert f.severity == "suggestion"
-    assert f.title == ""
+    assert f.title == "T"
     assert f.description == ""
     assert f.fix_plan == ""
     assert f.suggested_code is None
 
 
 @pytest.mark.asyncio
-async def test_review_drops_finding_without_a_file_path() -> None:
-    """A finding carrying no file can never be placed inline, so it would route
-    to overflow — where its identity is not re-derivable and the fingerprint
-    raises, which would lose every finding in the review.  Drop just that one."""
-    host = MagicMock()
-    host.get_pr_diff.return_value = SAMPLE_DIFF
-    host.get_pr_info.return_value = {"title": "T", "body": ""}
-    reviewer = _reviewer(host)
-
-    response_data = {
-        "summary": "Issues found",
-        "findings": [
-            {"file": None, "line": 10, "severity": "bug",
-             "title": "Nowhere", "description": "d", "fix_plan": "f"},
-            {"file": "a.py", "line": 10, "severity": "bug",
-             "title": "Somewhere", "description": "d", "fix_plan": "f"},
-        ],
-    }
-
-    with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
-        mock_query.return_value = _sdk_result(response_data)
-        result = await reviewer.review(42)
-
-    assert [f.title for f in result.findings] == ["Somewhere"]
-
-
-@pytest.mark.asyncio
-async def test_review_data_is_bare_list() -> None:
-    """When the model returns a bare list (not a dict), it is wrapped."""
-    host = MagicMock()
-    host.get_pr_diff.return_value = SAMPLE_DIFF
-    host.get_pr_info.return_value = {"title": "T", "body": ""}
-    reviewer = _reviewer(host)
-
-    bare_list_response = QueryResult(
-        response=json.dumps([
-            {"file": "a.py", "line": 1, "severity": "bug", "title": "X",
-             "description": "d", "fix_plan": "f"},
-        ]),
-        usage=QueryUsage(total_tokens=10, total_cost_usd=0.0),
-    )
-    with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
-        mock_query.return_value = bare_list_response
-        result = await reviewer.review(42)
-
-    assert len(result.findings) == 1
-    assert result.findings[0].file == "a.py"
-
-
-@pytest.mark.asyncio
-async def test_review_skips_non_dict_finding_items_and_normalises_values() -> None:
-    """Non-dict items in findings are skipped; negative lines and bad severities normalised."""
+async def test_review_normalises_finding_values() -> None:
+    """Negative lines and bad severities are normalised."""
     host = MagicMock()
     host.get_pr_diff.return_value = SAMPLE_DIFF
     host.get_pr_info.return_value = {"title": "T", "body": ""}
@@ -556,8 +563,6 @@ async def test_review_skips_non_dict_finding_items_and_normalises_values() -> No
     response_data = {
         "summary": "mixed",
         "findings": [
-            "not a dict",  # skipped
-            42,  # skipped
             {"file": "a.py", "line": -5, "severity": "BOGUS",
              "title": "neg", "description": "d", "fix_plan": "f"},
         ],
@@ -571,25 +576,6 @@ async def test_review_skips_non_dict_finding_items_and_normalises_values() -> No
     f = result.findings[0]
     assert f.line == 0  # negative clamped to 0
     assert f.severity == "suggestion"  # invalid severity normalised
-
-
-@pytest.mark.asyncio
-async def test_review_uses_read_only_tools() -> None:
-    """SDK is called with only read-only tools."""
-    host = MagicMock()
-    host.get_pr_diff.return_value = SAMPLE_DIFF
-    host.get_pr_info.return_value = {"title": "T", "body": ""}
-    reviewer = _reviewer(host)
-
-    with patch("answerable.review.query", new_callable=AsyncMock) as mock_query:
-        mock_query.return_value = _sdk_result({"summary": "ok", "findings": []})
-        await reviewer.review(42)
-
-    options = mock_query.call_args[1]["options"]
-    assert set(options.allowed_tools) == {"Read", "Glob", "Grep"}
-    # No write tools
-    for tool in ("Write", "Edit", "Bash"):
-        assert tool not in options.allowed_tools
 
 
 @pytest.mark.asyncio

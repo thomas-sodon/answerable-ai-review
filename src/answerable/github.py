@@ -155,22 +155,17 @@ class GitHubClient:
     def check_connectivity(self, pr_number: int) -> None:
         """Probe that the PR is reachable, raising on a gh/GraphQL outage.
 
-        The best-effort read methods below swallow every failure and return an
-        empty result, so a rate-limited, unauthenticated, or network-failed
-        ``gh`` invocation is indistinguishable from "nothing to report".  The
-        reply-coverage gate (:meth:`PRReviewer.find_unreplied_comments`) calls
-        this first so a genuine outage surfaces as a raised
-        :class:`GitHubError` — failing the gate closed — instead of a false
-        all-clear.  Succeeds silently when the PR is reachable.
+        The reply-coverage gate (:meth:`PRReviewer.find_unreplied_comments`)
+        calls this first so a genuine outage surfaces as a raised
+        :class:`GitHubError`, failing the gate closed, before it reads
+        anything.  Succeeds silently when the PR is reachable.
 
         The audit reads two independent GitHub API surfaces with separate
         rate-limit pools and failure modes, so both are probed: the REST
         endpoint (``gh pr view``, behind the overflow review bodies and the
         ack roll-up) and the GraphQL endpoint (``gh api graphql``, behind the
-        inline review threads — the audit's primary data source).  A REST-only
-        probe would pass while GraphQL is rate-limited, letting
-        :meth:`get_pr_review_threads` swallow that outage and yield a false
-        all-clear.  The GraphQL probe is skipped only when no valid repo is
+        inline review threads — the audit's primary data source).
+        The GraphQL probe is skipped only when no valid repo is
         configured, mirroring :meth:`get_pr_review_threads`, which then makes no
         GraphQL call at all (returns ``[]`` unconditionally).
         """
@@ -195,35 +190,37 @@ class GitHubClient:
             "-F", f"pr={pr_number}",
         ])
 
-    # -- Best-effort methods ------------------------------------------------
-
     def get_pr_diff(self, pr_number: int) -> str:
-        """Fetch the full branch diff for the PR (base branch to HEAD)."""
+        """Fetch the full branch diff for the PR (base branch to HEAD).
+
+        ``""`` means the PR really changes nothing.
+        """
+        return self._run([
+            "gh", "pr", "diff", str(pr_number),
+            *self._repo_args(),
+        ]).stdout
+
+    def _view_pr(self, pr_number: int, fields: str) -> dict[str, Any]:
+        """Return *fields* of the PR, raising :class:`GitHubError` on failure."""
+        result = self._run([
+            "gh", "pr", "view", str(pr_number),
+            *self._repo_args(),
+            "--json", fields,
+        ])
         try:
-            result = self._run([
-                "gh", "pr", "diff", str(pr_number),
-                *self._repo_args(),
-            ])
-            return result.stdout
-        except GitHubError:
-            logger.warning("Failed to fetch PR diff", exc_info=True)
-            return ""
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise GitHubError(f"gh pr view returned invalid JSON for {fields}") from exc
+        if not isinstance(data, dict):
+            raise GitHubError(f"gh pr view returned no object for {fields}")
+        return data
 
     def get_pr_info(self, pr_number: int) -> dict[str, str]:
-        try:
-            result = self._run([
-                "gh", "pr", "view", str(pr_number),
-                *self._repo_args(),
-                "--json", "title,body",
-            ])
-            data = json.loads(result.stdout)
-            return {
-                "title": data.get("title", ""),
-                "body": data.get("body", ""),
-            }
-        except (GitHubError, json.JSONDecodeError):
-            logger.warning("Failed to fetch PR info", exc_info=True)
-            return {"title": "", "body": ""}
+        data = self._view_pr(pr_number, "title,body")
+        return {
+            "title": data.get("title", ""),
+            "body": data.get("body", ""),
+        }
 
     def get_pr_base_branch(self, pr_number: int) -> str | None:
         """Return the base branch name for a PR, or ``None`` on failure."""
@@ -267,89 +264,50 @@ class GitHubClient:
             "}}"
             "}}}"
         )
-        raw_stdout = ""
+        result = self._run([
+            "gh", "api", "graphql",
+            "-f", f"query={gql_query}",
+            "-f", f"owner={owner}",
+            "-f", f"repo={repo}",
+            "-F", f"pr={pr_number}",
+        ])
         try:
-            result = self._run([
-                "gh", "api", "graphql",
-                "-f", f"query={gql_query}",
-                "-f", f"owner={owner}",
-                "-f", f"repo={repo}",
-                "-F", f"pr={pr_number}",
-            ])
-            raw_stdout = result.stdout
-            data = json.loads(raw_stdout)
-            if data.get("data") is None:
-                logger.warning(
-                    "GraphQL returned null data for PR #%d%s: %.500s",
-                    pr_number,
-                    f" (errors: {data['errors']})" if "errors" in data else "",
-                    raw_stdout,
-                )
-                return []
-            nodes: list[dict[str, Any]] = (
-                data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-            )
-            return nodes
-        except GitHubError as exc:
-            logger.warning(
-                "gh CLI failed fetching review threads for PR #%d: %s",
-                pr_number, exc, exc_info=True,
-            )
-            return []
+            data = json.loads(result.stdout)
+            nodes = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+            if not isinstance(nodes, list):
+                raise TypeError("no thread list")
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            logger.warning(
-                "Failed to parse review threads for PR #%d: %s — response: %.500s",
-                pr_number, exc, raw_stdout, exc_info=True,
-            )
-            return []
+            raise GitHubError(
+                f"Could not read review threads for PR #{pr_number}: {result.stdout:.500}",
+            ) from exc
+        return nodes
 
     def get_pr_review_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's submitted reviews, oldest first.
 
         The reply-coverage gate scans these for the reviewer's
-        overflow-findings block.  Best-effort — logs a warning and returns
-        ``[]`` on failure (consistent with :meth:`get_pr_review_threads`).
+        overflow-findings block.
         """
-        try:
-            result = self._run([
-                "gh", "pr", "view", str(pr_number),
-                *self._repo_args(),
-                "--json", "reviews",
-            ])
-            data = json.loads(result.stdout)
-            reviews = data.get("reviews") or []
-            return [
-                str(review.get("body") or "")
-                for review in reviews
-                if isinstance(review, dict)
-            ]
-        except (GitHubError, json.JSONDecodeError, AttributeError, TypeError):
-            logger.warning("Failed to fetch PR review bodies", exc_info=True)
-            return []
+        reviews = self._view_pr(pr_number, "reviews").get("reviews") or []
+        return [
+            str(review.get("body") or "")
+            for review in reviews
+            if isinstance(review, dict)
+        ]
 
     def get_pr_comment_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's issue comments, oldest first.
 
         Used to locate the roll-up overflow acknowledgement comment.
-        Best-effort — logs a warning and returns ``[]`` on failure (consistent
-        with :meth:`get_pr_review_threads`).
         """
-        try:
-            result = self._run([
-                "gh", "pr", "view", str(pr_number),
-                *self._repo_args(),
-                "--json", "comments",
-            ])
-            data = json.loads(result.stdout)
-            comments = data.get("comments") or []
-            return [
-                str(comment.get("body") or "")
-                for comment in comments
-                if isinstance(comment, dict)
-            ]
-        except (GitHubError, json.JSONDecodeError, AttributeError, TypeError):
-            logger.warning("Failed to fetch PR comment bodies", exc_info=True)
-            return []
+        comments = self._view_pr(pr_number, "comments").get("comments") or []
+        return [
+            str(comment.get("body") or "")
+            for comment in comments
+            if isinstance(comment, dict)
+        ]
+
+    # -- Best-effort methods ------------------------------------------------
 
     def reply_to_review_comment(
         self, pr_number: int, comment_id: int, body: str,

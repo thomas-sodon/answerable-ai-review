@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from answerable.review import PRReviewer, RefutedFinding, ReviewFinding, RevisedFinding
-from answerable.sdk import QueryResult, QueryUsage
+from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
 
 DIFF = """\
 diff --git a/app/a.py b/app/a.py
@@ -95,7 +95,6 @@ async def test_verifier_runs_as_a_separate_fresh_query() -> None:
     assert "SECRET-FIX-PLAN" not in verify_prompt
 
     options = verify_call.kwargs["options"]
-    assert set(options.allowed_tools) == {"Read", "Glob", "Grep"}
     assert options.model == "claude-opus-5-5"
     assert options.effort == "high"
     # QueryOptions carries no session-continuation knob, so the call cannot
@@ -112,7 +111,6 @@ async def test_missing_or_unknown_verdicts_keep_findings(
         {"id": 0, "verdict": "maybe"},
         {"id": "x", "verdict": "refuted"},
         {"id": True, "verdict": "refuted"},
-        "junk",
     ]})
     with caplog.at_level(logging.WARNING, logger="answerable"):
         result, _ = await _run(_review_result(), verdicts)
@@ -138,10 +136,25 @@ async def test_first_verdict_for_an_id_wins() -> None:
 @pytest.mark.asyncio
 async def test_unparseable_verification_keeps_all_findings() -> None:
     garbage = QueryResult(response="I could not decide", usage=QueryUsage(total_tokens=5))
-    result, _ = await _run(_review_result(), garbage)
+    result, mock_query = await _run(_review_result(), garbage, garbage)
 
+    assert mock_query.await_count == 3
     assert len(result.findings) == 2
     assert result.refuted == []
+    assert result.unusable == ["verification"]  # fails the run (see test_cli)
+
+
+@pytest.mark.asyncio
+async def test_unusable_verification_is_asked_again() -> None:
+    result, mock_query = await _run(
+        _review_result(),
+        _result({"verdicts": "none"}),
+        _result({"verdicts": [{"id": 0, "verdict": "refuted", "reason": "guarded"}]}),
+    )
+
+    assert mock_query.await_count == 3
+    assert [f.title for f in result.findings] == ["Unused z"]
+    assert result.unusable == []
 
 
 @pytest.mark.asyncio
@@ -149,9 +162,16 @@ async def test_verification_query_failure_keeps_all_findings() -> None:
     result, mock_query = await _run(_review_result(), RuntimeError("SDK down"))
 
     assert mock_query.await_count == 2
+    assert result.unusable == []
     assert len(result.findings) == 2
     assert result.refuted == []
     assert result.tokens_used == 1000
+
+
+@pytest.mark.asyncio
+async def test_disallowed_tool_in_the_verifier_is_not_swallowed() -> None:
+    with pytest.raises(DisallowedToolError):
+        await _run(_review_result(), DisallowedToolError("Bash"))
 
 
 @pytest.mark.asyncio

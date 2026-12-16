@@ -4,8 +4,10 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 [README](../README.md).
 
 - [Credentials](#credentials)
+- [Claude sessions](#claude-sessions)
 - [CLI usage](#cli-usage)
 - [Exit codes](#exit-codes)
+- [Run record](#run-record)
 - [Configuration](#configuration)
 - [GitHub Action inputs](#github-action-inputs)
 - [De-duplication rules](#de-duplication-rules)
@@ -21,6 +23,67 @@ The GitHub token needs `pull-requests: write` to post reviews and reply on threa
 unresolve them (GitHub refuses those mutations as FORBIDDEN, "Resource not accessible by integration", without it,
 even with `pull-requests: write`), and `issues: write` for the disputed-finding escalation. A refused resolve leaves
 the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated.
+
+## Claude sessions
+
+Every session (review, each part of a split review, verification, dedupe and
+fix check) runs with the same limits, set in `src/answerable/sdk.py`:
+
+| Agent SDK option | Value | Effect |
+|---|---|---|
+| `tools` | `Read`, `Glob`, `Grep` | No other built-in tool exists in the session |
+| `allowed_tools` | not set | An allow rule for `Read` would approve every path. Without one, Claude Code allows reads inside the working directory and asks about the rest |
+| `permission_mode` | `dontAsk` | Anything that would ask is refused |
+| `setting_sources` | `[]` | No user, project or local settings, hooks or `CLAUDE.md` |
+| `strict_mcp_config` | `True` | No MCP servers, since none are passed |
+| `skills` | `[]` | No skills |
+| `verbatim_prompts` | `True` | `@/path` in the PR text or diff stays text. Otherwise Claude Code replaces it with the file's content, without a permission check |
+
+A call to any other tool, even one Claude Code refused, is logged and fails the
+run. A refused read outside the working directory doesn't fail it: the model
+sees the refusal and carries on.
+
+**Unusable answers.** An answer that isn't readable JSON of the form the prompt
+asks for is asked for once more, in a fresh session. A review answer, including
+one for a part of a split review, needs a `findings` list whose entries each
+have a file and a title, and whose other text fields are text. The log says
+what was wrong. If the second answer is unusable too, the run fails:
+
+- in the review, at once, with nothing posted; findings in that answer that
+  were complete are printed to the log;
+- in verification, dedupe or the fix check, after the findings are posted, with
+  nothing dropped or resolved on the strength of that answer.
+
+### CLAUDE.md and Claude Code settings
+
+Up to 0.1.4, Claude Code loaded the checkout's `CLAUDE.md` files into every
+session as instructions. That was a side effect of its defaults: the review
+prompt never mentioned them. It also let a pull request give its own reviewer
+instructions, so it is now off. If your `CLAUDE.md` holds conventions you
+relied on the reviewer knowing, expect it to miss them, or to flag code they
+explain. It can still open the file with `Read`, like any other file, but is
+not told to. There is no input for custom review instructions. The log notes
+it when the checkout has a `CLAUDE.md`.
+
+Settings in `~/.claude/settings.json` on the machine, such as `env` or
+`apiKeyHelper`, aren't loaded either. Pass credentials as environment
+variables. Managed settings that the machine's administrator installed, such as
+`/etc/claude-code/managed-settings.json`, still apply, including their hooks.
+
+### Self-hosted runners
+
+Claude Code lets the model read some of its own files outside the working
+directory: under `~/.claude`, the session files for the same directory and the
+task, team and agent-memory files of any project, plus its temp folder. If
+earlier jobs or people left such files on the machine, point both at empty
+directories in the job:
+
+```yaml
+    steps:
+      - run: |
+          echo "CLAUDE_CONFIG_DIR=$RUNNER_TEMP/claude-config" >> "$GITHUB_ENV"
+          echo "CLAUDE_CODE_TMPDIR=$RUNNER_TEMP/claude-tmp" >> "$GITHUB_ENV"
+```
 
 ## CLI usage
 
@@ -48,6 +111,7 @@ answerable --repo owner/repo --pr 42 --skip-resolve-fixed        # don't resolve
 | `--skip-verification` | off | Skip the adversarial verification pass and post the reviewer's findings as-is |
 | `--skip-dedupe` | off | Skip the session that drops findings repeating feedback already on the PR |
 | `--skip-resolve-fixed` | off | Skip the session that [resolves threads whose defect is fixed](#resolve-fixed-threads) |
+| `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
 `--require-comment-replies` takes precedence: when it is set, `--dry-run` has
 no effect and no diff review is run.
@@ -68,8 +132,9 @@ and answers one verdict per finding:
 | `revised` | A real defect the reviewer got wrong (line, file, severity, cause or description); the verifier's corrected finding is posted in its place |
 
 - Only an explicit `refuted` verdict drops a finding. A missing verdict, an
-  unparseable response, or a failed verification query keeps every finding;
-  verification never fails the run.
+  unusable answer, or a failed verification query keeps the finding. A failed
+  query doesn't fail the run; an answer
+  [unusable twice](#claude-sessions) does, after posting.
 - A revision lists only the fields it changes; the rest keep the reviewer's
   values, and invalid values (a negative line, an unknown severity, a blank
   file) are ignored. The original `suggested_code` is never carried over,
@@ -122,8 +187,9 @@ different severity, folded into a broader comment, or already resolved.
 - Findings that the title matcher already ties to one of the reviewer's own
   threads are not sent: posting still applies its deterministic skip,
   *defect persists* re-flag and disputed-finding escalation to them.
-- Fails open: a failed fetch or session, an unparseable response, or a
-  duplicate citing an id that was not shown keeps the finding. The session is
+- Fails open: a failed fetch or session, an unusable answer, or a
+  duplicate citing an id that was not shown keeps the finding. An answer
+  [unusable twice](#claude-sessions) also fails the run, after posting. The session is
   skipped when there are no candidate findings or no existing feedback.
 - Disable it with `--skip-dedupe`, `dedupe_findings = 0`, or the
   `dedupe-findings: false` action input.
@@ -152,7 +218,7 @@ the usual case once every finding has been fixed. It is skipped only when no
 open thread is a candidate.
 
 - **Only a `fixed` verdict with a reason resolves a thread.** `present`,
-  `unsure`, a missing verdict, an unparseable response or a failed session
+  `unsure`, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
   open.
@@ -167,7 +233,8 @@ open thread is a candidate.
 - **Someone can overrule it** by unresolving the thread. The reviewer never
   resolves that thread again, and the reply-coverage gate counts it as
   unanswered until someone replies after the automatic one.
-- Resolving threads never fails the run. `--dry-run` lists the threads under
+- Resolving threads never fails the run, though an answer
+  [unusable twice](#claude-sessions) does. `--dry-run` lists the threads under
   *Fixed in the current code (would resolve)* and resolves none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input.
@@ -188,16 +255,14 @@ file order, into at most N parts, each within `--max-diff-chars` and
   other parts hold so it does not report them missing. Verification and the
   [fix check](#resolve-fixed-threads) also run per part, against that part's
   diff; dedupe runs once over all findings. Token use and cost are summed.
-- A part whose response does not parse contributes no findings (the summary
-  says so); a part whose session fails fails the run, as a single review does.
+- A part whose session fails, or whose answer is
+  [unusable twice](#claude-sessions), fails the run, as a single review does.
 - What does not fit in N parts is left out, and the last part notes
   `[N file(s) omitted due to size limits]`. Only files with no text in any
   part are counted; a file whose later hunks were left out is truncated, not
   omitted, and marked `[truncated]` where its text stops.
 - In the fix check, a thread goes to the part whose diff shows its line, else
-  the first part holding its file, else the first part. Threads sent to a part
-  whose review did not parse stay open, and when no part parsed the fix check
-  is skipped, as it is when a single review does not parse.
+  the first part holding its file, else the first part.
 
 A diff that fits in one part is reviewed exactly as without sharding, with a
 single session, so the option costs nothing on small PRs.
@@ -206,11 +271,16 @@ single session, so the option costs nothing on small PRs.
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error); **or** posting the review failed (findings are then printed to the log) |
-| `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed |
+| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log) |
+| `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--require-comment-replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed) |
 
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
+
+A diff that can't be fetched fails the run; only a diff that was fetched and is
+empty passes as "No changes to review". That includes a PR whose diff GitHub
+refuses to serve because it is too large, which earlier versions passed
+unreviewed.
 
 A finding counts as **answered** when:
 
@@ -300,6 +370,39 @@ A finding counts as **answered** when:
   handle on its line, it was submitted as a review, or its comment lacks the
   marker.
 
+## Run record
+
+`--run-record PATH` writes one JSON object when the run ends, whatever the
+mode. The action always writes it, to
+`$RUNNER_TEMP/answerable-run-<mode>.json`, where `<mode>` is its `mode` input.
+To keep it, add a step after the
+review:
+
+```yaml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: answerable-run-${{ github.job }}
+          path: ${{ runner.temp }}/answerable-run-*.json
+```
+
+| Field | Meaning |
+|---|---|
+| `time` | Start, UTC |
+| `repo`, `pr`, `version` | Repository, PR number and Answerable version |
+| `mode` | `review`, `dry-run` or `replies` |
+| `outcome` | `passed` (exit 0) or `failed` |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `sessions` | Claude sessions started, including retries |
+| `tool_counts` | Tool calls by name, over all sessions, including refused ones |
+| `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
+| `duration_seconds` | Wall-clock time |
+| `estimated_cost_usd` | Sum of the costs the SDK reported; `null` if none did |
+
+It holds no code, prompts, finding text, error messages or credentials. If it
+can't be written, the run logs a warning and its result doesn't change. A run
+that is killed, for example by a cancelled job, may leave none.
+
 ## Configuration
 
 Command-line options always win. Defaults for `max_diff_chars`, `max_files`,
@@ -310,7 +413,15 @@ and/or environment variables.
 `[review]` section is used:
 
 1. the path in `ANSWERABLE_CONFIG`;
-2. `./answerable.toml`.
+2. `./answerable.toml`, unless `ANSWERABLE_IGNORE_REPO_CONFIG` is `1`.
+
+**The action sets `ANSWERABLE_IGNORE_REPO_CONFIG=1`**, because there
+`./answerable.toml` comes from the pull request, which could use it to skip its
+own review (`require_comment_replies = 1`) or hide files from it
+(`max_files = 0`). Up to 0.1.4 the action read the file. Move its settings to
+the [action inputs](#github-action-inputs); the run warns when it ignores one.
+To keep the file and accept that risk, set `ANSWERABLE_CONFIG: answerable.toml`
+in the job's `env`.
 
 ```toml
 [review]

@@ -14,7 +14,7 @@ from answerable.review import (
     DuplicateFinding,
     PRReviewer,
 )
-from answerable.sdk import QueryResult, QueryUsage
+from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
 
 DIFF = """\
 diff --git a/app/a.py b/app/a.py
@@ -139,7 +139,6 @@ async def test_dedupe_is_a_separate_session_seeing_all_feedback_kinds() -> None:
     assert "### C0 — conversation comment\nLGTM once the lock is fixed" in prompt
 
     options = dedupe_call.kwargs["options"]
-    assert set(options.allowed_tools) == {"Read", "Glob", "Grep"}
     for attr in ("resume", "continue_conversation", "session_id", "fork_session"):
         assert not hasattr(options, attr)
 
@@ -192,7 +191,6 @@ async def test_unknown_or_malformed_entries_keep_findings() -> None:
         {"id": "x", "existing": "T0"},
         {"id": True, "existing": "T0"},
         {"id": 7, "existing": "T0"},  # out of range
-        "junk",
     ]})
     result, _ = await _run(_host(threads=[HUMAN_THREAD]), _review(), dedupe)
 
@@ -216,10 +214,17 @@ async def test_session_failure_keeps_findings(caplog: pytest.LogCaptureFixture) 
 @pytest.mark.asyncio
 async def test_unparseable_response_keeps_findings() -> None:
     garbage = QueryResult(response="no idea", usage=QueryUsage(total_tokens=3))
-    result, _ = await _run(_host(threads=[HUMAN_THREAD]), _review(), garbage)
+    result, _ = await _run(_host(threads=[HUMAN_THREAD]), _review(), garbage, garbage)
 
     assert len(result.findings) == 2
-    assert result.tokens_used == 1003
+    assert result.tokens_used == 1006
+    assert result.unusable == ["dedupe"]
+
+
+@pytest.mark.asyncio
+async def test_disallowed_tool_in_dedupe_is_not_swallowed() -> None:
+    with pytest.raises(DisallowedToolError):
+        await _run(_host(threads=[HUMAN_THREAD]), _review(), DisallowedToolError("Bash"))
 
 
 @pytest.mark.asyncio

@@ -76,7 +76,8 @@ runs:
 
     - name: Install answerable
       shell: bash
-      run: python -m pip install --quiet "${{ github.action_path }}"
+      # -I: plain "python -m pip" would run a pip/ package from the PR checkout.
+      run: python -I -m pip install --quiet "${{ github.action_path }}"
 
     - name: Run answerable
       shell: bash
@@ -95,6 +96,8 @@ runs:
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_MAX_SHARDS: ${{ inputs.max-shards }}
         INPUT_GH_TIMEOUT: ${{ inputs.gh-timeout }}
+        # The PR could otherwise switch its own review off in answerable.toml.
+        ANSWERABLE_IGNORE_REPO_CONFIG: "1"
       run: |
         set -euo pipefail
         if [ -z "$INPUT_PR" ]; then
@@ -123,4 +126,5 @@ runs:
         [ -n "$INPUT_MAX_FILES" ] && args+=(--max-files "$INPUT_MAX_FILES")
         [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
+        args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
         answerable "${args[@]}"
