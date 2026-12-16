@@ -34,7 +34,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Review
-        uses: thomas-sodon/answerable-ai-review@ab20bdb0dbf2aa5b132ff1f4195e509331587645 # v0.1.0
+        uses: thomas-sodon/answerable-ai-review@1d94c55a3afe6959bdb51137ce072466e24cd9ff # v0.2.0
         with:
           claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 
@@ -56,6 +56,6 @@ jobs:
       cancel-in-progress: true
     steps:
       - name: Reply coverage
-        uses: thomas-sodon/answerable-ai-review@ab20bdb0dbf2aa5b132ff1f4195e509331587645 # v0.1.0
+        uses: thomas-sodon/answerable-ai-review@1d94c55a3afe6959bdb51137ce072466e24cd9ff # v0.2.0
         with:
           mode: replies
