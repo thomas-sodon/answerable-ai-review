@@ -250,6 +250,29 @@ class TestIssueLinkHold:
         result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
         assert result.posted == [bug] and _reasons(result) == ["untrusted"]
 
+    def test_a_maintainers_link_holds_no_bug(self) -> None:
+        # A person's record holds a nit or suggestion only (part (b)), a link
+        # reply included: the issue it names may be about anything at all.
+        node = _node(
+            by=OUTSIDER, body="Is this loop bound right?",
+            replies=(("See #12 for the plan on this loop.", MAINTAINER),),
+        )
+        host = _host([node])
+        bug = _bug("Off-by-one lets the index run past the buffer", line=5)
+        result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["not-gating"]
+
+    def test_a_maintainers_link_on_the_reviewers_resolved_thread_holds_no_bug(self) -> None:
+        # The thread-state step skips a bug found again on a resolved thread
+        # with a link; a resolved thread never holds a bug, and a person's
+        # link holds none either.
+        node = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [bug] and _reasons(result) == ["not-gating"]
+        assert result.audited[0].step == "existing-thread" and result.skipped == []
+
 
 class TestReviewBodyHold:
     """_dedupe -> _overflow_holds: one of the reviewer's review bodies."""
@@ -472,6 +495,27 @@ class TestHonestCases:
         nit = _nit()
         result = _post(host, duplicates=[_dup(nit, by=MAINTAINER, node=node)])
         assert result.posted == [] and result.audited == []
+
+    def test_a_maintainers_link_at_the_findings_place_holds_a_nit(self) -> None:
+        node = _node(
+            by=OUTSIDER, body="Is this message right?", replies=(("See #12 for the wording.", MAINTAINER),),
+        )
+        host = _host([node])
+        nit = _nit(line=5)
+        result = _post(host, duplicates=[_dup(nit, by=OUTSIDER, node=node)])
+        assert result.posted == [] and result.audited == []
+
+    def test_the_reviewers_tracked_reply_holds_a_bug_at_its_place(self) -> None:
+        # Part (c): the thread the reviewer's own escalation reply links holds
+        # what is found again there, resolved or not.
+        node = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(
+            ("Tracked in #12 \u2014 this finding was disputed on the thread and raised again "
+             "on a later review, so it is now tracked as an issue.", REVIEWER),
+        ))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.skipped == [bug] and result.posted == [] and result.audited == []
 
     def test_a_tracked_escalation_issue_the_reviewer_opened_still_holds(self) -> None:
         bug = _bug()

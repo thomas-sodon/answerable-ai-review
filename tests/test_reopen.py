@@ -744,7 +744,7 @@ def test_a_failed_review_still_records_the_reopened_thread() -> None:
 
 
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
-    ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked now"),
+    ([_node("PRRT_h", HUMAN, replies=("Tracked in #40",))], "issue-linked now"),
     ([_node("PRRT_own", OWN, resolved=False, author="github-actions")], "the reviewer's own, open"),
 ])
 def test_persisting_rechecked_against_fresh_threads(
@@ -773,12 +773,14 @@ def test_persisting_rechecked_against_fresh_threads(
     ([_node("PRRT_h", HUMAN, resolved=False)], "unresolved by someone"),
     ([_node("PRRT_h", HUMAN, resolved=False, replies=(_DEFECT_PERSISTS_MARKER + " in the current PR:\n\nx",))],
      "reopened by another run"),
+    ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked by a maintainer: holds no bug"),
 ])
 def test_a_persisting_bug_whose_thread_no_longer_holds_it_is_posted(
     fresh_nodes: list[dict[str, Any]], reason: str,
 ) -> None:
     """Someone else's thread holds a bug back only while this run reopens it:
-    deleted, or open again, it gates nothing, so the bug is posted as new."""
+    deleted, or open again, it gates nothing, so the bug is posted as new.
+    A person's link on it holds no bug either (the hold audit's part (b))."""
     pf = _persisting(_node("PRRT_h", HUMAN))
     host = _host(fresh_nodes)
     reviewer = PRReviewer("owner/repo", code_host=host)

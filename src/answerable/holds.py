@@ -33,10 +33,11 @@ back only when one of these records carries it and keeps the gate honest:
       its file with its title, every one of them blocking.
 
 (b) An item by a person with push access who is not a bot, not the
-    reviewer and not the pull request's author, that nobody else edited:
-    the item the dedupe session matched a nit or suggestion to (never a
-    bug), on a thread at the finding's place when it is a thread or a reply
-    on one; or a reply naming an issue on a thread at the finding's place.
+    reviewer and not the pull request's author, that nobody else edited,
+    for a nit or suggestion only, never a bug: the item the dedupe session
+    matched it to, on a thread at the finding's place when it is a thread
+    or a reply on one; or a reply naming an issue on a thread at the
+    finding's place (:meth:`~answerable.review.PRReviewer._link_holds`).
 
 (c) An issue: one this run found tracking the finding
     (:meth:`~answerable.review.PRReviewer._tracking_issue`: an open issue

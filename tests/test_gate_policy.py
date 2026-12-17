@@ -1503,10 +1503,22 @@ class TestFoundAgainOnANonBlockingThread:
 
     def test_not_when_an_issue_link_tracks_the_thread(self) -> None:
         host, result = self._post(
-            _root("suggestion"), _finding(), _reply("Tracked in #12", by=MAINTAINER), fail_on="bug",
+            _root("suggestion"), _finding(), _reply("Tracked in #12", by=REVIEWER), fail_on="bug",
         )
         assert result.reopened == [] and result.skipped
         host.reply_to_review_comment.assert_not_called()
+
+    def test_a_maintainers_link_does_not_hold_the_bug_back(self) -> None:
+        # Not raised again on the linked thread; but a person's link holds no
+        # bug (the hold audit's part (b)), and the thread's root passes the
+        # check, so the bug is posted.
+        host, result = self._post(
+            _root("suggestion"), _finding(), _reply("Tracked in #12", by=MAINTAINER), fail_on="bug",
+        )
+        assert result.reopened == [] and result.skipped == []
+        host.reply_to_review_comment.assert_not_called()
+        assert [(a.step, a.reason) for a in result.audited] == [("existing-thread", "not-gating")]
+        assert cli._blocking(Settings().replace(fail_on="bug"), result.posted, result.reopened)
 
     def test_once_raised_again_it_is_not_raised_again(self) -> None:
         root = _root("suggestion")

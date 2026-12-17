@@ -262,7 +262,7 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   summaries and conversation comments, whether from people, other bots or
   agents, or earlier Answerable runs, resolved or not — and drops a finding
   that repeats feedback that may hold it back: a bug, only Answerable's own
-  finding threads or a thread linked to an issue; a finding that fails the
+  finding threads or a thread Answerable linked to an issue; a finding that fails the
   check, also Answerable's own *Additional findings* lines that fail it and
   feedback by a person with push access; a finding that doesn't, any
   feedback. Other repeats are posted (see

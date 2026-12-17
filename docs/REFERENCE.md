@@ -756,7 +756,8 @@ different severity, folded into a broader comment, or already resolved.
   delete its root.
 - **A persisting bug whose thread no longer needs reopening at posting time**
   is skipped only when the thread still holds it back: one of the reviewer's
-  own finding threads, or one an issue link now tracks. A thread that is
+  own finding threads, or one the reviewer's own *Tracked in #N* reply now
+  links to an issue (a link by a person holds no bug back). A thread that is
   gone, or no longer one of those, gates nothing, so the bug is posted as a
   new finding instead, and so is every bug, or other finding that fails the
   check, the dedupe dropped only because that thread was being reopened. Both
@@ -803,8 +804,10 @@ different severity, folded into a broader comment, or already resolved.
   so dropping the bug would let a verified, still-present bug pass the run.
   The reviewer's own findings are threads whose root the reviewer wrote,
   shaped like a finding (severity icon, bold title), and nobody else edited.
-  A thread an [issue link](#who-can-keep-a-finding-from-being-posted) tracks,
-  or one another finding of the run is reopening, still holds a bug back.
+  A thread the reviewer's own *Tracked in #N* reply links to an issue, or
+  one another finding of the run is reopening, still holds a bug back. An
+  [issue link](#who-can-keep-a-finding-from-being-posted) by a person holds
+  only a nit or suggestion back: the issue it names may be about anything.
 - **A nit or suggestion that fails the check** ([`fail-on`](#gate-policy),
   `pre-existing`; under the defaults every finding does) is posted for the
   same reason when the item it repeats is none of the threads that hold a
@@ -1290,13 +1293,16 @@ Nor does it when either identity can't be read.
 - **Dedupe.** Items by the pull request's author, or edited by someone else,
   are shown to the dedupe session as context only, and a finding is never a
   duplicate of one. A bug is dropped as a duplicate only of one of the
-  reviewer's own finding threads, or a thread an issue link tracks: a bug
-  that repeats anyone else's open thread, a reply by anyone but the reviewer
-  on any thread, a review summary or a conversation comment is posted. A nit or suggestion that fails the check is dropped
-  only as a duplicate of one of those threads, of one of the reviewer's own
-  review bodies whose *Additional findings* lines at its place fail the
-  check too, or of an item by a person with push access, as for an issue
-  link; one that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+  reviewer's own finding threads, or a thread the reviewer's own *Tracked
+  in #N* reply links to an issue: a bug that repeats a thread only a
+  person's reply links to an issue, anyone else's open thread, a reply by
+  anyone but the reviewer on any thread, a review summary or a
+  conversation comment is posted. A nit or suggestion that fails the check
+  is dropped only as a duplicate of one of those threads, of a thread a
+  person's reply links to an issue, of one of the reviewer's own review
+  bodies whose *Additional findings* lines at its place fail the check
+  too, or of an item by a person with push access, as for an issue link;
+  one that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
   The [hold audit](#the-hold-audit) then checks the item is at the
   finding's place and still gates it.
 
@@ -1339,7 +1345,8 @@ honest:
   not a bot, not the reviewer and not the pull request's author, edited by
   nobody else; a thread of theirs, or a reply on one, must be at the
   finding's place. Or a thread at its place that such a person's reply
-  links to an issue.
+  links to an issue: a bug found again there is posted, even on the
+  reviewer's own resolved thread, which a step skipped for its link.
 - **An issue.** An open issue that tracks the finding (as above; the audit
   reads them for a finding nothing else holds, as the issue filter would
   have had the finding reached it), or one this run filed for it when it
@@ -1583,7 +1590,7 @@ This is always on.
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open and gates no less strictly (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
+| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open and gates no less strictly (or was resolved with an issue link: for a bug, the reviewer's own *Tracked in #N* reply). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
 | `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding. With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
@@ -2279,8 +2286,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   finding matching someone else's thread, open or resolved, is posted, and
   that thread is never reopened (its author can delete its root, and a
   finding that lived only as a reply there would go with it). So is a bug
-  the dedupe session matches to someone else's thread, unless an issue link
-  tracks it, and a nit or suggestion that fails the check, unless the
+  the dedupe session matches to someone else's thread, unless the
+  reviewer's own *Tracked in #N* reply links it to an issue, and a nit or
+  suggestion that fails the check, unless an issue link tracks it or the
   thread's author is a person with push access;
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless

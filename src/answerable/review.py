@@ -3364,21 +3364,49 @@ class PRReviewer:
         that the defect persists (in *reopening*: only the reviewer's own
         threads are), or one a reply that may link it names an issue on
         (:meth:`_thread_has_issue_link`).  At the finding's place
-        (:meth:`_at_place`).  And still gating: a reopened or linked thread
-        does; with *escalating* (a dry run) so does one that would escalate
-        the finding (:meth:`_escalates`); otherwise :meth:`_thread_gates`.
+        (:meth:`_at_place`).  And still gating: a reopened thread does, and
+        so does a linked one whose link holds the finding
+        (:meth:`_link_holds`); with *escalating* (a dry run) so does one
+        that would escalate the finding (:meth:`_escalates`); otherwise,
+        for one of the reviewer's own finding threads,
+        :meth:`_thread_gates`.  A thread only a person's link makes a record
+        holds no bug.
         """
         reopened = thread.thread_id in reopening
         linked = self._thread_has_issue_link(thread, ctx)
-        if not (reopened or linked or self._is_own_finding_thread(thread, ctx)):
+        own = self._is_own_finding_thread(thread, ctx)
+        if not (reopened or linked or own):
             return "untrusted"
         if not self._at_place(finding, thread, ctx):
             return "elsewhere"
-        if reopened or linked:
+        if reopened or (linked and self._link_holds(finding, thread, ctx)):
             return None
         if escalating and self._escalates(finding, thread, ctx):
             return None
+        if not own:
+            # Only a person's link makes it a record, and a person's record
+            # holds no bug (part (b)).
+            return "not-gating"
         return None if self._thread_gates(finding, thread, ctx) else "not-gating"
+
+    def _link_holds(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Whether a reply that links *thread* to an issue
+        (:meth:`_reply_may_link`) holds *finding* back.
+
+        The reviewer's own "Tracked in #N" escalation reply holds any finding
+        at its place (part (c) of :mod:`answerable.holds`).  A person's link
+        reply is a person's record (part (b)): it holds a nit or suggestion
+        only, never a bug, as the issue it names may be about anything.
+        """
+        bug = gate_severity(finding) == "bug"
+        for body, by in thread.replies():
+            if not self._links_issue(body) or not self._reply_may_link(body, by, ctx):
+                continue
+            if not bug or ctx.is_reviewer(by.author):
+                return True
+        return False
 
     def _cited_hold(
         self,
