@@ -504,6 +504,14 @@ The job's name must be the required check's name, so the merge queue waits for
 it. The audit reads the pull request as it is when the queue runs, so answers
 given while the pull request waits in the queue count.
 
+Each queue entry's replies check audits only that entry's pull request, not
+the ones ahead of it in its group. So keep the merge queue's *Only merge
+non-failing pull requests* setting on (a ruleset's `grouping_strategy:
+ALLGREEN`). With it off (`HEADGREEN`), GitHub merges a whole group once the
+last entry's checks pass, so an earlier pull request whose own replies check
+failed in the queue (an answer was deleted or edited while it waited) merges
+too.
+
 ## Team instructions and context
 
 The review and verification prompts can carry the team's instructions. They

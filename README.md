@@ -155,7 +155,9 @@ the checks; they need a workflow on `issue_comment` with `mode: command`
 
 **Merge queue.** Add `merge_group:` to the `on:` of the workflow with the
 replies job. In the queue, every mode runs the replies check, with no Claude
-credential ([Merge queue](docs/REFERENCE.md#merge-queue)).
+credential ([Merge queue](docs/REFERENCE.md#merge-queue)). Keep the queue's
+*Only merge non-failing pull requests* setting on: each entry's check audits
+only its own pull request.
 
 **Pull requests from forks.** They get no repository secrets and a read-only
 token, so skip the review there, and keep the replies job, which needs
