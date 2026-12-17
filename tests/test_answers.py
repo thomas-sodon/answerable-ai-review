@@ -40,6 +40,7 @@ from answerable.review import (
     UnrepliedComments,
     _has_verdict,
     _overflow_fingerprint,
+    _parse_overflow_ack,
     _read_reply,
 )
 from answerable.sdk import QueryResult, QueryUsage
@@ -638,6 +639,13 @@ def test_an_acknowledgement_is_the_comments_own_words(body: str, counts: bool) -
     report = PRReviewer("o/r", code_host=_overflow_host([finding], ("dev", text))).find_unreplied_comments(1)
     assert (report.overflow == []) is counts
     assert bool(report.overflow_notes) is not counts  # and the log says why
+
+
+def test_a_nul_character_does_not_pass_for_the_overflow_marker() -> None:
+    """Such a comment would skip the check of who wrote it."""
+    line = "of-aaaaaaaa — fixed in abc1234"
+    assert _parse_overflow_ack([f"\0\n{line}"]) == set()
+    assert _parse_overflow_ack([f"{_OVERFLOW_ACK_SENTINEL}\n\0{line}"]) == {"of-aaaaaaaa"}
 
 
 def test_overflow_acknowledgement_by_a_trusted_bot() -> None:

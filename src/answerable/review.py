@@ -1018,9 +1018,9 @@ def _ack_lines(body: str) -> list[str]:
     acknowledgement (:func:`_prose_lines`): someone who quotes a roll-up to turn
     it down doesn't repeat it.
     """
-    # The marker is an HTML comment itself, so swap it for a character that a
-    # comment can't hold before those are dropped.
-    lines = _prose_lines(body.replace(_OVERFLOW_ACK_SENTINEL, "\0"))
+    # The marker is an HTML comment itself, so swap it for a character before
+    # those are dropped.  One already in the comment must not pass for it.
+    lines = _prose_lines(body.replace("\0", " ").replace(_OVERFLOW_ACK_SENTINEL, "\0"))
     if not any("\0" in line for line in lines):
         return []
     return [line.replace("\0", " ").strip() for line in lines]
@@ -3442,12 +3442,12 @@ class PRReviewer:
         findings = self._filter_tracked_findings(findings)
         filtered = [f for f in post_disagreement if f not in findings]
 
-        persist_reopen, persist_skip, persist_filtered = self._recheck_persisting(
+        persist_reopen, persist_new, persist_skip, persist_filtered = self._recheck_persisting(
             persisting or [], threads,
         )
         filtered.extend(persist_filtered)
 
-        if not findings and not persist_reopen:
+        if not findings and not persist_reopen and not persist_new:
             logger.info(
                 "No findings left to post — %d filtered, %d escalated",
                 len(filtered), len(disputed),
@@ -3465,6 +3465,7 @@ class PRReviewer:
             )
         else:
             new_findings, skip, reopen = [], [], []
+        new_findings = [*new_findings, *persist_new]
         skip.extend(persist_skip)
 
         # Reply on, and unresolve, resolved threads where the defect persists —
@@ -3516,28 +3517,33 @@ class PRReviewer:
         list[tuple[ReviewFinding, ReviewThread]],
         list[ReviewFinding],
         list[ReviewFinding],
+        list[ReviewFinding],
     ]:
-        """Split *persisting* into ``(reopen, skip, filtered)`` against fresh state.
+        """Split *persisting* into ``(reopen, new, skip, filtered)`` against fresh state.
 
         The dedupe session saw the threads as they were during the review; by
         posting time a thread may have been unresolved, linked to an issue, or
         deleted.  Each entry is looked up again by thread ID in *threads* and
         re-checked with :meth:`_should_reopen`; an entry whose finding an open
-        issue now tracks is filtered.
+        issue now tracks is filtered.  One whose thread is gone, or is open but
+        can't hold the finding back (:meth:`_holds_back`), is posted as new.
         """
         if not persisting:
-            return [], [], []
+            return [], [], [], []
         by_id = {t.thread_id: t for t in threads}
         issues = self._tracking_issues() or []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
+        new: list[ReviewFinding] = []
         skip: list[ReviewFinding] = []
         filtered: list[ReviewFinding] = []
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            if thread is None or not self._should_reopen(finding, thread):
+            if thread is not None and not self._holds_back(finding, thread):
+                thread = None
+            if thread is not None and not self._should_reopen(finding, thread):
                 logger.info(
-                    "Not reopening thread for '%s' in %s — it is gone, open, "
+                    "Not reopening thread for '%s' in %s — it is open, answered "
                     "or issue-linked now",
                     finding.title, finding.file,
                 )
@@ -3548,9 +3554,11 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 filtered.append(finding)
+            elif thread is None:
+                new.append(finding)
             else:
                 reopen.append((finding, thread))
-        return reopen, skip, filtered
+        return reopen, new, skip, filtered
 
     # ------------------------------------------------------------------
     # Reply-coverage audit (read-only, makes no model call)
