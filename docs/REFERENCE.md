@@ -43,7 +43,10 @@ fix check) runs with the same limits, set in `src/answerable/sdk.py`:
 | `verbatim_prompts` | `True` | `@/path` in the PR text or diff stays text. Otherwise Claude Code replaces it with the file's content, without a permission check |
 
 A call to any other tool, even one Claude Code refused, is logged and fails the
-run. A refused read outside the working directory doesn't fail it: the model
+run. The one exception is `StructuredOutput`, Claude Code's own tool for handing
+back a JSON answer. The model sometimes tries it without having been given it;
+Claude Code refuses, and the model then answers in text. A fourth such call in
+one session does fail the run. A refused read outside the working directory doesn't fail it: the model
 sees the refusal and carries on.
 
 **Unusable answers.** An answer that isn't readable JSON of the form the prompt
