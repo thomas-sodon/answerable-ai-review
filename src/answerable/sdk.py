@@ -239,6 +239,10 @@ class RunStats:
     (:mod:`answerable.caps`).  ``models`` counts sessions per model that
     served them, as the CLI reports (``ResultMessage.model_usage``), and
     ``fallback_sessions`` those the configured model did not serve.
+    ``unreported_cost_sessions`` counts sessions that started but stopped
+    before the CLI reported their cost (the timeout cap, a crash, a
+    disallowed tool): each is in ``cost_usd`` at all it was allowed to spend
+    (its ``max_budget_usd``), or not at all when it had no such cap.
     """
 
     sessions: int = 0
@@ -247,6 +251,7 @@ class RunStats:
     caps: Counter[str] = field(default_factory=Counter)
     models: Counter[str] = field(default_factory=Counter)
     fallback_sessions: int = 0
+    unreported_cost_sessions: int = 0
 
 
 @dataclass
@@ -406,6 +411,23 @@ def _record_models(stats: RunStats, result: ResultMessage, configured: str | Non
     return models
 
 
+def _unreported_cost(stats: RunStats, bound: float | None) -> None:
+    """Count a session that stopped before the CLI reported its cost.
+
+    It may have spent up to *bound*, its ``max_budget_usd``, which the CLI
+    holds it to; so that is what it costs the run, and later sessions get
+    only what is left.  Without a bound its cost is unknown.
+    """
+    stats.unreported_cost_sessions += 1
+    if bound is not None:
+        stats.cost_usd = (stats.cost_usd or 0.0) + float(bound)
+        logger.warning(
+            "Claude session stopped before it reported its cost; counting all of its share, $%.2f", bound,
+        )
+    else:
+        logger.warning("Claude session stopped before it reported its cost; its cost is unknown")
+
+
 def _session_cap(stats: RunStats, error: SessionCapError) -> SessionCapError:
     """Count *error* in *stats* and log it; returns it for ``raise``."""
     stats.caps[error.kind] += 1
@@ -445,7 +467,9 @@ async def query(
     A session stopped by ``max_turns``, by its share of the run's budget or
     by ``timeout_seconds`` raises :class:`~answerable.caps.SessionCapError`,
     and is not retried; so does an attempt the budget has no room for.
-    Every attempt's reported cost is added to the stats either way.
+    Every attempt's reported cost is added to the stats either way; an
+    attempt that started but stopped before the CLI reported a cost counts
+    at its ``max_budget_usd`` (see :class:`RunStats`).
     """
     sdk_kwargs: dict[str, Any] = {"prompt": prompt}
     sdk_opts: dict[str, Any] = dict(_SESSION_LIMITS)
@@ -523,6 +547,7 @@ async def query(
                 system=system, prompt=prompt,
             )
         failure: str | None = "interrupted"
+        started = False  # The CLI sent a message, so it may have called the model
         try:
             tool_calls: list[ToolCall] = []
             tool_call_by_id: dict[str, ToolCall] = {}
@@ -534,6 +559,7 @@ async def query(
             try:
                 async with deadline if deadline is not None else contextlib.nullcontext():
                     async for message in messages:
+                        started = True
                         if transcript is not None:
                             transcript.message(message)
                         if isinstance(message, AssistantMessage):
@@ -661,6 +687,8 @@ async def query(
                 if last.total_cost_usd is not None:
                     stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd
                 _record_models(stats, last, opts.model)
+            elif started:
+                _unreported_cost(stats, attempt_opts.get("max_budget_usd"))
             if opts.budget is not None:
                 opts.budget.release(reserved)
 

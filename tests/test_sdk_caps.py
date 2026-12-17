@@ -14,10 +14,10 @@ from unittest.mock import AsyncMock, patch
 import claude_agent_sdk
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions, ResultError
-from claude_agent_sdk.types import ResultMessage
+from claude_agent_sdk.types import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock
 
 from answerable.caps import RunBudget, SessionCapError
-from answerable.sdk import QueryOptions, RunStats, query, sdk_versions
+from answerable.sdk import DisallowedToolError, QueryOptions, RunStats, query, sdk_versions
 
 
 def _result(**overrides: Any) -> ResultMessage:
@@ -233,6 +233,86 @@ class TestBudget:
         with pytest.raises(SessionCapError):
             await _run(_Session(_cap_error("error_max_budget_usd", cost=0.5)), QueryOptions(stats=stats, budget=budget))
         assert budget.reserve() == pytest.approx(0.45)
+
+
+def _said(text: str = "working") -> AssistantMessage:
+    return AssistantMessage(content=[TextBlock(text=text)], model="main-model")
+
+
+class TestCostWithoutAReport:
+    """A session that started but stopped before Claude Code reported its
+    cost counts at all it was allowed to spend, so the budget stays honest."""
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_after_spending_counts_the_whole_share(self) -> None:
+        stats = RunStats()
+        budget = RunBudget(2.0, lambda: stats.cost_usd)
+
+        def start(**kwargs: Any) -> Any:
+            async def gen() -> Any:
+                yield _said()
+                await asyncio.Event().wait()
+
+            return gen()
+
+        with patch("answerable.sdk._query", side_effect=start), pytest.raises(SessionCapError) as exc:
+            await query(prompt="p", options=QueryOptions(stats=stats, budget=budget, timeout_seconds=0.05))
+        assert exc.value.kind == "timeout"
+        assert stats.cost_usd == pytest.approx(1.8)
+        assert stats.unreported_cost_sessions == 1
+        assert budget.reserve() == pytest.approx(0.9 * (2.0 - 1.8))
+
+    @pytest.mark.asyncio
+    async def test_a_crash_after_spending_counts_and_the_retry_gets_what_is_left(self) -> None:
+        stats = RunStats()
+        budget = RunBudget(1.0, lambda: stats.cost_usd)
+        session = _Session(
+            [SystemMessage(subtype="init", data={}), _said(), RuntimeError("Command failed with exit code 1")],
+            [_result(total_cost_usd=0.04)],
+        )
+        result = await _run(session, QueryOptions(stats=stats, budget=budget))
+        assert result.response == "ok"
+        assert [o.max_budget_usd for o in session.options] == [0.9, 0.09]
+        assert stats.cost_usd == pytest.approx(0.94)
+        assert stats.unreported_cost_sessions == 1
+
+    @pytest.mark.asyncio
+    async def test_a_disallowed_tool_counts_its_max_budget(self) -> None:
+        stats = RunStats()
+        message = AssistantMessage(content=[ToolUseBlock(id="1", name="Bash", input={})], model="main-model")
+        with pytest.raises(DisallowedToolError):
+            await _run(_Session([message, _result()]), QueryOptions(stats=stats, max_budget_usd=0.3))
+        assert stats.cost_usd == pytest.approx(0.3)
+        assert stats.unreported_cost_sessions == 1
+
+    @pytest.mark.asyncio
+    async def test_without_a_cap_the_cost_is_unknown(self, caplog: pytest.LogCaptureFixture) -> None:
+        stats = RunStats()
+        with caplog.at_level(logging.WARNING, logger="answerable"), pytest.raises(ValueError):
+            await _run(_Session([_said(), ValueError("boom")]), QueryOptions(stats=stats))
+        assert stats.cost_usd is None
+        assert stats.unreported_cost_sessions == 1
+        assert "before it reported its cost" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_session_that_never_started_costs_nothing(self) -> None:
+        # A stalled handshake: the CLI sent nothing, so it called no model.
+        stats = RunStats()
+        budget = RunBudget(1.0, lambda: stats.cost_usd)
+        session = _Session([Exception("Control request timeout: initialize")], [_result(total_cost_usd=0.1)])
+        await _run(session, QueryOptions(stats=stats, budget=budget))
+        assert [o.max_budget_usd for o in session.options] == [0.9, 0.9]
+        assert stats.cost_usd == pytest.approx(0.1)
+        assert stats.unreported_cost_sessions == 0
+
+    @pytest.mark.asyncio
+    async def test_a_reported_cost_is_not_replaced(self) -> None:
+        stats = RunStats()
+        with pytest.raises(SessionCapError):
+            await _run(_Session([_said(), *_cap_error("error_max_turns", cost=0.2)]),
+                       QueryOptions(stats=stats, max_budget_usd=0.5))
+        assert stats.cost_usd == pytest.approx(0.2)
+        assert stats.unreported_cost_sessions == 0
 
 
 class TestModelControls:

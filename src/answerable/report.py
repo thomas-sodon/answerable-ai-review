@@ -458,6 +458,8 @@ class RunReport:
         caps = sum(stats.caps.values())
         if caps:
             rows.append(("Sessions stopped at a cap", str(caps)))
+        if stats.unreported_cost_sessions:
+            rows.append(("Sessions stopped before reporting their cost", str(stats.unreported_cost_sessions)))
         cost = self._cost()
         if cost is not None:
             rows.append(("Estimated cost (USD)", f"{cost:.2f}"))

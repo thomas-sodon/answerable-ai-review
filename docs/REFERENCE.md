@@ -126,7 +126,12 @@ of it, divided by the number of sessions starting together (the parts of a
 split review, and their verification and fix checks). A retry is held to what
 is left then. No session starts with less than $0.05 of its share. The cap is
 Claude Code's own estimate of the cost, which can go past it, hence the
-headroom. Every session counts, retried and failed ones too.
+headroom. Every session counts, retried and failed ones too. A session that
+stops after it started but before Claude Code reported its cost (at the
+`session_timeout_minutes` cap, in a crash, or at a tool it wasn't given) counts
+as its whole share, as it may have spent that much. Without `max_cost_usd` the
+cost of such a session is unknown and left out; the job summary counts these
+sessions.
 
 **When a session reaches a cap** (`max_turns`, its share of `max_cost_usd`, or
 `session_timeout_minutes`), it is stopped and not retried, and its cost still
@@ -1463,7 +1468,7 @@ review:
 | `skipped_reason` | Why the review was [skipped](#skipping-a-review): `draft`, `base-branch`, `missing-label`, `label` or `author`; `null` when it wasn't |
 | `config_source` | Where the settings file came from: `default-branch`, `local`, or `none` (no file, or it did not parse) |
 | `duration_seconds` | Wall-clock time |
-| `estimated_cost_usd` | Sum of the costs the SDK reported; `null` if none did |
+| `estimated_cost_usd` | Sum of the costs the SDK reported, plus the whole budget share of each session that stopped before reporting its cost ([Budget](#models-effort-and-caps)); `null` if there were none |
 | `provider` | The `provider` setting |
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
 | `fallback_sessions` | Sessions the configured model didn't serve |

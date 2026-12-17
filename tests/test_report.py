@@ -267,11 +267,17 @@ class TestSessionsInTheReport:
         assert "| Sessions stopped at a cap | 2 |" in text
         assert "Models: `main-model`, `spare-model`." in text
 
+    def test_sessions_without_a_reported_cost(self) -> None:
+        report = _report(stats=RunStats(sessions=2, cost_usd=0.9, unreported_cost_sessions=1))
+        report.finish(0)
+        assert "| Sessions stopped before reporting their cost | 1 |" in report.summary_markdown()
+
     def test_quiet_without_caps_or_models(self) -> None:
         report = _report(stats=RunStats(sessions=1))
         report.finish(0)
         text = report.summary_markdown()
         assert "another model" not in text and "at a cap" not in text and "Models:" not in text
+        assert "reporting their cost" not in text
 
     def test_a_hostile_model_name_stays_in_a_code_span(self) -> None:
         report = _report(stats=RunStats(sessions=1, models=Counter({HOSTILE: 1})))
