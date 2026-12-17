@@ -2091,15 +2091,33 @@ class PRReviewer:
         Returns a mapping of file path to the set of line numbers (in the
         new version of the file) that appear in diff hunks — these are the
         lines GitHub allows inline review comments on.
+
+        A file's name comes only from its header lines, those between its
+        ``diff --git`` line and its first hunk: inside a hunk an added line
+        ``++ b/x`` shows as ``+++ b/x``, and a hunk line never starts with
+        ``diff --git``.  Lines end only at ``\n``, as in git's diffs.
         """
         result: dict[str, set[int]] = {}
         current_file: str | None = None
         new_line = 0
+        in_header = True
 
-        for raw_line in diff.splitlines():
-            # Detect file header: "diff --git a/old b/new" or "+++ b/path"
-            # (the name as git writes it: C-quoted, or with a tab after a space).
-            if raw_line.startswith("+++ "):
+        for raw_line in diff.removesuffix("\n").split("\n"):
+            if raw_line.startswith("diff --git "):
+                in_header = True
+                current_file = None
+                continue
+
+            # Hunk header: @@ -old_start,old_count +new_start,new_count @@
+            hunk_match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw_line)
+            if hunk_match:
+                in_header = False
+                new_line = int(hunk_match.group(1))
+                continue
+
+            # File header: "+++ b/path" (the name as git writes it: C-quoted,
+            # or with a tab after a space).
+            if in_header and raw_line.startswith("+++ "):
                 name = git_name(raw_line[4:])
                 if name.startswith("b/") and name[2:]:
                     current_file = name[2:]
@@ -2108,12 +2126,6 @@ class PRReviewer:
                     # Deleted file (+++ /dev/null) — clear current_file so
                     # subsequent hunk lines are not attributed to a wrong file.
                     current_file = None
-                continue
-
-            # Hunk header: @@ -old_start,old_count +new_start,new_count @@
-            hunk_match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw_line)
-            if hunk_match:
-                new_line = int(hunk_match.group(1))
                 continue
 
             # Skip inter-file diff metadata that appears between hunks

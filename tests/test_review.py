@@ -356,6 +356,45 @@ def test_parse_diff_lines_reads_names_as_git_writes_them() -> None:
     assert PRReviewer._parse_diff_lines(diff) == {"docs/a b.txt": {1, 2}, "café x.py": {1}}
 
 
+def test_parse_diff_lines_reads_file_names_only_from_headers() -> None:
+    """An added line ``++ b/x`` shows as ``+++ b/x``: inside a hunk it is the
+    file's own line, never the header of another file."""
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1,4 @@\n"
+        " a\n"
+        "+++ b/secrets.py\n"
+        "+x = 1\n"
+        "+y = 2\n"
+        "diff --git a/b.py b/b.py\n"
+        "--- a/b.py\n"
+        "+++ b/b.py\n"
+        "@@ -3 +3,2 @@\n"
+        " c\n"
+        "+d\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"app.py": {1, 2, 3, 4}, "b.py": {3, 4}}
+
+
+def test_parse_diff_lines_ends_lines_only_at_newlines() -> None:
+    """git ends a diff's lines only at ``\\n``: a form feed, next-line or line
+    separator inside an added line starts no header and no hunk."""
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1,5 @@\n"
+        " a\n"
+        "+b\x0cdiff --git a/s.py b/s.py\n"
+        "+\u2028+++ b/secrets.py\n"
+        "+\x85@@ -1 +1 @@\n"
+        "+y\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"app.py": {1, 2, 3, 4, 5}}
+
+
 # ------------------------------------------------------------------
 # review (async)
 # ------------------------------------------------------------------
