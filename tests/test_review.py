@@ -2300,6 +2300,8 @@ _AI_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
     "- Tracked in #42", "1. Tracked in #42", "Two things\n* **Tracked** in #42", "Two things:\n- `load()` stays\n- [x] Tracked in #42",
     "Real, but `load()` is older than this PR.\n\nTracked in #42 with the `save()` fix.",
     "Out of scope here.\nTracked in #42", "```python\nload(None)\n```\n\nTracked in #42",
+    "```\nload(None)\n```\nTracked in #42", "- ```\n  load(None)\n  ```\n\nTracked in #42",
+    "```load()``` is older.\n\nTracked in #42", "1. Real\n\n    Tracked in #42",
     "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
 ])
 def test_thread_has_issue_link(reply: str) -> None:
@@ -2327,6 +2329,9 @@ def test_thread_has_issue_link(reply: str) -> None:
     # Quotes and code
     "> Tracked in #42\n\nThat one is unrelated.", "- > Tracked in #42",
     "Removed `# TODO: tracked in #42`", "Fixed:\n```diff\n-# tracked in #42\n```", "```\ntracked in #42\n```",
+    "```\nLoad the config.\n\nTracked in #42\n```", "- ~~~md\n  Done.\n\n  Tracked in #42\n  ~~~",
+    "````\n```\n\nTracked in #42\n````", "```\nnever closed\n\nTracked in #42",
+    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43",
 ])
 def test_thread_has_no_issue_link(reply: str) -> None:
     assert PRReviewer._thread_has_issue_link(_make_thread(replies=(reply,))) is False
@@ -2341,7 +2346,7 @@ def test_issue_named_by_the_reviewer_itself_is_not_a_link() -> None:
 
 
 @pytest.mark.parametrize("run", [
-    "*", "_", ":", " ", ". ", ", ", "[", "(", "a-", "a/", "`", "` ", "tracked ", "tracked [", "tracked #1 ",
+    "*", "_", ":", " ", ". ", "~", "- ", "\n", "```\n", "- x\n", ", ", "[", "(", "a-", "a/", "`", "` ", "tracked ", "tracked [", "tracked #1 ",
     "not tracked #1 ", "it ", "\u2014 ",
 ])
 def test_issue_link_long_runs_stay_fast(run: str) -> None:

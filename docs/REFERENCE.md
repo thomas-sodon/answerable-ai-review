@@ -580,5 +580,5 @@ and an explanation after it. Put it in a paragraph of its own, or after a line t
 ends a sentence.
 
 Nothing else counts: not `fixed by #12`, `see #12` or `opened #12`, not the words
-further on in a line ("the other callers are tracked in #12"), not a question or a
-quote, and not an issue named in the reviewer's own finding.
+further on in a line ("the other callers are tracked in #12"), not a question, a
+quote or code, and not an issue named in the reviewer's own finding.

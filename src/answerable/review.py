@@ -72,16 +72,34 @@ _TRACKED_RE = re.compile(
     re.IGNORECASE,
 )
 
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])\s+")
+# A line that opens a code block.  Backticks later on the line make it inline code.
+_FENCE_OPEN_RE = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+
 
 def _says_tracked(body: str) -> bool:
     """Whether a comment says that an issue tracks the finding it is about.
 
     Any other mention of an issue or PR ("Fixed by #42", "the same shape as
-    #12") is only that.  The line has to start a paragraph or list item or follow
-    a finished one, so that a sentence wrapped before "tracked" isn't cut in two.
+    #12") is only that, and so is code.  The line has to start a paragraph or list
+    item or follow a finished one, so that a sentence wrapped before "tracked"
+    isn't cut in two.
     """
-    previous = ""
-    for line in map(str.strip, body.splitlines()):
+    previous = fence = ""
+    in_list = False  # indented text belongs to the item, and isn't code
+    for raw in body.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        marker = _LIST_MARKER_RE.match(line)
+        in_list = in_list or marker is not None
+        if opened := _FENCE_OPEN_RE.match(line, marker.end() if marker else 0):
+            fence, previous = opened[0], ""
+            continue
+        if not previous and not in_list and raw.expandtabs(4).startswith("    "):
+            continue
         match = _TRACKED_RE.match(line)
         if match and (not previous or previous.endswith((".", "!")) or match["item"]):
             return True
