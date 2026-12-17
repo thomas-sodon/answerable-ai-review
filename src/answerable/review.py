@@ -3624,7 +3624,8 @@ class PRReviewer:
                 "Hold audit: %s %s '%s' in %s:%d (held back as %s) — %s",
                 REASONS[reason], gate_severity(finding) or finding.severity, finding.title,
                 finding.file, finding.line, entry.step,
-                "posting it" if not escalating else "counting it as posted",
+                "restoring it to the new findings" if not escalating
+                else "counting it with the new findings",
             )
             audited.append(AuditedFinding(finding=finding, step=entry.step, reason=reason))
         return audited

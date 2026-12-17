@@ -686,13 +686,14 @@ class _Branch:
 
 
 def _main(tmp_path: Path, *argv: str, env: dict[str, str] | None = None,
-          result: FakeResult | None = None) -> tuple[int, dict[str, Any], MagicMock]:
+          result: FakeResult | None = None,
+          posted: PostReviewResult | None = None) -> tuple[int, dict[str, Any], MagicMock]:
     record = tmp_path / "run.json"
     reviewer = MagicMock(stats=RunStats())
     reviewer.findings_seen = False
     reviewer.stage = "review"
     reviewer.review = AsyncMock(return_value=result or FakeResult())
-    reviewer.post_review.return_value = PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
+    reviewer.post_review.return_value = posted or PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
     reviewer.check_tampering.return_value = []
     pr_host = MagicMock()
     pr_host.get_pr_meta.return_value = PRMeta(author_login="pr-author", base_ref="main")

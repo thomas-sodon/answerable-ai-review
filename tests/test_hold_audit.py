@@ -673,3 +673,47 @@ class TestReporting:
         result = _post(host, duplicates=[_dup(n, by=OUTSIDER, item="C0") for n in nits], settings=settings)
         assert len(result.posted) == 1 and len(result.capped) == 2
         assert len(result.audited) == 3
+
+    def _capped_run(self, host: MagicMock) -> tuple[PostReviewResult, list[ReviewFinding]]:
+        nits = [_nit(f"Typo number {n} in the message", line=10 * n + 2) for n in range(3)]
+        settings = Settings().replace(max_findings=1)
+        result = _post(host, duplicates=[_dup(n, by=OUTSIDER, item="C0") for n in nits], settings=settings)
+        assert len(result.posted) == 1 and len(result.capped) == 2 and len(result.audited) == 3
+        return result, nits
+
+    def test_the_run_record_counts_only_restored_findings_that_were_posted(self, tmp_path: Any) -> None:
+        # max-findings left two of the three restored nits out: they are
+        # listed as capped, never as posted by the hold audit.
+        import test_carry as carry_tests
+
+        result, _ = self._capped_run(_host([]))
+        code, record, _ = carry_tests._main(tmp_path, posted=result)
+        assert code == 1
+        assert record["hold_audit"] == {"untrusted": 1}
+
+    def test_the_summary_lists_only_restored_findings_that_were_posted(self) -> None:
+        result, _ = self._capped_run(_host([]))
+        report = RunReport()
+        log = logging.getLogger("answerable.cli")
+        cli._note_capped(result.capped, log, report)
+        cli._note_hold_audit(result.audited, log, report, capped=result.capped)
+        assert report.hold_audit == {"untrusted": 1}
+        assert [item.title for item in report.hold_audit_items] == [result.posted[0].title]
+        summary = report.summary_markdown()
+        assert "### Posted by the hold audit (1)" in summary
+
+    def test_a_dry_run_lists_only_restored_findings_it_would_post(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        nits = [_nit(f"Typo number {n} in the message", line=10 * n + 2) for n in range(3)]
+        settings = Settings().replace(max_findings=1)
+        result = ReviewResult(
+            findings=[], duplicates=[_dup(n, by=OUTSIDER, item="C0") for n in nits], whole_diff=True,
+        )
+        report = RunReport()
+        with pytest.raises(SystemExit) as stop:
+            cli._finish_dry_run(argparse.Namespace(pr=1), _reviewer(_host([]), settings), report, result, settings)
+        assert stop.value.code == 1 and report.capped == 2
+        assert report.hold_audit == {"untrusted": 1} and len(report.hold_audit_items) == 1
+        out = capsys.readouterr().out
+        assert "Posted by the hold audit (a step held it back): 1" in out

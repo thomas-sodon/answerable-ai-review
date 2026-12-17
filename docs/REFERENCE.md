@@ -1368,7 +1368,9 @@ log, the [run record](#run-record) (`hold_audit`) and the job summary
 (*Posted by the hold audit*) say why, in fixed words: `no-record` (no
 trusted record carries it), `untrusted` (what held it back is not a trusted
 record), `elsewhere` (it is about another place) or `not-gating` (it no
-longer gates the finding). A finding that doesn't fail the check is not
+longer gates the finding). One that `max-findings` then leaves out is not
+posted, so it is counted and listed with the findings left out past
+`max-findings` instead. A finding that doesn't fail the check is not
 re-read: holding it back changes no verdict.
 
 ### Markers
@@ -1772,7 +1774,7 @@ review:
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |
 | `capped` | New findings left out past `max_findings` |
-| `hold_audit` | Findings a posting step held back that the [hold audit](#the-hold-audit) posted, by reason: `no-record`, `untrusted`, `elsewhere`, `not-gating` |
+| `hold_audit` | Findings a posting step held back that the [hold audit](#the-hold-audit) posted, by reason: `no-record`, `untrusted`, `elsewhere`, `not-gating`. One it restored that `max-findings` then left out counts in `capped` only |
 | `context_dirs` | Context directories given to the sessions |
 | `linked_issues` | Linked issues the sessions saw; `null` if no review ran |
 | `event` | `GITHUB_EVENT_NAME`, such as `pull_request` or `merge_group`; `null` outside GitHub Actions and with `--local` |

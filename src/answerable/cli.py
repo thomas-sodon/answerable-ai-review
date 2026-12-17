@@ -1340,7 +1340,9 @@ def _run(
     report.blocking = len(blocking)
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(getattr(post_result, "capped", None), log, report)
-    _note_hold_audit(getattr(post_result, "audited", None), log, report)
+    _note_hold_audit(
+        getattr(post_result, "audited", None), log, report, capped=getattr(post_result, "capped", None),
+    )
     for label, count in (
         ("Tracked by open issues", len(post_result.filtered)),
         ("Matched an existing thread", len(post_result.skipped)),
@@ -1525,14 +1527,26 @@ def _duplicates(result: Any) -> list[Any]:
     return [item for item in items if hasattr(item, "finding")] if isinstance(items, list) else []
 
 
-def _note_hold_audit(audited: object, log: logging.Logger, report: RunReport) -> None:
+def _note_hold_audit(
+    audited: object, log: logging.Logger, report: RunReport, *, capped: object = None,
+) -> None:
     """Count, by reason, and list the findings the hold audit posted
-    (``PostReviewResult.audited``) after a step had held them back."""
+    (``PostReviewResult.audited``) after a step had held them back.
+
+    One that ``max_findings`` then left out (in *capped*) was not posted: it
+    is counted and listed with the capped findings (:func:`_note_capped`)
+    instead.
+    """
     if not isinstance(audited, list):
         return
+    left_out = {id(f) for f in capped} if isinstance(capped, list) else set()
+    restored = 0
     for entry in audited:
         reason = getattr(entry, "reason", None)
         if reason not in HOLD_REASONS:
+            continue
+        if id(getattr(entry, "finding", None)) in left_out:
+            restored += 1
             continue
         report.hold_audit[reason] = report.hold_audit.get(reason, 0) + 1
         report.hold_audit_items.append(ReportItem.of_finding(entry.finding, label=reason))
@@ -1541,6 +1555,11 @@ def _note_hold_audit(audited: object, log: logging.Logger, report: RunReport) ->
             "The hold audit posted %d finding(s) a step had held back: %s",
             sum(report.hold_audit.values()),
             ", ".join(f"{count} {HOLD_REASONS[reason]}" for reason, count in report.hold_audit.items()),
+        )
+    if restored:
+        log.info(
+            "The hold audit restored %d more finding(s) a step had held back, which "
+            "max-findings left out", restored,
         )
 
 
@@ -1857,9 +1876,12 @@ def _finish_dry_run(
             where = f"{t.path}:{t.line}" if t.line else t.path
             title = _extract_thread_title(t.body or "") or "(untitled)"
             _say(f"  {where} — {title}: {ft.reason}")
-    if audited:
-        _say(f"Posted by the hold audit (a step held it back): {len(audited)}")
-        for a in audited:
+    # One max-findings leaves out is listed with the noise settings' below.
+    left_out = {id(f) for f in capped}
+    shown = [a for a in audited if id(a.finding) not in left_out]
+    if shown:
+        _say(f"Posted by the hold audit (a step held it back): {len(shown)}")
+        for a in shown:
             f = a.finding
             _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title} ({HOLD_REASONS.get(a.reason, a.reason)})")
     held = [*_suppressed(result), *((f, CAPPED_REASON) for f in capped)]
@@ -1872,7 +1894,7 @@ def _finish_dry_run(
     report.posted_heading = "Would be posted or reopened"
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(capped, log, report)
-    _note_hold_audit(audited, log, report)
+    _note_hold_audit(audited, log, report, capped=capped)
     decision = decide_exit(_exit_inputs(
         "dry-run", settings, report, result, unusable=bool(result.unusable),
         blocking_posted=len(blocking),
