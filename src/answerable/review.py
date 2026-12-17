@@ -612,12 +612,36 @@ def _extract_overflow_block(body: str) -> str | None:
     return "\n".join(lines) if lines else None
 
 
+def _unshown_path(file: str) -> str:
+    """The path an overflow line's *file* field shows.
+
+    :func:`_shown_path` puts a path with markup characters (``app/[slug]/x``)
+    in a code span; v0.2.0 showed every path bare.  The span is taken off
+    when it is exactly the one :func:`~answerable.sanitize.markdown_path`
+    writes for the text inside, so both renderings of one finding parse to
+    the same path, and so the same merge key (:func:`_overflow_merge_key`).
+    Anything else, a bare path included, is returned as written.  A path
+    clipped at :data:`_PATH_CHARS`, or with hidden characters (shown as
+    U+FFFD), cannot be recovered.
+    """
+    fence = len(file) - len(file.lstrip("`"))
+    if not fence or len(file) <= 2 * fence:
+        return file
+    inner = file[fence:-fence]
+    candidates = [inner[1:-1], inner] if inner.startswith(" ") and inner.endswith(" ") else [inner]
+    for path in candidates:
+        if path and markdown_path(path) == file:
+            return path
+    return file
+
+
 def _parse_overflow_findings(body: str) -> list[OverflowFinding]:
     """Parse every overflow finding rendered in a review *body*.
 
     Reads the sentinel-delimited block (legacy-header fallback), parsing each
     bullet across all severities.  Uses the embedded ``of-<hash>`` handle when
-    present, otherwise recomputes it via :func:`_overflow_fingerprint`.  A line
+    present, otherwise recomputes it via :func:`_overflow_fingerprint`.  A path
+    shown as a code span is read without it (:func:`_unshown_path`).  A line
     that does not match the rendered shape is skipped without raising.
     """
     block = _extract_overflow_block(body)
@@ -629,6 +653,7 @@ def _parse_overflow_findings(body: str) -> list[OverflowFinding]:
         if match is None:
             continue
         handle, file, line_str, severity, title, description = match.groups()
+        file = _unshown_path(file)
         title = title.strip()
         line_no = int(line_str)
         fingerprint = handle or _overflow_fingerprint(

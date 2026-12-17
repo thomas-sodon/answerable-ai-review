@@ -35,6 +35,7 @@ from answerable.review import (
     _extract_thread_title,
     _fuzzy_title_match,
     _legacy_overflow_fingerprint,
+    _merge_overflow_blocks,
     _normalize_title,
     _overflow_fingerprint,
     _parse_overflow_ack,
@@ -1172,6 +1173,43 @@ def test_parse_overflow_findings_empty_description_form() -> None:
     assert len(parsed) == 1
     assert parsed[0].title == "Lone title"
     assert parsed[0].description == ""
+
+
+@pytest.mark.parametrize(("path", "shown"), [
+    ("app/[slug]/page.tsx", "`app/[slug]/page.tsx`"),
+    ("routes/$id.tsx", "`routes/$id.tsx`"),
+    ("packages/@scope/x", "`packages/@scope/x`"),
+    ("a`b.py", "``a`b.py``"),
+])
+def test_a_path_shown_as_code_parses_back_and_merges_with_a_v020_line(path: str, shown: str) -> None:
+    """An overflow line shows such a path as a code span; the reader takes the
+    span off, so a v0.2.0 line (the bare path) and a new line for the same
+    finding are one entry with the path itself."""
+    finding = ReviewFinding(file=path, line=12, severity="bug", title="Null deref",
+                            description="d", fix_plan="p")
+    new_body = _reviewer()._build_review_payload([finding], {}, "Summary")["body"]
+    assert f"**{shown}:12**" in new_body
+    handle = _overflow_fingerprint(finding)
+    old_body = (
+        f"Summary\n\n{_OVERFLOW_LEGACY_HEADER}\n{_OVERFLOW_SENTINEL_OPEN}\n"
+        f"- {handle} **{path}:12** [bug] — Null deref: d\n{_OVERFLOW_SENTINEL_CLOSE}\n"
+    )
+    (parsed,) = _parse_overflow_findings(new_body)
+    assert (parsed.file, parsed.fingerprint) == (path, handle)
+    merged = _merge_overflow_blocks([(old_body, "v0.2.0"), (new_body, "new")])
+    assert [(f.file, f.fingerprint) for f, _ in merged] == [(path, handle)]
+
+
+def test_a_bare_path_with_backticks_is_kept_as_written() -> None:
+    """A v0.2.0 line showing a path that starts and ends with a backtick is no
+    code span of the reader's: the path stays as written."""
+    body = (
+        f"{_OVERFLOW_SENTINEL_OPEN}\n"
+        "- **`x`:3** [bug] — Odd name: d\n"
+        f"{_OVERFLOW_SENTINEL_CLOSE}"
+    )
+    (parsed,) = _parse_overflow_findings(body)
+    assert parsed.file == "`x`"
 
 
 def test_parse_overflow_ack_mixed_lines() -> None:
