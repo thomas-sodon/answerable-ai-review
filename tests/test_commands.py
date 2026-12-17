@@ -30,7 +30,7 @@ from answerable.commands import (
     rerun,
     run_command,
 )
-from answerable.github import CheckRun, GitHubClient, GitHubError, JobInfo, PRHead
+from answerable.github import MAX_CHECK_RUN_PAGES, CheckRun, GitHubClient, GitHubError, JobInfo, PRHead
 from answerable.identity import Actor
 
 SHA = "a" * 40
@@ -395,7 +395,7 @@ class TestClient:
             CheckRun(1, "completed", "success", "github-actions"), CheckRun(2, "queued", "", ""),
         ]
         endpoint = run.call_args.args[0][2]
-        assert endpoint == f"repos/o/r/commits/{SHA}/check-runs?check_name=ai%20review&filter=all&per_page=100"
+        assert endpoint == f"repos/o/r/commits/{SHA}/check-runs?check_name=ai%20review&filter=all&per_page=100&page=1"
 
     @pytest.mark.parametrize("data", [
         {"total_count": 101, "check_runs": []},
@@ -407,6 +407,64 @@ class TestClient:
         client, _ = _client(json.dumps(data))
         with pytest.raises(GitHubError):
             client.list_check_runs(SHA, "review")
+
+    def test_list_check_runs_reads_every_page(self) -> None:
+        # A busy pull request's head carries more than one page of "replies"
+        # runs; the newest may be on the last page.
+        def run(ident: int) -> dict[str, object]:
+            return {"id": ident, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
+
+        pages = [
+            {"total_count": 250, "check_runs": [run(i) for i in range(1, 101)]},
+            {"total_count": 250, "check_runs": [run(i) for i in range(101, 201)]},
+            {"total_count": 250, "check_runs": [run(i) for i in range(201, 251)]},
+        ]
+        client, calls = _client(*(json.dumps(p) for p in pages))
+        assert [r.id for r in client.list_check_runs(SHA, "replies")] == list(range(1, 251))
+        assert [c.args[0][2] for c in calls.call_args_list] == [
+            f"repos/o/r/commits/{SHA}/check-runs?check_name=replies&filter=all&per_page=100&page={n}"
+            for n in (1, 2, 3)
+        ]
+
+    def test_list_check_runs_stops_at_a_short_page(self) -> None:
+        # No total_count: a short page is the last one.
+        page = {"check_runs": [{"id": 1, "status": "completed", "app": {"slug": "github-actions"}}]}
+        client, calls = _client(json.dumps(page))
+        assert [r.id for r in client.list_check_runs(SHA, "replies")] == [1]
+        assert calls.call_count == 1
+
+    def test_list_check_runs_has_a_bound(self) -> None:
+        full = {"total_count": 5000, "check_runs": [
+            {"id": i, "status": "completed", "app": {"slug": "github-actions"}} for i in range(1, 101)
+        ]}
+        client, calls = _client(*[json.dumps(full)] * MAX_CHECK_RUN_PAGES)
+        with pytest.raises(GitHubError, match="5000 check runs named replies"):
+            client.list_check_runs(SHA, "replies")
+        assert calls.call_count == MAX_CHECK_RUN_PAGES
+        # Full pages to the bound and no total: more may follow, so fail closed.
+        del full["total_count"]
+        client, calls = _client(*[json.dumps(full)] * MAX_CHECK_RUN_PAGES)
+        with pytest.raises(GitHubError):
+            client.list_check_runs(SHA, "replies")
+
+    def test_recheck_reruns_the_newest_check_on_a_later_page(self) -> None:
+        client, _ = _client(
+            json.dumps({"total_count": 101, "check_runs": [
+                {"id": i, "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
+                for i in range(1, 101)
+            ]}),
+            json.dumps({"total_count": 101, "check_runs": [
+                {"id": 500, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            ]}),
+        )
+        with (
+            patch.object(client, "get_job", return_value=JobInfo(run_id=9, status="completed")),
+            patch.object(client, "get_run_status", return_value="completed"),
+            patch.object(client, "get_pr_head", return_value=PRHead(SHA, False)),
+            patch.object(client, "rerun_job") as rerun_job,
+        ):
+            assert rerun(client, 5, SHA, "replies", sleep=lambda _: None) == "rerun"
+        rerun_job.assert_called_once_with(500)
 
     def test_list_check_runs_needs_a_commit(self) -> None:
         client, run = _client()

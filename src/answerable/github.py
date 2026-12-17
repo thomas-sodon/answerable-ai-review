@@ -266,6 +266,8 @@ MAX_ISSUE_PAGES = 10
 MAX_LISTED_FILES = 3000
 MAX_LISTED_COMMITS = 250
 _REST_PAGE = 100
+# Pages of check runs of one name read for a commit (100 runs each).
+MAX_CHECK_RUN_PAGES = 10
 
 _ACTOR = "{__typename login}"
 _EDIT_FIELDS = f"author{_ACTOR} lastEditedAt editor{_ACTOR}"
@@ -880,22 +882,32 @@ class GitHubClient:
     def list_check_runs(self, sha: str, name: str) -> list[CheckRun]:
         """Every check run named *name* on commit *sha*, from any app.
 
-        At most one page of 100 is read; more raises :class:`GitHubError`,
-        as does a failed or malformed read.
+        Read page by page, up to :data:`MAX_CHECK_RUN_PAGES` pages of 100;
+        more than that raises :class:`GitHubError`, as does a failed or
+        malformed read.
         """
         repo = self._require_repo()
         if not _COMMIT_SHA_RE.fullmatch(sha or ""):
             raise GitHubError("Not a commit ID")
-        data = self._api_json(
-            f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(name, safe='')}"
-            f"&filter=all&per_page={_REST_PAGE}",
-        )
-        runs = data.get("check_runs") if isinstance(data, dict) else None
-        total = data.get("total_count") if isinstance(data, dict) else None
-        if not isinstance(runs, list):
-            raise GitHubError("Could not read the commit's check runs: no list")
-        if isinstance(total, int) and total > len(runs):
-            raise GitHubError(f"{total} check runs named {name}, more than are read")
+        runs: list[Any] = []
+        total: object = None
+        complete = False
+        for page in range(1, MAX_CHECK_RUN_PAGES + 1):
+            data = self._api_json(
+                f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(name, safe='')}"
+                f"&filter=all&per_page={_REST_PAGE}&page={page}",
+            )
+            items = data.get("check_runs") if isinstance(data, dict) else None
+            total = data.get("total_count") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                raise GitHubError("Could not read the commit's check runs: no list")
+            runs.extend(items)
+            if len(items) < _REST_PAGE or (isinstance(total, int) and len(runs) >= total):
+                complete = True
+                break
+        if (isinstance(total, int) and total > len(runs)) or not complete:
+            shown = total if isinstance(total, int) else f"More than {len(runs)}"
+            raise GitHubError(f"{shown} check runs named {name}, more than are read")
         found: list[CheckRun] = []
         for item in runs:
             ident = item.get("id") if isinstance(item, dict) else None

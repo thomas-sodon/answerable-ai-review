@@ -484,9 +484,11 @@ What happens, in order:
    (a comment that fails to post is only a warning), the log and a notice say
    so too, and the command gets `confused`. `help` is refused the same way.
 5. `help` posts its comment. `review` and `recheck` take the newest check of
-   that name from GitHub Actions on the pull request's head commit, and wait
-   until it and its whole workflow run have finished (a job can only be re-run
-   then), looking every 15 seconds for at most 40 minutes (then exit 1). A
+   that name from GitHub Actions on the pull request's head commit (every page
+   of them is read; more than 1,000 checks of that name on the head commit
+   fail the command, exit 1), and wait until it and its whole workflow run
+   have finished (a job can only be re-run then), looking every 15 seconds for
+   at most 40 minutes (then exit 1). A
    skipped check is not re-run. If the pull request's head moved during the
    wait, nothing is re-run: the new head has its own checks. Otherwise the
    check's job is re-run through the jobs API (`actions/jobs/{id}/rerun`).

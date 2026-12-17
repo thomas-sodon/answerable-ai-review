@@ -91,11 +91,13 @@ jobs:
           # The newest "replies" check from either workflow is the one branch
           # protection reads. A check that is still queued or running may have
           # read the PR before this comment, and a job can be re-run only once
-          # its whole run has finished, so wait for both.
+          # its whole run has finished, so wait for both. A busy PR's head can
+          # carry more than one page of them, so every page is read.
           deadline=$(( $(date +%s) + 40 * 60 ))
           while :; do
-            check="$(gh api "repos/$GH_REPO/commits/$sha/check-runs?check_name=replies&filter=all&per_page=100" \
-              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | max_by(.id) // empty | "\(.id) \(.status) \(.conclusion)"')"
+            check="$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?check_name=replies&filter=all&per_page=100" \
+              --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.id) \(.status) \(.conclusion)"' \
+              | sort -n | tail -n 1)"
             if [ -z "$check" ]; then
               echo "No replies check on $sha; nothing to re-run."
               exit 0
