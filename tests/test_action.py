@@ -78,6 +78,7 @@ class TestDeclarations:
         "session-timeout-minutes", "provider", "anthropic-base-url", "github-host",
         "allow-credentials-in-checkout", "working-directory",
         "allowed-link-domains", "sensitive-paths", "sensitive-paths-policy",
+        "marker-key", "tamper-check",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -194,6 +195,30 @@ class TestOutputSafetyInputs:
     def test_empty_inputs_pass_nothing(self, tmp_path: Path) -> None:
         _, args, _ = _run(tmp_path)
         assert not any(a.startswith(("--allowed-link", "--sensitive")) for a in args)
+
+    @pytest.mark.parametrize("mode", ["review", "replies"])
+    def test_marker_key_goes_in_the_environment_never_on_the_command_line(
+        self, tmp_path: Path, mode: str,
+    ) -> None:
+        key = "k3y-$(echo pwned)-0123456789"
+        code, args, out = _run(
+            tmp_path, stub='printf "%s\\n" "$@"; printf "KEY=%s\\n" "${ANSWERABLE_MARKER_KEY:-}"',
+            mode=mode, marker_key=key,
+        )
+        assert code == 0
+        assert f"KEY={key}" in args
+        assert not any(key in a for a in args if not a.startswith("KEY="))
+        assert "--marker-key" not in args
+        assert "pwned" not in out.replace(key, "")
+
+    def test_no_marker_key_leaves_the_variable_alone(self, tmp_path: Path) -> None:
+        _, args, _ = _run(tmp_path, stub='printf "KEY=%s\\n" "${ANSWERABLE_MARKER_KEY-unset}"')
+        assert args == ["KEY=unset"]
+
+    def test_tamper_check_passes_through(self, tmp_path: Path) -> None:
+        code, args, _ = _run(tmp_path, mode="replies", tamper_check="fail")
+        assert code == 0
+        assert _flags(args)[-2:] == ["--tamper-check", "fail"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

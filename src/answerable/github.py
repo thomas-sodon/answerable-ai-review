@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
+from answerable.identity import Actor, Authorship, actor_of, authorship_of, normalize_actor
 from answerable.provider import gh_env
 from answerable.settings import validate_repo_path
 
@@ -81,6 +82,107 @@ class PRMeta:
     head_sha: str = ""
     head_ref: str = ""
     is_cross_repository: bool = False
+
+    @property
+    def author(self) -> Actor | None:
+        """The PR's author as an :class:`~answerable.identity.Actor`; ``None`` if unknown."""
+        return normalize_actor(self.author_login, self.author_is_bot)
+
+
+@dataclass(frozen=True)
+class ReviewRecord:
+    """A submitted review of a PR, with who wrote and last edited it.
+
+    ``comment_count`` is how many inline comments the review holds now
+    (``None`` when GitHub did not say); ``commit`` is the commit it was
+    posted on (``""`` when unknown).
+    """
+
+    body: str
+    by: Authorship
+    commit: str = ""
+    comment_count: int | None = None
+    state: str = ""
+    database_id: int = 0
+
+
+@dataclass(frozen=True)
+class CommentRecord:
+    """A PR conversation (issue) comment, with who wrote and last edited it."""
+
+    body: str
+    by: Authorship
+    database_id: int = 0
+
+
+@dataclass(frozen=True)
+class IssueRecord:
+    """An open issue, with who wrote it and who set its current title.
+
+    ``title_by`` is the account that last renamed it, or its author when
+    nobody did; ``None`` when that is not known.
+    """
+
+    number: int
+    title: str
+    body: str
+    labels: tuple[str, ...]
+    by: Authorship
+    title_by: Actor | None
+
+
+# Most pages (of up to 100 items) one paginated read follows.  A read that
+# would need more fails closed (GitHubError) rather than act on part of the data.
+MAX_PAGES = 50
+# Most pages of open issues read.  Fewer issues only means fewer findings
+# count as tracked, so the read stops there instead of failing.
+MAX_ISSUE_PAGES = 10
+
+_ACTOR = "{__typename login}"
+_EDIT_FIELDS = f"author{_ACTOR} lastEditedAt editor{_ACTOR}"
+_PAGE_INFO = "pageInfo{hasNextPage endCursor}"
+_COMMENT_FIELDS = f"databaseId path body line originalLine {_EDIT_FIELDS}"
+_THREAD_COMMENTS = f"comments(first:100){{{_PAGE_INFO} nodes{{{_COMMENT_FIELDS}}}}}"
+_THREADS_QUERY = (
+    "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
+    "repository(owner:$owner,name:$repo){"
+    "pullRequest(number:$pr){"
+    f"reviewThreads(first:100,after:$after){{{_PAGE_INFO} nodes{{"
+    f"id isResolved isOutdated resolvedBy{{login}} {_THREAD_COMMENTS}"
+    "}}}}}"
+)
+_MORE_THREAD_COMMENTS_QUERY = (
+    "query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{"
+    f"comments(first:100,after:$after){{{_PAGE_INFO} nodes{{{_COMMENT_FIELDS}}}}}"
+    "}}}"
+)
+_REVIEWS_QUERY = (
+    "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
+    f"reviews(first:100,after:$after){{{_PAGE_INFO} nodes{{"
+    f"databaseId body state {_EDIT_FIELDS} commit{{oid}} comments{{totalCount}}"
+    "}}}}}"
+)
+_ISSUE_COMMENTS_QUERY = (
+    "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
+    f"comments(first:100,after:$after){{{_PAGE_INFO} nodes{{databaseId body {_EDIT_FIELDS}}}}}"
+    "}}}"
+)
+_OPEN_ISSUES_QUERY = (
+    "query($owner:String!,$repo:String!,$after:String){"
+    "repository(owner:$owner,name:$repo){"
+    "issues(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:DESC}){"
+    f"{_PAGE_INFO} nodes{{number title body {_EDIT_FIELDS} labels(first:50){{nodes{{name}}}} "
+    f"timelineItems(itemTypes:[RENAMED_TITLE_EVENT],last:1){{nodes{{... on RenamedTitleEvent{{actor{_ACTOR}}}}}}}"
+    "}}}}"
+)
+# A person's login, as the permission endpoint takes it.
+_USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
+
+
+def _int_or_zero(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 # GitHub refuses ``resolveReviewThread`` and ``unresolveReviewThread`` with
@@ -160,6 +262,16 @@ class CodeHost(Protocol):
 
     def get_pr_meta(self, pr_number: int) -> PRMeta: ...
 
+    def get_viewer(self) -> Actor: ...
+
+    def get_pr_reviews(self, pr_number: int) -> list[ReviewRecord]: ...
+
+    def get_pr_issue_comments(self, pr_number: int) -> list[CommentRecord]: ...
+
+    def list_open_issues(self) -> list[IssueRecord]: ...
+
+    def get_push_permission(self, login: str) -> bool: ...
+
 
 # Largest file get_file_text returns by default.
 DEFAULT_MAX_FILE_BYTES = 64 * 1024
@@ -187,6 +299,8 @@ class GitHubClient:
         self._cwd = str(workspace) if workspace else None
         self._timeout = timeout
         self._host = host or None
+        self._viewer: Actor | None = None
+        self._push: dict[str, bool] = {}
 
     def _repo_args(self) -> list[str]:
         """Return ``['--repo', repo]`` when a repo is configured, else ``[]``."""
@@ -459,40 +573,285 @@ class GitHubClient:
             return None
         return owner, name
 
+    def _graphql(self, query: str, variables: dict[str, str | int | None], what: str) -> dict[str, Any]:
+        """Run one GraphQL *query* and return its ``data``.
+
+        Raises :class:`GitHubError` on a failed call, a reply that is not
+        JSON, and any GraphQL error, even beside partial data.  Strings go
+        as ``-f`` (raw, so a value is never read as ``@file``), integers as
+        ``-F``; ``None`` leaves the variable out.
+        """
+        cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+        for name, value in variables.items():
+            if value is None:
+                continue
+            if isinstance(value, int):
+                cmd += ["-F", f"{name}={value}"]
+            else:
+                cmd += ["-f", f"{name}={value}"]
+        result = self._run(cmd)
+        try:
+            data = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise GitHubError(f"Could not read {what}: GitHub's reply is not JSON") from exc
+        if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
+            raise GitHubError(f"Could not read {what}: {result.stdout:.500}")
+        payload: dict[str, Any] = data["data"]
+        return payload
+
+    def _paginate(
+        self,
+        query: str,
+        variables: dict[str, str | int | None],
+        path: tuple[str, ...],
+        what: str,
+        *,
+        max_pages: int = MAX_PAGES,
+        strict: bool = True,
+    ) -> list[Any]:
+        """Every node of the connection at *path* in *query*'s data, page by page.
+
+        *query* takes ``$after``.  Past *max_pages* a *strict* read raises
+        :class:`GitHubError` (fail closed); otherwise it returns what it read.
+        A page without ``pageInfo`` or a node list raises.
+        """
+        nodes: list[Any] = []
+        after: str | None = None
+        for _page in range(max_pages):
+            data: Any = self._graphql(query, {**variables, "after": after}, what)
+            for key in path:
+                data = data.get(key) if isinstance(data, dict) else None
+            page = data if isinstance(data, dict) else None
+            items = page.get("nodes") if page else None
+            info = page.get("pageInfo") if page else None
+            if not isinstance(items, list) or not isinstance(info, dict):
+                raise GitHubError(f"Could not read {what}: GitHub returned no list")
+            nodes.extend(items)
+            cursor = info.get("endCursor")
+            if info.get("hasNextPage") is not True:
+                return nodes
+            if not isinstance(cursor, str) or not cursor:
+                raise GitHubError(f"Could not read {what}: no cursor for the next page")
+            after = cursor
+        if strict:
+            raise GitHubError(
+                f"Could not read {what}: more than {max_pages} pages, so the read "
+                "stops rather than act on part of them",
+            )
+        logger.warning("Read the first %d pages of %s only", max_pages, what)
+        return nodes
+
     def get_pr_review_threads(
         self, pr_number: int,
     ) -> list[dict[str, Any]]:
+        """Every review thread of the PR, each with every comment, oldest first.
+
+        Each node is GraphQL's ``{id isResolved isOutdated resolvedBy
+        comments{nodes}}``; a comment carries its author (with
+        ``__typename``), ``lastEditedAt`` and ``editor``.  Threads and each
+        thread's comments are read page by page; a PR that needs more than
+        :data:`MAX_PAGES` pages raises :class:`GitHubError`, as does any
+        failed or malformed read, so the gate never decides on part of them.
+        ``[]`` without a valid repo.
+        """
         parts = self._valid_repo_parts()
         if parts is None:
             return []
         owner, repo = parts
-        gql_query = (
-            "query($owner:String!,$repo:String!,$pr:Int!){"
-            "repository(owner:$owner,name:$repo){"
-            "pullRequest(number:$pr){"
-            "reviewThreads(first:100){nodes{"
-            "id isResolved isOutdated "
-            "comments(first:100){nodes{databaseId path body line originalLine author{login}}}"
-            "}}"
-            "}}}"
+        what = f"review threads for PR #{pr_number}"
+        threads = self._paginate(
+            _THREADS_QUERY, {"owner": owner, "repo": repo, "pr": pr_number},
+            ("repository", "pullRequest", "reviewThreads"), what,
         )
-        result = self._run([
-            "gh", "api", "graphql",
-            "-f", f"query={gql_query}",
-            "-f", f"owner={owner}",
-            "-f", f"repo={repo}",
-            "-F", f"pr={pr_number}",
-        ])
+        budget = MAX_PAGES
+        for thread in threads:
+            if not isinstance(thread, dict):
+                continue
+            comments = thread.get("comments")
+            info = comments.get("pageInfo") if isinstance(comments, dict) else None
+            nodes = comments.get("nodes") if isinstance(comments, dict) else None
+            if not isinstance(info, dict) or not isinstance(nodes, list):
+                raise GitHubError(f"Could not read {what}: a thread came back without its comments")
+            if info.get("hasNextPage") is not True:
+                continue
+            thread_id = thread.get("id")
+            cursor = info.get("endCursor")
+            if not isinstance(thread_id, str) or not isinstance(cursor, str):
+                raise GitHubError(f"Could not read {what}: no cursor for a thread's comments")
+            rest: list[Any] = []
+            after: str | None = cursor
+            while after is not None:
+                budget -= 1
+                if budget < 0:
+                    raise GitHubError(
+                        f"Could not read {what}: more than {MAX_PAGES} pages of replies, so "
+                        "the read stops rather than act on part of them",
+                    )
+                data = self._graphql(
+                    _MORE_THREAD_COMMENTS_QUERY, {"id": thread_id, "after": after}, what,
+                )
+                node = data.get("node")
+                page = node.get("comments") if isinstance(node, dict) else None
+                more = page.get("nodes") if isinstance(page, dict) else None
+                page_info = page.get("pageInfo") if isinstance(page, dict) else None
+                if not isinstance(more, list) or not isinstance(page_info, dict):
+                    raise GitHubError(f"Could not read {what}: a thread's replies came back empty")
+                rest.extend(more)
+                next_cursor = page_info.get("endCursor")
+                if page_info.get("hasNextPage") is True:
+                    if not isinstance(next_cursor, str) or not next_cursor:
+                        raise GitHubError(f"Could not read {what}: no cursor for a thread's comments")
+                    after = next_cursor
+                else:
+                    after = None
+            thread["comments"] = {
+                "nodes": [*nodes, *rest],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+        return threads
+
+    def get_viewer(self) -> Actor:
+        """Who the token belongs to: the identity Answerable posts as.
+
+        Read once per client from GraphQL ``viewer`` (REST ``/user`` refuses an
+        Actions token).  Raises :class:`GitHubError` when it cannot be told.
+        """
+        if self._viewer is not None:
+            return self._viewer
+        data = self._graphql("query{viewer{__typename login}}", {}, "the token's account")
+        actor = actor_of(data.get("viewer"))
+        if actor is None:
+            raise GitHubError("Could not tell which account the token belongs to")
+        self._viewer = actor
+        return actor
+
+    def _pr_connection(self, pr_number: int, query: str, key: str, what: str) -> list[Any]:
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError("No valid owner/repo configured")
+        owner, repo = parts
+        return self._paginate(
+            query, {"owner": owner, "repo": repo, "pr": pr_number},
+            ("repository", "pullRequest", key), what,
+        )
+
+    def get_pr_reviews(self, pr_number: int) -> list[ReviewRecord]:
+        """Every submitted review of the PR, oldest first, with authors and edits.
+
+        Paginated like :meth:`get_pr_review_threads`, and fails closed the same way.
+        """
+        records: list[ReviewRecord] = []
+        for node in self._pr_connection(
+            pr_number, _REVIEWS_QUERY, "reviews", f"reviews of PR #{pr_number}",
+        ):
+            if not isinstance(node, dict):
+                continue
+            commit = node.get("commit")
+            oid = commit.get("oid") if isinstance(commit, dict) else None
+            comments = node.get("comments")
+            total = comments.get("totalCount") if isinstance(comments, dict) else None
+            body = node.get("body")
+            state = node.get("state")
+            records.append(ReviewRecord(
+                body=body if isinstance(body, str) else "",
+                by=authorship_of(node),
+                commit=oid if isinstance(oid, str) and _COMMIT_SHA_RE.fullmatch(oid) else "",
+                comment_count=total if isinstance(total, int) and not isinstance(total, bool) else None,
+                state=state if isinstance(state, str) else "",
+                database_id=_int_or_zero(node.get("databaseId")),
+            ))
+        return records
+
+    def get_pr_issue_comments(self, pr_number: int) -> list[CommentRecord]:
+        """Every conversation comment of the PR, oldest first, with authors and edits.
+
+        Paginated like :meth:`get_pr_review_threads`, and fails closed the same way.
+        """
+        records: list[CommentRecord] = []
+        for node in self._pr_connection(
+            pr_number, _ISSUE_COMMENTS_QUERY, "comments", f"comments of PR #{pr_number}",
+        ):
+            if not isinstance(node, dict):
+                continue
+            body = node.get("body")
+            records.append(CommentRecord(
+                body=body if isinstance(body, str) else "",
+                by=authorship_of(node),
+                database_id=_int_or_zero(node.get("databaseId")),
+            ))
+        return records
+
+    def list_open_issues(self) -> list[IssueRecord]:
+        """The repository's open issues, newest first, with authors and edits.
+
+        At most :data:`MAX_ISSUE_PAGES` pages: fewer issues only means fewer
+        findings count as tracked.  Raises :class:`GitHubError` on a failed read.
+        """
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError("No valid owner/repo configured")
+        owner, repo = parts
+        nodes = self._paginate(
+            _OPEN_ISSUES_QUERY, {"owner": owner, "repo": repo},
+            ("repository", "issues"), "open issues", max_pages=MAX_ISSUE_PAGES, strict=False,
+        )
+        records: list[IssueRecord] = []
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("number"), int):
+                continue
+            labels = node.get("labels")
+            label_nodes = labels.get("nodes") if isinstance(labels, dict) else None
+            by = authorship_of(node)
+            timeline = node.get("timelineItems")
+            renames = timeline.get("nodes") if isinstance(timeline, dict) else None
+            if not isinstance(renames, list):
+                title_by: Actor | None = None
+            elif renames:
+                last = renames[-1]
+                title_by = actor_of(last.get("actor")) if isinstance(last, dict) else None
+            else:
+                title_by = by.author
+            title = node.get("title")
+            body = node.get("body")
+            records.append(IssueRecord(
+                number=node["number"],
+                title=title if isinstance(title, str) else "",
+                body=body if isinstance(body, str) else "",
+                labels=tuple(
+                    label["name"] for label in (label_nodes if isinstance(label_nodes, list) else [])
+                    if isinstance(label, dict) and isinstance(label.get("name"), str)
+                ),
+                by=by,
+                title_by=title_by,
+            ))
+        return records
+
+    def get_push_permission(self, login: str) -> bool:
+        """Whether the person *login* may push to the repository.
+
+        REST ``collaborators/{login}/permission`` and its
+        ``user.permissions.push`` flag, which covers write, maintain, admin and
+        custom roles built on write.  A login that is not a person's (a bot's,
+        or malformed) and a 404 are ``False``; any other failure raises
+        :class:`GitHubError`.  Cached per login.
+        """
+        name = login.strip().lower()
+        if not _USER_LOGIN_RE.fullmatch(name):
+            return False
+        if name in self._push:
+            return self._push[name]
+        repo = self._require_repo()
         try:
-            data = json.loads(result.stdout)
-            nodes = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-            if not isinstance(nodes, list):
-                raise TypeError("no thread list")
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            raise GitHubError(
-                f"Could not read review threads for PR #{pr_number}: {result.stdout:.500}",
-            ) from exc
-        return nodes
+            data = self._api_json(f"repos/{repo}/collaborators/{quote(name, safe='')}/permission")
+        except GitHubError as exc:
+            if exc.status != 404:
+                raise
+            data = {}
+        user = data.get("user") if isinstance(data, dict) else None
+        perms = user.get("permissions") if isinstance(user, dict) else None
+        allowed = isinstance(perms, dict) and perms.get("push") is True
+        self._push[name] = allowed
+        return allowed
 
     def get_pr_review_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's submitted reviews, oldest first.

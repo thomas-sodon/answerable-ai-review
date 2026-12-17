@@ -6,6 +6,8 @@ real bugs are kept; tests that pass (no bug) are deleted.
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from answerable.review import PRReviewer, ReviewThread
 
 
@@ -104,7 +106,7 @@ class TestThreadHasIssueLinkNullBodies:
             is_resolved=True,
         )
         # Should not raise TypeError from re.search on None
-        result = PRReviewer._thread_has_issue_link(thread)
+        result = PRReviewer("o/r", code_host=MagicMock())._thread_has_issue_link(thread)
         assert result is False
 
 

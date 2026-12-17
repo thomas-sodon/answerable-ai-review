@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import trusted
 
 from answerable.caps import SessionCapError
 from answerable.prompt import (
@@ -65,7 +66,7 @@ def _host(diff: str = A, threads: list[dict[str, Any]] | None = None) -> MagicMo
     host.get_pr_review_bodies.return_value = ["An earlier review summary"]
     host.get_pr_comment_bodies.return_value = []
     host.list_issues.return_value = []
-    return host
+    return trusted(host)
 
 
 def _thread(thread_id: str = "T1", path: str = "a.py") -> dict[str, Any]:

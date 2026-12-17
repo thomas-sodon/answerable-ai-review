@@ -8,6 +8,7 @@ from dataclasses import FrozenInstanceError
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import MAINTAINER, PR_AUTHOR, trusted, written
 
 from answerable.github import GitHubError
 from answerable.markers import _FIXED_LOCALLY_MARKER
@@ -43,6 +44,7 @@ from answerable.review import (
     _parse_overflow_findings,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # Helpers
@@ -127,6 +129,7 @@ def _reviewer(host: MagicMock | None = None) -> PRReviewer:
         # Defaults so filtering is a no-op unless a test configures them.
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
+    trusted(host)
     # Verification and dedupe off: these tests cover the single review call;
     # the follow-up sessions are covered in test_verification.py / test_dedupe.py.
     return PRReviewer(
@@ -1787,7 +1790,7 @@ def test_filter_tracked_findings_removes_matched_bug() -> None:
         bug_finding,
         _make_finding(file="app/agent.py", title="Missing null check"),
     ]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert len(result) == 1
     assert result[0].file == "app/agent.py"
@@ -1804,7 +1807,7 @@ def test_filter_tracked_findings_all_severities_filtered() -> None:
 
     # _make_finding defaults to severity="suggestion"
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == []  # suggestions are also filtered when tracked
 
@@ -1821,7 +1824,7 @@ def test_filter_tracked_findings_all_bugs_tracked() -> None:
         file="app/review.py", line=10, severity="bug",
         title="Unused import detected", description="desc", fix_plan="fix",
     )
-    result = reviewer._filter_tracked_findings([bug])
+    result = reviewer._filter_tracked_findings([bug], 10)
 
     assert result == []
 
@@ -1834,7 +1837,7 @@ def test_filter_tracked_findings_none_tracked() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -1846,7 +1849,7 @@ def test_filter_tracked_findings_api_failure() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -1858,7 +1861,7 @@ def test_filter_tracked_findings_no_issues() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -2075,21 +2078,76 @@ def test_extract_thread_title_returns_none_when_bold_is_blank() -> None:
 # ------------------------------------------------------------------
 
 
+def _linked(*replies: str, root: str = "\U0001f41b **Bug**") -> ReviewThread:
+    thread = _make_thread(body=root)
+    for reply in replies:
+        thread.add_reply(reply)
+    return thread
+
+
 def test_thread_has_issue_link_url() -> None:
-    thread = _make_thread(
-        all_bodies="Fixed via https://github.com/owner/repo/issues/42",
-    )
-    assert PRReviewer._thread_has_issue_link(thread) is True
+    thread = _linked("Fixed via https://github.com/owner/repo/issues/42")
+    assert _reviewer()._thread_has_issue_link(thread) is True
 
 
 def test_thread_has_issue_link_hash_ref() -> None:
-    thread = _make_thread(all_bodies="Tracked in #42")
-    assert PRReviewer._thread_has_issue_link(thread) is True
+    thread = _linked("Tracked in #42")
+    assert _reviewer()._thread_has_issue_link(thread) is True
 
 
 def test_thread_has_issue_link_no_link() -> None:
-    thread = _make_thread(all_bodies="Just a regular comment")
-    assert PRReviewer._thread_has_issue_link(thread) is False
+    thread = _linked("Just a regular comment")
+    assert _reviewer()._thread_has_issue_link(thread) is False
+
+
+@pytest.mark.parametrize("reply", [
+    "Tracked in #42", "tracking: #42", "See #42.", "Issue #42", "issue: #42",
+    "fixed in #42", "Fixed by #42", "Tracked in [#42](https://github.com/owner/repo/issues/42)",
+    "https://github.com/owner/repo/issues/42", "HTTPS://GITHUB.COM/Owner/Repo/issues/42",
+])
+def test_thread_has_issue_link_explicit_references(reply: str) -> None:
+    assert _reviewer()._thread_has_issue_link(_linked(reply)) is True
+
+
+@pytest.mark.parametrize("reply", [
+    "#42",
+    "This is the same as #42 I think",
+    "we discussed #42 before",
+    "within #42",
+    "https://github.com/other/repo/issues/42",
+    "https://evil.example/owner/repo/issues/42",
+    "https://github.com/owner/repo/pull/42",
+])
+def test_thread_has_issue_link_ignores_loose_references(reply: str) -> None:
+    """Only an explicit reference, or an issue URL of this repository, links (C1)."""
+    assert _reviewer()._thread_has_issue_link(_linked(reply)) is False
+
+
+def test_thread_has_issue_link_ignores_the_root() -> None:
+    """The model-written root never links a thread to an issue (C1)."""
+    thread = _linked(root="\U0001f41b **Bug**\n\nTracked in #42; see #43")
+    assert _reviewer()._thread_has_issue_link(thread) is False
+
+
+def test_thread_has_issue_link_on_an_enterprise_host() -> None:
+    reviewer = PRReviewer(
+        "owner/repo", code_host=trusted(MagicMock()),
+        settings=Settings().replace(github_host="ghe.example.com"),
+    )
+    assert reviewer._thread_has_issue_link(_linked("https://ghe.example.com/owner/repo/issues/4"))
+    assert not reviewer._thread_has_issue_link(_linked("https://github.com/owner/repo/issues/4"))
+
+
+def test_trusted_issue_link_ignores_the_pr_authors_reply() -> None:
+    """With a trust context, the pull request's author's link does not count (C1)."""
+    reviewer = _reviewer()
+    ctx = reviewer._trust_context(10)
+    thread = _make_thread()
+    thread.add_reply("Tracked in #42", written(PR_AUTHOR))
+    assert reviewer._thread_has_issue_link(thread) is True
+    assert reviewer._thread_has_issue_link(thread, ctx) is False
+    thread.add_reply("See #43", written(MAINTAINER))
+    assert reviewer._thread_has_issue_link(thread, ctx) is True
 
 
 # ------------------------------------------------------------------

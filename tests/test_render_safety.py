@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from answerable.markers import FINDING_MARKER, REVIEW_MARKER, parse_marker, strip_markers
 from answerable.review import (
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
@@ -127,7 +128,12 @@ def test_attacks_render_harmlessly(text: str) -> None:
 
 @pytest.mark.parametrize("text", _ATTACKS)
 def test_finding_comment_renders_harmlessly(text: str) -> None:
-    assert _problems(PRReviewer._format_finding_body(_finding(text))) == [], repr(text)
+    body = PRReviewer._format_finding_body(_finding(text))
+    # The finding marker on the last line is the only comment, and Python adds it.
+    assert body.count("<!--") == 1
+    assert body.splitlines()[-1].startswith("<!-- answerable:finding v=1 ")
+    assert parse_marker(body, FINDING_MARKER) is not None
+    assert _problems(strip_markers(body)) == [], repr(text)
 
 
 @pytest.mark.parametrize("text", _ATTACKS)
@@ -136,9 +142,10 @@ def test_review_body_renders_harmlessly(text: str) -> None:
     reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
     payload = reviewer._build_review_payload([_finding(text)], {}, clean(text), filtered=[_finding(text)])
     body = payload["body"]
-    # The sentinel pair is the only comment, and Python adds it.
-    assert body.count("<!--") == 2
-    body = body.replace(_OVERFLOW_SENTINEL_OPEN, "").replace(_OVERFLOW_SENTINEL_CLOSE, "")
+    # The sentinel pair and the review marker are the only comments, and Python adds them.
+    assert body.count("<!--") == 3
+    assert parse_marker(body, REVIEW_MARKER) is not None
+    body = strip_markers(body.replace(_OVERFLOW_SENTINEL_OPEN, "").replace(_OVERFLOW_SENTINEL_CLOSE, ""))
     assert _problems(body) == [], repr(text)
 
 

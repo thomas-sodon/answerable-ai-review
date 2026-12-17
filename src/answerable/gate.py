@@ -41,7 +41,9 @@ class ExitInputs:
     ``blocking_posted`` counts findings newly posted or reopened (in a dry
     run, the ones that would be); ``blocking_unanswered`` counts findings
     still lacking an answer in replies mode.  Today every such finding
-    blocks, whatever its severity.
+    blocks, whatever its severity.  ``tampered`` is set in replies mode when
+    ``tamper-check`` is ``fail`` and someone else changed the reviewer's own
+    reviews or comments (or that could not be checked).
     """
 
     mode: Mode
@@ -49,6 +51,7 @@ class ExitInputs:
     unusable: bool = False
     blocking_posted: int = 0
     blocking_unanswered: int = 0
+    tampered: bool = False
 
 
 class ExitDecision(NamedTuple):
@@ -59,12 +62,15 @@ class ExitDecision(NamedTuple):
 def decide_exit(inputs: ExitInputs) -> ExitDecision:
     """Return the exit code and result for *inputs*.
 
-    In order: an error that ended the run, or an unusable answer, fails
+    In order: an error that ended the run, an unusable answer, or (replies
+    mode) tampering that ``tamper-check: fail`` fails on, fails
     (``failed-error``); then a blocking finding posted, reopened or (dry run)
     about to be (``failed-findings``); then, in replies mode, a blocking
     unanswered finding (``failed-unanswered``); otherwise the run passes.
     """
     if inputs.error is not None or inputs.unusable:
+        return ExitDecision(1, Result.FAILED_ERROR)
+    if inputs.mode == "replies" and inputs.tampered:
         return ExitDecision(1, Result.FAILED_ERROR)
     if inputs.mode in ("review", "dry-run") and inputs.blocking_posted > 0:
         return ExitDecision(1, Result.FAILED_FINDINGS)

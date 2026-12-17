@@ -9,9 +9,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import REVIEWER, trusted, written
 
 from answerable.bodies import MAX_BODY_BYTES, utf8_len
 from answerable.github import GitHubError
+from answerable.markers import REVIEW_MARKER, parse_marker, strip_markers
 from answerable.output import OutputPolicy
 from answerable.pinning import HeadMovedError
 from answerable.review import (
@@ -60,7 +62,7 @@ def _host(head: str | None = SHA) -> MagicMock:
     host.get_pr_review_threads.return_value = []
     if head is not None:
         host.get_pr_head_sha.return_value = head
-    return host
+    return trusted(host)
 
 
 def _reviewer(host: MagicMock, **kwargs: Any) -> PRReviewer:
@@ -189,7 +191,8 @@ def test_finding_comment_is_fitted_within_the_limit() -> None:
     assert body.startswith("\U0001f41b **T ")
     assert "```suggestion" not in body  # gave way to the fix plan
     assert "**Fix:**" in body
-    assert is_postable(body)
+    assert body.splitlines()[-1].startswith("<!-- answerable:finding v=1 sev=bug ")
+    assert is_postable(strip_markers(body))
 
 
 def test_overflow_lines_render_paths_safely_and_parse_back() -> None:
@@ -291,7 +294,8 @@ def test_overflow_that_does_not_fit_goes_to_continuation_reviews() -> None:
         assert payload["commit_id"] == SHA
         assert payload["event"] == "COMMENT"
         assert utf8_len(payload["body"]) <= MAX_BODY_BYTES
-        assert is_postable(payload["body"], MARKERS)
+        assert is_postable(strip_markers(payload["body"]), MARKERS)
+        assert parse_marker(payload["body"], REVIEW_MARKER) is not None
         assert payload["body"].count(_OVERFLOW_SENTINEL_OPEN) == 1
     # The reply-coverage gate reads every finding back, across the bodies.
     host.get_pr_review_bodies.return_value = [p["body"] for p in payloads]
@@ -340,6 +344,7 @@ def _ai_thread() -> ReviewThread:
     body = PRReviewer._format_finding_body(_finding())
     return ReviewThread(
         thread_id="T1", comment_id=11, path="a.py", body=body, all_bodies=body, line=2,
+        root_by=written(REVIEWER),
     )
 
 

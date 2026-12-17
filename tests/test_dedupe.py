@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import trusted
 
 from answerable.review import (
     _DEDUPE_ITEM_CHARS,
@@ -62,7 +63,7 @@ def _host(
     host.get_pr_review_threads.return_value = threads or []
     host.get_pr_review_bodies.return_value = reviews or []
     host.get_pr_comment_bodies.return_value = comments or []
-    return host
+    return trusted(host)
 
 
 def _result(data: object, tokens: int = 1000, cost: float | None = 0.05) -> QueryResult:
@@ -91,6 +92,8 @@ async def _run(
 
 
 HUMAN_THREAD = _thread("Careful: x / 0 will raise here.", author="alice")
+# The login the host doubles read as the reviewer's (tests/hosts.py).
+REVIEWER_LOGIN = "github-actions"
 
 
 @pytest.mark.asyncio
@@ -132,7 +135,8 @@ async def test_dedupe_is_a_separate_session_seeing_all_feedback_kinds() -> None:
     assert "Lock never acquired" in prompt
     # Every kind of existing feedback, with ids, authors, locations, state.
     assert "### T0 — review thread on app/a.py:2 by @alice (open)" in prompt
-    assert "### T1 — review thread on app/a.py (resolved, outdated)" in prompt
+    # The host double reads a root without an author as the reviewer's.
+    assert "### T1 — review thread on app/a.py by @answerable-reviewer[bot] (resolved, outdated)" in prompt
     assert "Reply: fixed in abc123" in prompt
     assert "### R1 — review summary\nOther-bot summary" in prompt
     assert "### R0" not in prompt  # empty review body skipped
@@ -148,7 +152,7 @@ async def test_thread_matched_findings_bypass_dedupe() -> None:
     """A finding the title matcher ties to a thread stays on the deterministic
     skip / defect-persists / dispute path in post_review, so it is neither sent
     to the dedupe session nor dropped by it."""
-    own_thread = _thread("\U0001f41b **Division by zero**\n\ny divides by zero")
+    own_thread = _thread("\U0001f41b **Division by zero**\n\ny divides by zero", author=REVIEWER_LOGIN)
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "T0", "reason": "same thread"},
     ]})
@@ -165,8 +169,8 @@ async def test_thread_matched_findings_bypass_dedupe() -> None:
 @pytest.mark.asyncio
 async def test_all_findings_thread_matched_skips_session() -> None:
     threads = [
-        _thread("\U0001f41b **Division by zero**"),
-        _thread("\U0001f41b **Lock never acquired**", line=3),
+        _thread("\U0001f41b **Division by zero**", author=REVIEWER_LOGIN),
+        _thread("\U0001f41b **Lock never acquired**", line=3, author=REVIEWER_LOGIN),
     ]
     result, mock_query = await _run(_host(threads=threads), _review())
 

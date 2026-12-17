@@ -126,6 +126,14 @@ inputs:
     description: GitHub host for the gh CLI, such as a GitHub Enterprise Server's (empty = the host of github.server_url).
     required: false
     default: ""
+  marker-key:
+    description: Secret key, at least 16 characters, that signs the hidden marker on each review Answerable posts. Pass it from a secret, the same in both modes. Empty means review markers are not signed.
+    required: false
+    default: ""
+  tamper-check:
+    description: "What replies mode does when someone else edited or deleted Answerable's own reviews or comments: warn or fail (empty = the settings file, else warn)."
+    required: false
+    default: ""
   allow-credentials-in-checkout:
     description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
     required: false
@@ -223,6 +231,8 @@ runs:
         INPUT_PROVIDER: ${{ inputs.provider }}
         INPUT_ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
         INPUT_GITHUB_HOST: ${{ inputs.github-host }}
+        INPUT_MARKER_KEY: ${{ inputs.marker-key }}
+        INPUT_TAMPER_CHECK: ${{ inputs.tamper-check }}
         INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         # The PR could otherwise switch its own review off in answerable.toml.
@@ -313,6 +323,9 @@ runs:
         [ -n "$INPUT_PROVIDER" ] && args+=(--provider "$INPUT_PROVIDER")
         [ -n "$INPUT_ANTHROPIC_BASE_URL" ] && args+=(--anthropic-base-url "$INPUT_ANTHROPIC_BASE_URL")
         [ -n "$INPUT_GITHUB_HOST" ] && args+=(--github-host "$INPUT_GITHUB_HOST")
+        # A secret: passed in the environment, never on the command line.
+        [ -n "$INPUT_MARKER_KEY" ] && export ANSWERABLE_MARKER_KEY="$INPUT_MARKER_KEY"
+        [ -n "$INPUT_TAMPER_CHECK" ] && args+=(--tamper-check "$INPUT_TAMPER_CHECK")
         bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
         args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
         # Sessions can read every file under the directory they run in.

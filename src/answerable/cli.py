@@ -64,7 +64,7 @@ import logging
 import os
 import sys
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -100,6 +100,7 @@ from answerable.review import (
 from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
+from answerable.trust import Tampering
 
 # What the reply-coverage gate says about an overflow finding it still counts
 # as unanswered.  One line each and ASCII only: the help is also printed to
@@ -470,6 +471,7 @@ def main() -> None:
     code: object = None
     try:
         settings = _resolve_settings(args, cli_values, log, report)
+        _forget_secrets()
         mode = args.mode or ("replies" if settings.get_bool("require_comment_replies") else "review")
         report.mode = _record_mode(mode, args.dry_run)
         report.job_summary = settings.get_bool("job_summary")
@@ -522,6 +524,20 @@ def _say(text: object) -> None:
     safe by :func:`safe_log`, and tokens scrubbed."""
     shown = html.unescape(text if isinstance(text, str) else str(text))
     print(safe_lines(scrub_secrets(shown)))
+
+
+def _forget_secrets(environ: MutableMapping[str, str] | None = None) -> None:
+    """Drop secret settings' variables (``marker_key``) from the environment.
+
+    Called once the settings are read, so no Claude session or ``gh`` call
+    inherits them.
+    """
+    env = os.environ if environ is None else environ
+    for spec in settings_mod.SPECS:
+        if spec.secret:
+            env.pop(spec.env, None)
+            if spec.input:
+                env.pop("INPUT_" + spec.input.upper().replace("-", "_"), None)
 
 
 def _check_session_setup(settings: Settings, log: logging.Logger, report: RunReport) -> None:
@@ -616,7 +632,7 @@ def _run(
     if settings is None:
         settings = reviewer.settings if isinstance(reviewer.settings, Settings) else Settings()
     if report.mode == "replies":
-        _run_replies(args, reviewer, log, report)
+        _run_replies(args, reviewer, log, report, settings)
         return
 
     try:
@@ -687,6 +703,7 @@ def _run(
             persisting=result.persisting,
             fixed=result.fixed,
             head_sha=report.reviewed_sha,
+            complete=getattr(result, "complete", False) is True,
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -745,6 +762,7 @@ def _run(
             "Skipped %d finding(s) with existing review threads",
             len(post_result.skipped),
         )
+    _check_tampering(reviewer, args.pr, log, report)
 
     # Fail whenever the reviewer produced a comment: any finding of any
     # severity that was newly posted, or a bug flagged as persisting on a
@@ -856,7 +874,7 @@ def _finish_dry_run(
     # reopen it, so they count too unless an open issue tracks them.
     persisting = [p.finding for p in result.persisting]
     try:
-        filtered_findings = reviewer._filter_tracked_findings(result.findings)
+        filtered_findings = reviewer._filter_tracked_findings(result.findings, args.pr)
         if filtered_findings:
             new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
                 args.pr, filtered_findings,
@@ -865,7 +883,7 @@ def _finish_dry_run(
         else:
             actioned = []
         if persisting:
-            actioned += reviewer._filter_tracked_findings(persisting)
+            actioned += reviewer._filter_tracked_findings(persisting, args.pr)
     except Exception:
         log.exception("Dry-run filtering failed; falling back to raw findings")
         actioned = [*result.findings, *persisting]
@@ -923,11 +941,57 @@ def _finish_dry_run(
     )), always=True)
 
 
+def _check_tampering(
+    reviewer: PRReviewer, pr: int, log: logging.Logger, report: RunReport,
+) -> None:
+    """Report tampering with the reviewer's own objects; review mode never fails on it."""
+    try:
+        tampering = reviewer.check_tampering(pr)
+    except Exception:
+        log.warning(
+            "Could not check Answerable's own reviews and comments for edits by others",
+            exc_info=True,
+        )
+        return
+    _note_tampering(tampering, log, report)
+
+
+def _note_tampering(tampering: object, log: logging.Logger, report: RunReport) -> bool | None:
+    """Log and report *tampering* (:func:`answerable.trust.find_tampering`).
+
+    Returns whether anything was found, or ``None`` when it could not be
+    checked (the reviewer's identity is unknown).  Anything but a list or
+    ``None`` is ignored.
+    """
+    if tampering is None:
+        log.warning(
+            "Could not tell who the reviewer is, so its own reviews and comments "
+            "were not checked for edits by others",
+        )
+        return None
+    if not isinstance(tampering, list):
+        return False
+    found = [t for t in tampering if isinstance(t, Tampering)]
+    if not found:
+        return False
+    for item in found:
+        log.warning("Changed by someone else: %s — %s", safe_log(item.where), safe_log(item.detail))
+    report.count("Changed by someone else", len(found))
+    kinds = sorted({item.kind for item in found})
+    report.annotate(
+        "warning", "tamper",
+        f"Someone other than Answerable changed {len(found)} of its own reviews or "
+        f"comments ({', '.join(kinds)}). See the log.",
+    )
+    return True
+
+
 def _run_replies(
     args: argparse.Namespace,
     reviewer: PRReviewer,
     log: logging.Logger,
     report: RunReport,
+    settings: Settings | None = None,
 ) -> None:
     """The reply-coverage audit: no review, no model call, nothing posted."""
     # Check-only mode: skip the diff review and posting entirely. This is a
@@ -981,8 +1045,21 @@ def _run_replies(
         )
     else:
         log.info("No unreplied comments on PR #%d", args.pr)
+    tampered = _note_tampering(getattr(unreplied_report, "tampering", False), log, report)
+    fail_on_tamper = (
+        isinstance(settings, Settings) and settings.get_str("tamper_check") == "fail"
+        and tampered is not False
+    )
+    if fail_on_tamper:
+        # Set last, so it names why the run failed even with unanswered findings.
+        report.failure_reason = "tampered"
+        log.error(
+            "Failing review: tamper-check is fail and %s",
+            "Answerable's own reviews or comments were changed by someone else"
+            if tampered else "they could not be checked",
+        )
     _exit(report, decide_exit(ExitInputs(
-        mode="replies", blocking_unanswered=unreplied,
+        mode="replies", blocking_unanswered=unreplied, tampered=fail_on_tamper,
     )), always=True)
 
 

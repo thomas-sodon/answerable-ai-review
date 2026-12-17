@@ -6,8 +6,10 @@ import logging
 from unittest.mock import MagicMock
 
 import pytest
+from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, issue_record, trusted, written
 
 from answerable.github import GitHubError
+from answerable.identity import Authorship
 from answerable.review import PRReviewer, ReviewFinding, ReviewThread
 
 # ------------------------------------------------------------------
@@ -76,7 +78,7 @@ def _reviewer(host: MagicMock | None = None) -> PRReviewer:
         host = MagicMock()
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
-    return PRReviewer("owner/repo", code_host=host)
+    return PRReviewer("owner/repo", code_host=trusted(host))
 
 
 # ------------------------------------------------------------------
@@ -133,7 +135,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == []
 
@@ -146,7 +148,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="nit")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == []
 
@@ -156,7 +158,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == [finding]
 
@@ -306,6 +308,7 @@ class TestHandleDisagreements:
                        "Could not prove this defect.",
             reply_bodies=["Could not prove this defect."],
             is_resolved=False, is_outdated=False,
+            root_by=written(REVIEWER),
         )
         finding = _make_finding(severity="suggestion")
 
@@ -562,22 +565,27 @@ class TestHandleDisagreements:
         assert escalated == [finding_a]
         assert remaining == [finding_b]
 
-    def test_matching_issue_without_number_falls_through_to_creation(self) -> None:
-        """If `_find_matching_issue` returns a dict missing 'number', the handler
-        falls through to creating a fresh issue rather than posting 'Tracked in #None'."""
+    @pytest.mark.parametrize("by", [
+        written(PR_AUTHOR),
+        written(MAINTAINER, edited_by=PR_AUTHOR),
+        written(REVIEWER),  # the reviewer's, but without the ai-review label
+        written(OUTSIDER),  # no push access
+    ])
+    def test_issue_that_may_not_track_is_not_reused(self, by: Authorship) -> None:
+        """An open issue that may not track a finding is never reused: a fresh
+        one is filed (C1)."""
         host = MagicMock()
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
                 reply_bodies=["Could not prove this defect."],
             ),
         ]
-        # Matching issue present but the 'number' key is absent.
-        host.list_issues.return_value = [
-            {"title": "review.py unused import detected",
-             "body": "app/review.py unused imports detected"},
-        ]
         host.create_issue.return_value = 55
         reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda: [issue_record(
+            77, "review.py unused import detected", "app/review.py unused imports detected", by=by,
+        )]
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
         finding = _make_finding(severity="suggestion")
 
         remaining, escalated = reviewer._handle_disagreements(10, [finding])
@@ -587,7 +595,7 @@ class TestHandleDisagreements:
         host.create_issue.assert_called_once()
         body = host.reply_to_review_comment.call_args[0][2]
         assert "Tracked in #55" in body
-        assert "#None" not in body
+        assert "#77" not in body
 
 
 # ------------------------------------------------------------------

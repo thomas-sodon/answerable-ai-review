@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import trusted
 
 from answerable import cli
 from answerable.github import GitHubClient, GitHubError
@@ -54,7 +55,7 @@ def _host(nodes: list[dict[str, Any]], issues: list[dict[str, Any]] | None = Non
     host.get_pr_review_bodies.return_value = []
     host.get_pr_comment_bodies.return_value = []
     host.unresolve_review_thread.return_value = True
-    return host
+    return trusted(host)
 
 
 def _persisting(node: dict[str, Any], finding: ReviewFinding | None = None) -> PersistingFinding:
@@ -372,8 +373,12 @@ PERSIST_REPLY = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n\U0001f41b **X
     (_thread(body="\U0001f41b **X**", reply_bodies=["fixed", PERSIST_REPLY]), True),
     # Someone answered after the reopen.
     (_thread(reply_bodies=[PERSIST_REPLY, "Fixed automatically"]), False),
-    # Outdated or re-resolved: exempt.
-    (_thread(reply_bodies=[PERSIST_REPLY], is_outdated=True), False),
+    # Raised again on an outdated thread: the last reply is read before the
+    # outdated exemption (C1).
+    (_thread(reply_bodies=[PERSIST_REPLY], is_outdated=True), True),
+    (_thread(reply_bodies=[PERSIST_REPLY, "still not convinced"], is_outdated=True), False),
+    # Outdated with no reply, or re-resolved: exempt.
+    (_thread(body="\U0001f41b **X**", is_outdated=True), False),
     (_thread(reply_bodies=[PERSIST_REPLY], is_resolved=True), False),
     # Ordinary human thread with a reply: not the reviewer's to audit.
     (_thread(reply_bodies=["ok"]), False),
@@ -428,7 +433,7 @@ def test_cli_dry_run_counts_persisting(
 ) -> None:
     pf = _persisting(_node("PRRT_h", HUMAN))
 
-    def _filter(findings: list[ReviewFinding]) -> list[ReviewFinding]:
+    def _filter(findings: list[ReviewFinding], _pr: int | None = None) -> list[ReviewFinding]:
         return [] if tracked else findings
 
     with (

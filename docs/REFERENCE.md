@@ -275,6 +275,8 @@ answerable --repo owner/repo --pr 42 --config-source default-branch  # read answ
 | `--provider` | `anthropic` | `anthropic`, `bedrock`, `vertex` or `foundry`. See [Providers and gateways](#providers-and-gateways) |
 | `--anthropic-base-url URL` | none | An LLM gateway in front of the Anthropic API |
 | `--github-host HOST` | `GH_HOST`, else `github.com` | See [GitHub Enterprise Server](#github-enterprise-server) |
+| `--marker-key KEY` | none | Key that signs the review markers, 16 characters or more. Prefer `ANSWERABLE_MARKER_KEY`, which keeps it off the command line. See [Trust and markers](#trust-and-markers) |
+| `--tamper-check` | `warn` | `warn` reports Answerable's comments that someone else edited or deleted; `fail` also fails `--mode replies`. See [Tampering](#tampering) |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `--allowed-link-domains HOSTS` | none | More hosts that links in posted model text may point to, comma or newline separated. See [Output safety](#output-safety) |
 | `--sensitive-paths GLOBS` | none | Path globs added to the built-in [sensitive paths](#sensitive-paths), comma or newline separated |
@@ -331,6 +333,12 @@ severity, title, description) and every existing item:
 | `T<n>` | Inline review threads, any author, open, resolved or outdated | Path, line, author, state, root comment and replies |
 | `R<n>` | Submitted review bodies | Summaries, including earlier runs' *Additional findings* lists |
 | `C<n>` | PR conversation comments | Comment text |
+| `X<n>` | Items by the pull request's author, or edited by someone else, and such replies on a `T` thread | Shown as context only |
+
+A finding is never a duplicate of an `X` item: it is marked *context only, not
+a duplicate target*, and an answer citing it keeps the finding (see
+[Trust and markers](#trust-and-markers)). When there are no other items the
+session is skipped.
 
 Each item is clipped to 2,000 characters and the whole context to 60,000;
 items past the budget are omitted (logged). The session has the same read-only
@@ -341,8 +349,8 @@ different severity, folded into a broader comment, or already resolved.
 
 - Duplicates are not posted. They are logged with the existing item they
   repeat, and `--dry-run` prints them under *Already raised on the PR*.
-- **A bug that repeats a resolved thread** (any author, no issue link) is not
-  dropped: the finding was verified against the current code, so that
+- **A bug that repeats a resolved thread** (any author but the pull
+  request's, no issue link) is not dropped: the finding was verified against the current code, so that
   thread's defect was never fixed. At posting time the thread is re-checked —
   still there, still resolved, still no issue link, and no open issue tracking
   the finding — and then gets a reply that the defect persists and is
@@ -377,9 +385,13 @@ A thread is a candidate when it is unresolved, has no issue link, and is the
 reviewer's to close:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
-  title), open or outdated, with or without replies; or
+  title, written by the reviewer and edited by nobody else), open or outdated,
+  with or without replies; or
 - its root is someone else's, but the reviewer's latest reply on it is the
   *"This finding was previously resolved, but the defect persists"* one.
+
+Only replies the reviewer wrote, and nobody else edited, count as its replies.
+When the reviewer's identity can't be read, no thread is a candidate.
 
 Threads that a finding from this run matches are never sent, because the
 reviewer just found that defect again. That covers a title match and a dedupe
@@ -529,13 +541,103 @@ Every line Answerable logs or prints has hidden characters removed and credentia
 workflow command: `##[` becomes `# #[`, and a `::` at the start of a line, after any spaces, becomes `: :`.
 Annotations are escaped as the Actions toolkit does, and each category appears at most once per run.
 
+## Trust and markers
+
+Answerable posts as the account its GitHub token belongs to, the *reviewer*:
+`github-actions[bot]` with the default `github-token`, or the app or user
+whose token you pass. It asks GitHub who that is on each run.
+
+### Who can keep a finding from being posted
+
+A thread, review, comment or issue keeps a finding from being posted only
+when its author is known and is not the pull request's author, and nobody
+but its author has edited it. So the author of a pull request cannot stop a
+finding by raising it first, and when the reviewer is also the pull
+request's author, nothing already on the pull request stops a finding.
+Nor does it when either identity can't be read.
+
+- **Thread skip.** Only the reviewer's own threads skip a finding: the
+  reviewer wrote the root and nobody else edited it. A finding that matches
+  anyone else's open thread is posted. The exact match compares the thread's
+  title (its first bold text) with the finding's. The match by wording
+  ignores a thread title with more than twice as many significant words as
+  the finding's, so a title stuffed with words can't match many findings.
+- **Tracking issue.** An open issue tracks a finding only when the reviewer
+  opened it with the `ai-review` label (an escalation), or a person with push
+  access who is not the pull request's author opened it. Nobody else may have
+  edited it, and whoever gave it its current title must be one of those too.
+  Within those issues the keyword match is unchanged. The 1,000 newest open
+  issues are read, and a run asks about the push access of at most 20 issue
+  authors.
+- **Issue link on a thread.** Only a reply links a thread to an issue, never
+  the root the model wrote, and only an explicit reference: `#123` right after
+  *tracked*, *tracking*, *issue*, *see*, *in* or *fixed by*, or the URL of an
+  issue of this repository on this host. A bare `#123` in a sentence is not a
+  link. A reply by the pull request's author, or one someone else edited,
+  doesn't link the thread.
+- **Dedupe.** Items by the pull request's author, or edited by someone else,
+  are shown to the dedupe session as context only, and a finding is never a
+  duplicate of one (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+
+Every read that decides one of these, or what the reply-coverage gate counts,
+reads every page of reviews, review threads and their replies, and comments.
+A pull request that needs more than 50 pages of 100 for one of them fails
+the run instead of being read in part.
+
+### Markers
+
+Each finding comment ends with a hidden line Answerable writes, not the model:
+
+```text
+<!-- answerable:finding v=1 sev=<severity> cat=<category> pre=<0|1> -->
+```
+
+Each review body has one just above its footer:
+
+```text
+<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> inline=<n> overflow=<m> mac=<hex> -->
+```
+
+| Key | Meaning |
+|---|---|
+| `sha` | The head commit reviewed |
+| `patch` | SHA-256 of the pull request's diff with its `index` lines removed |
+| `mb` | The merge base; `-` for now |
+| `cfg` | SHA-256 of the settings that shape a review |
+| `complete` | `1` when the review covered the whole diff and every pass finished |
+| `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0` |
+| `mac` | Only with `marker-key`: HMAC-SHA256 with that key over the repository, pull request, the other keys and the body above the line |
+
+A value that is not known is `-`. Only the last marker line of a body is
+read; an unknown key is ignored, and a missing one reads as the strict
+value. A marker counts only on an object the reviewer wrote and nobody else
+edited. Without `marker-key` the markers are not signed, and no later run
+relies on a review marker (the log says so once). Text the model writes can
+never contain `<!--`.
+
+To sign them, store a random value of at least 16 characters as a repository
+secret and pass it as `marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}` in
+both the review and the replies jobs.
+
+### Tampering
+
+After posting a review, and in `--mode replies`, Answerable checks the
+reviewer's own reviews and comments for one that someone else edited, a
+review holding fewer inline comments than its marker's `inline`, and a
+review listing fewer overflow findings than its `overflow`.
+What it finds is logged, counted as *Changed by someone else* in the
+[job summary](#job-summary), and raised as one warning annotation. With
+`tamper-check: fail` (`--tamper-check fail`), `--mode replies` also fails
+when it finds any, or when it can't tell who the reviewer is. Review mode
+never fails on it.
+
 ## Exit codes
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
+| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
 | `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
-| `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed) |
+| `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 
 In every mode, a settings file that can't be read from the default branch also exits `1` (see
 [Configuration](#configuration)).
@@ -555,12 +657,12 @@ unreviewed.
 A finding counts as **answered** when:
 
 - *inline*: its thread is resolved, outdated, or has any reply — except
-  that a thread whose last reply is the reviewer's own *"This finding was
-  previously resolved, but the defect persists"* reply is unanswered until
-  someone replies after it (on any thread, including ones other people
-  opened), and so is an unresolved thread whose last reply is the reviewer's
-  own *"Resolved automatically"* reply (someone unresolved it without saying
-  why);
+  that an unresolved thread whose last reply is the reviewer's own *"This
+  finding was previously resolved, but the defect persists"* reply is
+  unanswered until someone replies after it (on any thread, including ones
+  other people opened, and outdated ones), and so is an unresolved thread
+  whose last reply is the reviewer's own *"Resolved automatically"* reply
+  (someone unresolved it without saying why);
 - *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
   lists its `of-<hash>` handle on a line together with a verdict. That is
   either a fix in plain words, as anyone answers a finding (`fixed in <commit>`,
@@ -663,7 +765,7 @@ review:
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode) or `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
@@ -761,13 +863,16 @@ Each setting takes its value from the first of these that has one:
 | `provider` | `anthropic`, `bedrock`, `vertex` or `foundry` | `anthropic` | `--provider` | `provider` |
 | `anthropic_base_url` | URL | empty (none) | `--anthropic-base-url` | `anthropic-base-url` |
 | `github_host` | host | empty (`GH_HOST`, else `github.com`) | `--github-host` | `github-host` |
+| `marker_key` | secret text, 16 characters or more | empty (markers unsigned) | `--marker-key` | `marker-key` |
+| `tamper_check` | `warn` or `fail` | `warn` | `--tamper-check` | `tamper-check` |
 | `allow_credentials_in_checkout` | boolean | `false` | `--allow-credentials-in-checkout` | `allow-credentials-in-checkout` |
 | `allowed_link_domains` | list of hosts | empty (the GitHub host only) | `--allowed-link-domains` | `allowed-link-domains` |
 | `sensitive_paths` | list of globs | empty (the built-in list only) | `--sensitive-paths` | `sensitive-paths` |
 | `sensitive_paths_policy` | `flag` or `off` | `flag` | `--sensitive-paths-policy` | `sensitive-paths-policy` |
 
-`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host` and `allow_credentials_in_checkout`
-are read only from flags and the environment, never from a settings file.
+`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key` and
+`allow_credentials_in_checkout` are read only from flags and the environment, never from a settings file.
+`marker_key` is a secret: the run removes it from its environment once it has read it, and never logs or records it.
 
 In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
 `true`, `false`, `1` or `0`, and an integer is written in digits. A blank variable is ignored. The run ignores a
@@ -859,6 +964,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `max-turns`, `max-cost-usd`, `session-timeout-minutes` | empty | Session caps; see [Models, effort and caps](#models-effort-and-caps) |
 | `provider`, `anthropic-base-url` | empty | See [Providers and gateways](#providers-and-gateways). With `provider` other than `anthropic`, no Anthropic credential is needed |
 | `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
+| `marker-key` | empty | A secret that signs the review markers, such as `${{ secrets.ANSWERABLE_MARKER_KEY }}`. Passed in the environment, never on the command line. See [Trust and markers](#trust-and-markers) |
+| `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited or deleted Answerable's comments. See [Tampering](#tampering) |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
@@ -893,16 +1000,22 @@ to a moving tag cannot run with your secret unreviewed.
 
 Before posting, the reviewer filters findings against the PR's current state:
 
-- findings already tracked by an open GitHub issue are dropped;
-- findings matching an existing review thread are skipped — except a
-  bug-severity finding whose thread was resolved without an issue link while
-  the problem is still there: the reviewer replies on it that the defect
-  persists and unresolves the thread. The same happens to anyone's resolved
-  thread that the [dedupe session](#dedupe-against-existing-feedback) matches
-  a bug to;
-- findings on a thread where someone replied *"Could not prove this defect"*
-  are escalated to a GitHub issue (labels `ai-review` and the severity)
-  instead of being re-posted;
+- findings already tracked by an open GitHub issue that may track them are
+  dropped (see [Trust and markers](#trust-and-markers));
+- findings matching one of the reviewer's own review threads are skipped —
+  except a bug-severity finding whose thread was resolved without an issue
+  link while the problem is still there: the reviewer replies on it that the
+  defect persists and unresolves the thread. A bug matching any resolved
+  thread gets the same, and so does anyone's resolved thread that the
+  [dedupe session](#dedupe-against-existing-feedback) matches a bug to. A
+  finding matching someone else's open thread is posted;
+- a bug matching the reviewer's own open thread that is outdated (the code
+  under it changed) gets the same reply, without unresolving anything, unless
+  the reviewer's last reply there already says so. The thread then counts as
+  unanswered until someone replies;
+- findings on one of the reviewer's own threads where someone replied
+  *"Could not prove this defect"* are escalated to a GitHub issue (labels
+  `ai-review` and the severity) instead of being re-posted;
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.

@@ -102,6 +102,21 @@ def validate_globs(values: list[str]) -> str | None:
     return None
 
 
+# Shortest marker key accepted: a short key can be guessed from the markers it signs.
+MIN_MARKER_KEY_CHARS = 16
+
+
+def validate_marker_key(value: str) -> str | None:
+    """Return why *value* is not empty or a usable marker key, or ``None``.  Never quotes it."""
+    if not value:
+        return None
+    if len(value) < MIN_MARKER_KEY_CHARS:
+        return f"shorter than {MIN_MARKER_KEY_CHARS} characters"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "contains a control character"
+    return None
+
+
 def validate_base_url(value: str) -> str | None:
     """Return why *value* is not empty or an http(s) URL without credentials."""
     if not value:
@@ -131,7 +146,8 @@ class SettingSpec:
     if any.  ``legacy`` marks the eight integer keys read since 0.1, the only
     ones honoured from a config file inside the checkout under GitHub
     Actions.  ``aliases`` are extra flags that set a fixed value, such as
-    ``--skip-verification`` for ``--no-verify-findings``.
+    ``--skip-verification`` for ``--no-verify-findings``.  A ``secret``
+    value is never shown (:meth:`Settings.__repr__`).
     """
 
     name: str
@@ -145,6 +161,7 @@ class SettingSpec:
     legacy: bool = False
     validate: Callable[[Any], str | None] | None = None
     metavar: str | None = None
+    secret: bool = False
 
     @property
     def flag(self) -> str:
@@ -305,6 +322,23 @@ SPECS: tuple[SettingSpec, ...] = (
         "github_host", "str", "", file_ok=False, input="github-host", validate=validate_host,
         metavar="HOST",
         help="GitHub host for gh, such as a GitHub Enterprise Server (empty = GH_HOST, else github.com)",
+    ),
+    # -- Markers and tampering -------------------------------------------------
+    SettingSpec(
+        "marker_key", "str", "", file_ok=False, input="marker-key", secret=True,
+        validate=validate_marker_key, metavar="KEY",
+        help=(
+            "Secret key that signs the marker on each review (HMAC-SHA256); "
+            "pass it in both modes. Empty: markers are not signed, and nothing "
+            "that needs a signed marker is relaxed"
+        ),
+    ),
+    SettingSpec(
+        "tamper_check", "enum", "warn", input="tamper-check", choices=("warn", "fail"),
+        help=(
+            "What the replies check does when the reviewer's reviews or comments were "
+            "edited by someone else or its findings deleted: 'warn' (once) or 'fail'"
+        ),
     ),
     # -- Safety (flags and environment only) ---------------------------------
     SettingSpec(
@@ -617,7 +651,10 @@ class Settings:
         return hash(tuple(sorted((k, repr(v)) for k, v in self._values.items())))
 
     def __repr__(self) -> str:
-        changed = {k: v for k, v in self._values.items() if self._sources[k] != "default"}
+        changed = {
+            k: ("***" if SPEC_BY_NAME[k].secret and v else v)
+            for k, v in self._values.items() if self._sources[k] != "default"
+        }
         return f"Settings({changed!r})"
 
     def get(self, name: str) -> Any:

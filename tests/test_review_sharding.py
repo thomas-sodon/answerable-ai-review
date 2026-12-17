@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import trusted
 
 from answerable.prompt import CODE_REVIEW_PROMPT, FIX_CHECK_PROMPT, VERIFY_FINDINGS_PROMPT
 from answerable.review import AnswerError, PRReviewer, ReviewResult
@@ -65,7 +66,7 @@ def _host(diff: str = DIFF, threads: list[dict[str, Any]] | None = None) -> Magi
     host.get_pr_info.return_value = {"title": "T", "body": ""}
     host.get_pr_review_threads.return_value = threads or []
     host.list_issues.return_value = []
-    return host
+    return trusted(host)
 
 
 def _node(thread_id: str, path: str, line: int = 2) -> dict[str, Any]:

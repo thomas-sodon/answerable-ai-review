@@ -139,6 +139,10 @@ class TestGetPrDiff:
         assert "--repo" not in cmd
 
 
+# The pageInfo of a connection's last page.
+_LAST_PAGE = {"hasNextPage": False, "endCursor": None}
+
+
 class TestGetPrReviewThreads:
     """Tests for GitHubClient.get_pr_review_threads."""
 
@@ -147,7 +151,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -172,7 +176,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -191,7 +195,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -202,16 +206,17 @@ class TestGetPrReviewThreads:
             cmd[i + 1] for i, v in enumerate(cmd)
             if v == "-f" and cmd[i + 1].startswith("query=")
         )
-        for fragment in ("line", "originalLine", "author{login}"):
+        for fragment in ("line", "originalLine", "author{__typename login}", "lastEditedAt",
+                         "editor{__typename login}", "pageInfo{hasNextPage endCursor}"):
             assert fragment in query_arg
 
     def test_success_returns_nodes(self) -> None:
         """get_pr_review_threads returns thread nodes on success."""
         client = GitHubClient(repo="owner/repo")
-        nodes = [{"id": "T1", "isResolved": False, "comments": {"nodes": []}}]
+        nodes = [{"id": "T1", "isResolved": False, "comments": {"nodes": [], "pageInfo": _LAST_PAGE}}]
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": _LAST_PAGE}}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result):

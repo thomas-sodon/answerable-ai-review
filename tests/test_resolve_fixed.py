@@ -10,9 +10,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, comment_node, trusted, with_authors
 
 from answerable import cli
 from answerable.github import GitHubClient, GitHubError
+from answerable.identity import Actor
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
 from answerable.review import (
     DuplicateFinding,
@@ -59,8 +61,13 @@ def _node(
 
 
 def _thread(node: dict[str, Any]) -> ReviewThread:
-    (thread,) = PRReviewer._parse_review_threads([node])
+    (thread,) = PRReviewer._parse_review_threads([with_authors(node)])
     return thread
+
+
+def _candidate(thread: ReviewThread, host: MagicMock | None = None) -> bool:
+    reviewer = PRReviewer("owner/repo", code_host=trusted(host))
+    return reviewer._is_fix_candidate(thread, reviewer._trust_context(1))
 
 
 def _host(nodes: list[dict[str, Any]]) -> MagicMock:
@@ -72,7 +79,7 @@ def _host(nodes: list[dict[str, Any]]) -> MagicMock:
     host.get_pr_comment_bodies.return_value = []
     host.list_issues.return_value = []
     host.resolve_review_thread.return_value = True
-    return host
+    return trusted(host)
 
 
 def _result(data: object, tokens: int = 1000, cost: float | None = 0.05) -> QueryResult:
@@ -231,7 +238,41 @@ class TestReplyToReviewComment:
     (_node(thread_id=""), False),  # cannot be resolved without an id
 ])
 def test_is_fix_candidate(node: dict[str, Any], expected: bool) -> None:
-    assert PRReviewer._is_fix_candidate(_thread(node)) is expected
+    assert _candidate(_thread(node)) is expected
+
+
+def _authored(root_by: Actor, *, edited_by: Actor | None = None, replies: tuple[tuple[str, Actor], ...] = (),
+              body: str = AI_ROOT) -> dict[str, Any]:
+    root = comment_node(body, by=root_by, edited_by=edited_by, databaseId=100, path="app/a.py", line=2)
+    return {
+        "id": "PRRT_1", "isResolved": False, "isOutdated": False,
+        "comments": {"nodes": [root, *(comment_node(r, by=who) for r, who in replies)]},
+    }
+
+
+@pytest.mark.parametrize("node", [
+    _authored(PR_AUTHOR),  # looks like a finding, written by the PR's author
+    _authored(MAINTAINER),  # a person's comment in the finding shape
+    _authored(REVIEWER, edited_by=PR_AUTHOR),  # the reviewer's, edited by someone else
+    _authored(MAINTAINER, body=HUMAN_ROOT, replies=((PERSISTS, PR_AUTHOR),)),  # forged reopen
+    _authored(REVIEWER, replies=((AUTO, REVIEWER), (PERSISTS, PR_AUTHOR))),  # forged reopen
+])
+def test_only_the_reviewers_own_threads_may_be_resolved(node: dict[str, Any]) -> None:
+    """A thread is resolved as fixed only when the reviewer wrote its root, or
+    reopened it with its own reply; nobody else's text can make it so (C1)."""
+    assert _candidate(_thread(node)) is False
+
+
+def test_the_reviewers_own_thread_may_be_resolved() -> None:
+    assert _candidate(_thread(_authored(REVIEWER))) is True
+    reopened = _authored(MAINTAINER, body=HUMAN_ROOT, replies=((PERSISTS, REVIEWER),))
+    assert _candidate(_thread(reopened)) is True
+
+
+def test_no_thread_may_be_resolved_when_the_reviewer_is_unknown() -> None:
+    host = MagicMock()
+    host.get_viewer.side_effect = GitHubError("viewer")
+    assert _candidate(_thread(_authored(REVIEWER)), host) is False
 
 
 # ------------------------------------------------------------------
@@ -460,7 +501,7 @@ def test_reply_failure_unresolves_the_thread_again(
     assert "unresolved it again" in caplog.text
     # The thread is back where it was: still a candidate for the next run.
     (fresh,) = PRReviewer._parse_review_threads(host.get_pr_review_threads(1))
-    assert PRReviewer._is_fix_candidate(fresh)
+    assert reviewer._is_fix_candidate(fresh, reviewer._trust_context(1))
 
 
 def test_reply_and_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
@@ -634,7 +675,7 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
         patch("answerable.cli.asyncio") as mock_asyncio,
     ):
         mock_asyncio.run.return_value = _Result([ft])
-        mock_cls.return_value._filter_tracked_findings.side_effect = lambda f: f
+        mock_cls.return_value._filter_tracked_findings.side_effect = lambda f, _pr=None: f
         with pytest.raises(SystemExit) as exc:
             cli.main()
 

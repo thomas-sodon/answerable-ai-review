@@ -80,7 +80,8 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   surviving findings with everything already on the PR — inline threads, review
   summaries and conversation comments, whether from people, other bots or
   agents, or earlier Answerable runs, resolved or not — and drops any finding
-  that repeats one. A bug that repeats a *resolved* thread is still broken, so
+  that repeats one. What the PR's author wrote is context only and never
+  makes a finding a duplicate. A bug that repeats a *resolved* thread is still broken, so
   instead of being dropped it reopens that thread (see below). When unsure, it
   keeps the finding. Turn it off with `dedupe-findings: false`.
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
@@ -88,10 +89,12 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   replying with the evidence. A thread that a finding from this run matches is
   never resolved, and when the session is unsure the thread stays open. Turn
   it off with `resolve-fixed-threads: false`.
-- **De-duplicate:** drops findings already tracked by an issue or matching an
-  existing review thread, replies on and unresolves a resolved thread whose
-  bug is still there (whoever opened the thread), and escalates disputed findings to a GitHub issue instead
-  of re-posting them.
+- **De-duplicate:** drops findings already tracked by an issue that a
+  maintainer or Answerable opened, or matching one of Answerable's own open
+  review threads. It replies on and unresolves a resolved thread whose bug is
+  still there (whoever opened the thread), says the same on its own outdated
+  thread, and escalates disputed findings to a GitHub issue instead of
+  re-posting them.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
@@ -144,6 +147,18 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   `CODEOWNERS` and other [sensitive paths](docs/REFERENCE.md#sensitive-paths)
   get one warning, and never a one-click suggestion. Log lines can't be read as
   workflow commands. See [Output safety](docs/REFERENCE.md#output-safety).
+- **The PR's author can't hold back a finding.** A finding is held back only
+  by Answerable's own threads, an issue Answerable or a person with push
+  access opened, a reply that names an issue explicitly, or feedback the
+  dedupe session finds it repeats. None of them counts when the PR's author
+  wrote it or someone else edited it. Answerable reads every page of what it
+  decides on, and fails rather than act on part. Give it its own identity
+  (the default `github-token` is fine): if it posts as the PR's author,
+  nothing on the PR holds back a finding. Each review carries a hidden
+  marker; set `marker-key` from a secret to sign it, and
+  `tamper-check: fail` to fail `mode: replies` when someone else edits or
+  deletes Answerable's comments. See
+  [Trust and markers](docs/REFERENCE.md#trust-and-markers).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
   [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed. Someone who can

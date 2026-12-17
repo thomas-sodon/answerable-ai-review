@@ -172,6 +172,10 @@ different one that happens to sit where an already-fixed one used to. When a
 finding matches both a resolved thread and other items, cite the resolved
 thread.
 
+Items whose heading says *context only* (written by the pull request's author,
+or edited by someone else) may help you read the others, but a new finding is
+never a duplicate of one of them: do not cite their ids.
+
 List only the duplicates, each with the id of the existing item it repeats.
 When unsure, it is not a duplicate: a repeated comment costs less than a lost
 defect.

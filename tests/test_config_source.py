@@ -89,7 +89,7 @@ def _main(argv: list[str], host: FakeConfigHost | None = None, result: FakeResul
             posted=posted or [], reopened=[], filtered=[], skipped=[],  # type: ignore[arg-type]
         )
         reviewer.find_unreplied_comments.return_value = unreplied or UnrepliedComments()
-        reviewer._filter_tracked_findings.side_effect = lambda found: found
+        reviewer._filter_tracked_findings.side_effect = lambda found, _pr=None: found
         reviewer._categorize_by_thread_state.side_effect = lambda _pr, found: (found, [], [])
         try:
             cli.main()

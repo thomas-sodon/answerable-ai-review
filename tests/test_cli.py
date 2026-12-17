@@ -391,7 +391,7 @@ class TestDryRun:
             # A bug survived filtering → exit 1.
             assert exc.value.code == 1
             reviewer._filter_tracked_findings.assert_called_once_with(
-                result.findings,
+                result.findings, 1,
             )
             reviewer._categorize_by_thread_state.assert_called_once()
             reviewer.post_review.assert_not_called()
@@ -417,7 +417,7 @@ class TestDryRun:
             # No findings actioned → exit 0 even though the raw result had a bug.
             assert exc.value.code == 0
             reviewer._filter_tracked_findings.assert_called_once_with(
-                result.findings,
+                result.findings, 1,
             )
             reviewer._categorize_by_thread_state.assert_not_called()
 
@@ -1270,7 +1270,7 @@ class TestRunRecord:
     @pytest.mark.parametrize(("argv", "result", "reviewer", "reason", "findings"), [
         ([], FakeResult("s", [BUG_FINDING]), {"post_review.side_effect": GitHubError("x")}, "GitHubError", 1),
         (["--dry-run"], FakeResult("s", [BUG_FINDING]), {
-            "_filter_tracked_findings.side_effect": lambda found: found,
+            "_filter_tracked_findings.side_effect": lambda found, _pr=None: found,
             "_categorize_by_thread_state.side_effect": lambda _pr, found: (found, [], []),
         }, "findings", 1),
         (["--require-comment-replies"], None, {
