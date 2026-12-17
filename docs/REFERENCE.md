@@ -821,11 +821,14 @@ different severity, folded into a broader comment, or already resolved.
 - **A nit or suggestion that fails the check and repeats one of the
   reviewer's own review bodies** is dropped only when that body's
   *Additional findings* lines at its place fail the check too: the lines on
-  its line, or, when none is, the lines in its file with its title (the same
-  finding, listed before its code moved; matched as the title matcher
-  matches threads), judged as the replies check judges them (severity, and
-  `pre=` under `pre-existing: non-blocking`). Otherwise it is posted: say a
-  suggestion found again where a *nit* line stands at `fail-on: suggestion`,
+  its line with its title (matched as the title matcher matches threads),
+  or, when none has it, every line on its line, or, when none is, the lines
+  in its file with its title (the same finding, listed before its code
+  moved), judged as the replies check judges them (severity, and `pre=`
+  under `pre-existing: non-blocking`). A line with another title beside its
+  own is another finding listed there, so it doesn't decide. Otherwise it
+  is posted: say a suggestion found again where a *nit* line stands at
+  `fail-on: suggestion`,
   or a finding no longer pre-existing on a pre-existing line, or one the
   body's summary only mentions, even when a line about another defect in its
   file blocks (answering that line passes the replies check). The lines are
@@ -2309,8 +2312,9 @@ Before posting, the reviewer filters findings against the PR's current state:
 - a nit or suggestion that fails the check and that the dedupe session
   matches to one of the reviewer's own review bodies is posted, unless the
   *Additional findings* lines of the reviewer's own bodies at its place (on
-  its line, else in its file with its title) all fail the check too (a bug
-  matched to a review body is always posted);
+  its line with its title, else on its line, else in its file with its
+  title) all fail the check too (a bug matched to a review body is always
+  posted);
 - findings on one of the reviewer's own open threads whose last reply is
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
   `ai-review` and the severity) instead of being re-posted, and the thread

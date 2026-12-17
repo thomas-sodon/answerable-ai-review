@@ -3254,8 +3254,11 @@ class PRReviewer:
         The lines are those of the reviewer's own, unedited bodies among
         *reviews*, merged as the replies check merges them
         (:meth:`_overflow_with_trust`), in *finding*'s file: those on its
-        line when any is, else those with its title (:func:`_same_title`),
-        the same finding listed before its code moved.  Each is judged by
+        line with its title (:func:`_same_title`) when any is, else every
+        one on its line, else those with its title anywhere in the file,
+        the same finding listed before its code moved.  A line with another
+        title beside its own on its line is another finding listed there,
+        which says nothing about this one.  Each is judged by
         its own facts (:meth:`_overflow_line_blocks`).  With none, or one
         that does not block (a severity below ``fail_on``, or pre-existing
         under ``pre_existing = "non-blocking"``), a finding that blocks would
@@ -3284,7 +3287,8 @@ class PRReviewer:
             for line, (trusted, pre, _own) in self._overflow_with_trust(own, ctx)
             if line.file == finding.file
         ]
-        return [entry for entry in lines if entry[0].line == finding.line] or [
+        here = [entry for entry in lines if entry[0].line == finding.line]
+        return [entry for entry in here if _same_title(finding.title, entry[0].title)] or here or [
             entry for entry in lines if _same_title(finding.title, entry[0].title)
         ]
 

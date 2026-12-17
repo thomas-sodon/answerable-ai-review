@@ -29,8 +29,9 @@ back only when one of these records carries it and keeps the gate honest:
       finding once the reviewer itself resolved it as fixed.  A thread this
       run replies on that the defect persists gates as a bug.
     * *Additional findings* lines of the reviewer's own unedited review
-      bodies, for a nit or suggestion only: on the finding's line, else in
-      its file with its title, every one of them blocking.
+      bodies, for a nit or suggestion only: on the finding's line with its
+      title, else on its line, else in its file with its title, every one
+      of them blocking.
 
 (b) An item by a person with push access who is not a bot, not the
     reviewer and not the pull request's author, that nobody else edited,

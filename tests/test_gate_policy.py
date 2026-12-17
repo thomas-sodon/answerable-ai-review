@@ -1763,6 +1763,47 @@ class TestFoundAgainOnANonBlockingOverflowLine:
         assert result.findings == [] and result.reposted == []
         assert [d.existing for d in result.duplicates] == ["R0 (review summary)"]
 
+    @staticmethod
+    def _listed(finding: ReviewFinding) -> str:
+        return (
+            f"- {_overflow_fingerprint(finding)} **{finding.file}:{finding.line}** "
+            f"[{finding.severity}] — {finding.title}: boom"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_finding_is_judged_by_its_own_line_where_two_share_its_line(self) -> None:
+        # A nit and a suggestion listed on one line at fail-on: suggestion.
+        # The suggestion found again is held back by its own line, which
+        # blocks; the nit line beside it, which does not, is about another
+        # defect, so it must not make the suggestion be posted on every run.
+        nit = _finding(line=7, severity="nit", title="Rename x to value in f1")
+        suggestion = _finding(line=7, severity="suggestion", title="Cache the computed offset in f1")
+        old = _review(_review_body(self._listed(nit), self._listed(suggestion)))
+        assert _counts(_audit(_host(reviews=[old]), fail_on="suggestion")) == (0, 0, 1, 1)
+        run, result = await self._dedupe([old], suggestion, fail_on="suggestion")
+        assert result.findings == [] and result.reposted == []
+        assert [d.existing for d in result.duplicates] == ["R0 (review summary)"]
+        # The hold audit agrees at posting.
+        host, reviewer = run
+        posted = reviewer.post_review(1, [], "Summary", diff=DIFF, head_sha=SHA, duplicates=result.duplicates)
+        assert posted.posted == [] and posted.audited == []
+        host.post_pr_review.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_suggestion_found_again_on_its_nit_line_beside_another_is_posted(self) -> None:
+        # The nit upgraded to a suggestion: its own line (the same title) does
+        # not block at fail-on: suggestion, whatever else is listed there.
+        nit = _finding(line=7, severity="nit", title="Rename x to value in f1")
+        other = _finding(line=7, severity="suggestion", title="Cache the computed offset in f1")
+        old = _review(_review_body(self._listed(nit), self._listed(other)))
+        upgraded = _finding(line=7, severity="suggestion", title="Rename x to value in f1")
+        _, result = await self._dedupe([old], upgraded, fail_on="suggestion")
+        assert result.findings == [upgraded] and len(result.reposted) == 1
+        # Reworded on the upgrade, it is judged by every line on its line.
+        reworded = _finding(line=7, severity="suggestion", title="Unclear parameter naming")
+        _, result = await self._dedupe([old], reworded, fail_on="suggestion")
+        assert result.findings == [reworded] and len(result.reposted) == 1
+
 
 class TestDisputes:
     def _host(self, by: Actor) -> MagicMock:
