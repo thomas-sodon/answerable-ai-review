@@ -147,12 +147,29 @@ def _git(
     return proc.stdout.decode("utf-8", errors)
 
 
+def _fs_name(name: str) -> str:
+    """*name* as git gave it (read with ``"surrogateescape"``), as Python's
+    file system calls take it: the same bytes in every locale.
+
+    Python encodes a path in the locale's encoding, so in a Latin-1 locale
+    a name decoded as UTF-8 would name other bytes than git's.
+    """
+    return os.fsdecode(name.encode("utf-8", "surrogateescape"))
+
+
+def _shown(name: str) -> str:
+    """*name* as git gave it, for the log and the coverage: decoded as
+    UTF-8, with U+FFFD for bytes that are not UTF-8."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 def repo_root(cwd: Path) -> Path:
-    """The top of the git working tree *cwd* is in."""
-    top = _git(["rev-parse", "--show-toplevel"], cwd).strip()
+    """The top of the git working tree *cwd* is in, as git's bytes name it
+    (a directory whose name is not UTF-8 too, in any locale)."""
+    top = _git(["rev-parse", "--show-toplevel"], cwd, errors="surrogateescape").rstrip("\n")
     if not top:
         raise LocalError("not inside a git working tree")
-    return Path(top)
+    return Path(_fs_name(top))
 
 
 @dataclass(frozen=True)
@@ -230,7 +247,7 @@ def _worktree_diff(root: Path, tree: str, guard: _FilterGuard) -> tuple[str, lis
             config=guard.options, errors="surrogateescape",
         ).split("\0")
         held = sorted(_filtered(root, [path for path in changed if path], guard))
-    shown = [path.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for path in held]
+    shown = [_shown(path) for path in held]
     for path in shown:
         logger.warning(
             "%s is under a filter driver the repository's git configuration sets, which a "
@@ -314,9 +331,15 @@ def _untracked(
     large, ``(path, "max-files")`` for those past the first files, and
     ``(path, "no-diff")`` for one git gives no diff of: a directory (a
     nested repository, a symlink to a directory) or a file that cannot be
-    read."""
+    read.
+
+    The names stay git's bytes for git and for the file Python examines
+    (:func:`_fs_name`), in any locale; the log and the files left out show
+    them as :func:`_shown` does."""
     names = sorted(
-        n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n
+        n for n in _git(
+            ["ls-files", "--others", "--exclude-standard", "-z"], root, errors="surrogateescape",
+        ).split("\0") if n
     )
     if len(names) > MAX_UNTRACKED_FILES:
         logger.warning(
@@ -326,13 +349,14 @@ def _untracked(
     parts: list[str] = []
     held = _filtered(root, names[:MAX_UNTRACKED_FILES], guard)
     for name in names[:MAX_UNTRACKED_FILES]:
-        path = root / name
+        path = root / _fs_name(name)
+        shown = _shown(name)
         if name in held:
             logger.warning(
                 "Untracked file %s is under a filter driver the repository's git configuration "
-                "sets, which a local review does not run; not reviewed", name,
+                "sets, which a local review does not run; not reviewed", shown,
             )
-            omitted.append((name, "filter"))
+            omitted.append((shown, "filter"))
             continue
         try:
             # git diffs no directory against /dev/null: it would diff a file
@@ -340,8 +364,8 @@ def _untracked(
             if path.is_dir():
                 diff = ""
             elif not path.is_symlink() and path.stat().st_size > MAX_UNTRACKED_BYTES:
-                logger.warning("Untracked file %s is larger than 1 MB; not reviewed", name)
-                omitted.append((name, "size"))
+                logger.warning("Untracked file %s is larger than 1 MB; not reviewed", shown)
+                omitted.append((shown, "size"))
                 continue
             else:
                 # git exits 1 both for a diff and when it cannot read the file.
@@ -349,17 +373,17 @@ def _untracked(
                     ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
                     ok=(0, 1), config=guard.options,
                 )
-        except OSError:
+        except (OSError, ValueError):
             diff = ""
         if not diff:
             logger.warning(
                 "git gives no diff of the untracked %s (a directory, such as a nested "
-                "repository, or a file it cannot read); not reviewed", name,
+                "repository, or a file it cannot read); not reviewed", shown,
             )
-            omitted.append((name, "no-diff"))
+            omitted.append((shown, "no-diff"))
             continue
         parts.append(diff)
-    omitted += [(name, "max-files") for name in names[MAX_UNTRACKED_FILES:]]
+    omitted += [(_shown(name), "max-files") for name in names[MAX_UNTRACKED_FILES:]]
     return "".join(parts), omitted
 
 

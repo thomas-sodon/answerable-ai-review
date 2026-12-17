@@ -131,9 +131,27 @@ print(json.dumps({"text": diff.text, "omitted": diff.omitted}))
 """
 
 
+# repo_root and local_diff in another Python (argv[1] is a directory in the
+# repository): the top found, whether the run can move there, and the diff.
+_ROOT_AND_DIFF = """
+import json, os, sys
+from pathlib import Path
+from answerable.local import local_diff, repo_root
+root = repo_root(Path(sys.argv[1]))
+os.chdir(root)
+diff = local_diff(root, uncommitted=True)
+print(json.dumps({"root": os.fsencode(root).hex(), "text": diff.text, "omitted": diff.omitted}))
+"""
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    root = tmp_path / "repo"
+    return _make_repo(tmp_path / "repo")
+
+
+def _make_repo(root: Path) -> Path:
+    """A repository at *root*: ``main`` with app.py, and ``feature`` (checked
+    out) with a commit that changes it."""
     root.mkdir()
     _git(root, "init", "-q", "-b", "main")
     _git(root, "config", "user.email", "dev@example.com")
@@ -237,18 +255,51 @@ class TestDiff:
             assert omitted["locked.py"] == "no-diff"
         assert not diff.coverage.complete and diff.coverage.files == len(diff.omitted)
 
-    def test_an_untracked_file_that_cannot_be_examined_is_in_the_coverage(self, repo: Path) -> None:
+    # A name the file system cannot encode raises ValueError, not OSError.
+    @pytest.mark.parametrize("error", [FileNotFoundError, ValueError])
+    def test_an_untracked_file_that_cannot_be_examined_is_in_the_coverage(
+        self, repo: Path, error: type[Exception],
+    ) -> None:
         (repo / "gone.py").write_text("x = 1\n")
         real_stat = Path.stat
 
         def stat(self: Path, **kwargs: Any) -> os.stat_result:
             if self.name == "gone.py":
-                raise FileNotFoundError(self)
+                raise error(str(self))
             return real_stat(self, **kwargs)
 
         with patch.object(Path, "stat", stat):
             diff = local_diff(repo, uncommitted=True)
         assert diff.omitted == (("gone.py", "no-diff"),)
+
+    def test_an_untracked_file_whose_name_is_not_utf8_is_reviewed(self, repo: Path) -> None:
+        # The file Python examines is the one git lists, by its bytes: a name
+        # decoded for show (U+FFFD) names no file, which read as "no diff".
+        try:
+            (repo / os.fsdecode(b"caf\xe9.py")).write_text("x = 1\n")
+            (repo / os.fsdecode(b"big\xe9.txt")).write_text("a" * (MAX_UNTRACKED_BYTES + 1))
+        except (OSError, UnicodeEncodeError):
+            pytest.skip("the file system takes no such name")
+        diff = local_diff(repo, uncommitted=True)
+        assert "+x = 1" in diff.text and "+++ b/caf\ufffd.py" in diff.text
+        assert diff.omitted == (("big\ufffd.txt", "size"),)
+
+    def test_untracked_files_are_reviewed_in_any_locale(self, repo: Path, tmp_path: Path) -> None:
+        # In a Latin-1 locale Python names files in Latin-1: an untracked file
+        # git lists by its UTF-8 or its Latin-1 bytes is still the file Python
+        # examines, so both are reviewed and neither stops the run.
+        env = _latin1_python(tmp_path)
+        (repo / os.fsdecode(b"caf\xe9.py")).write_text("latin = 1\n")
+        (repo / os.fsdecode(b"caf\xc3\xa9.py")).write_text("utf8 = 1\n")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _LOCAL_DIFF, str(repo)], env={**os.environ, **env},
+            capture_output=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("latin-1")
+        seen = json.loads(proc.stdout)
+        assert "+latin = 1" in seen["text"] and "+utf8 = 1" in seen["text"]
+        assert "+++ b/café.py" in seen["text"] and "+++ b/caf\ufffd.py" in seen["text"]
+        assert seen["omitted"] == []
 
     def test_a_committed_diff_leaves_nothing_out(self, repo: Path) -> None:
         (repo / "big.txt").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
@@ -608,6 +659,39 @@ class TestDiff:
         (repo / "sub").mkdir()
         assert repo_root(repo / "sub").resolve() == repo.resolve()
 
+    def test_repo_root_under_a_directory_whose_name_is_not_utf8(self, tmp_path: Path) -> None:
+        # git prints the top as its bytes; read for show (U+FFFD) it names no
+        # directory, and the diff read there failed as "HEAD names no commit".
+        parent = tmp_path / os.fsdecode(b"caf\xe9")
+        try:
+            parent.mkdir()
+        except (OSError, UnicodeEncodeError):
+            pytest.skip("the file system takes no such name")
+        root = _make_repo(parent / "repo")
+        (root / "sub").mkdir()
+        top = repo_root(root / "sub")
+        assert top.is_dir() and os.path.samefile(top, root)
+        assert "+    return 1 / 0" in local_diff(top).text
+
+    def test_repo_root_in_any_locale(self, tmp_path: Path) -> None:
+        # In a Latin-1 locale Python names directories in Latin-1: the top git
+        # prints, under a directory named by UTF-8 or by Latin-1 bytes, is
+        # still one the run can move to and read the diff in.
+        env = _latin1_python(tmp_path)
+        for raw in (b"caf\xe9", b"caf\xc3\xa9"):
+            (tmp_path / os.fsdecode(raw)).mkdir()
+            root = _make_repo(tmp_path / os.fsdecode(raw) / "repo")
+            (root / "sub").mkdir()
+            (root / "new.py").write_text("x = 1\n")
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", _ROOT_AND_DIFF, os.fsencode(root / "sub")],
+                env={**os.environ, **env}, capture_output=True, check=False,
+            )
+            assert proc.returncode == 0, proc.stderr.decode("latin-1")
+            seen = json.loads(proc.stdout)
+            assert os.path.samefile(bytes.fromhex(seen["root"]), root)
+            assert "+x = 1" in seen["text"] and seen["omitted"] == []
+
     def test_not_a_repository(self, tmp_path: Path) -> None:
         with (
             patch.dict("os.environ", {"GIT_CEILING_DIRECTORIES": str(tmp_path)}),
@@ -916,6 +1000,21 @@ class TestCli:
         _, _, reviewer_class, _ = _main(repo, "--uncommitted")
         diff = reviewer_class.return_value.review_local.await_args.args[0]
         assert "+    return 2" in diff
+
+    def test_runs_in_a_repository_under_a_directory_whose_name_is_not_utf8(self, tmp_path: Path) -> None:
+        # The run moves to the top git prints: read for show, that names no
+        # directory, and the move ended the run with a traceback.
+        parent = tmp_path / os.fsdecode(b"caf\xe9")
+        try:
+            parent.mkdir()
+        except (OSError, UnicodeEncodeError):
+            pytest.skip("the file system takes no such name")
+        root = _make_repo(parent / "repo")
+        (root / "sub").mkdir()
+        code, _, reviewer_class, record = _main(root, cwd=root / "sub")
+        assert code == 0
+        assert record is not None and record["result"] == "passed"
+        assert "+    return 1 / 0" in reviewer_class.return_value.review_local.await_args.args[0]
 
     def test_runs_from_the_top_of_the_repository(self, repo: Path) -> None:
         (repo / "sub").mkdir()

@@ -435,7 +435,11 @@ diffs run no filter driver the repository's own git configuration sets
 under one are not reviewed under `--uncommitted`, as above; filters set only
 in your global or system configuration, such as Git LFS, still run, and a
 filter whose name holds `=` stops the run (exit `1`). A submodule shows only
-as the commit it points at: git does not look inside it.
+as the commit it points at: git does not look inside it. File and directory
+names pass between git and the file system as git's own bytes, so an
+untracked file, or the repository's own directory, whose name is not UTF-8 is
+read in any locale; the diff, the log and *not reviewed* show the bytes of a
+name that are not UTF-8 as `�` (U+FFFD).
 
 The output is the summary and the findings, after the noise settings and
 `max_findings`, each marked when it blocks; with `--json` it is one object:
