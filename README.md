@@ -110,11 +110,17 @@ jobs:
 **Review only once CI passes.** Put the review in your CI workflow, after the
 jobs it waits for. When one of them fails, the review is skipped, and a
 skipped job passes a required check, so make each of them a required check
-too. A `push` event names no pull request, and the step fails there, so if
-your CI also runs on `push`, run the review only for pull requests and the
-merge queue:
+too. A `push` event names no pull request, and the step fails there, so run
+the review only for pull requests and the merge queue, and run the workflow on
+`push` only for your default branch:
 
 ```yaml
+on:
+  push:
+    branches: [main]    # your default branch, and no other branch or tag
+  pull_request:
+  merge_group:
+
 jobs:
   test:
     # ...
@@ -125,7 +131,15 @@ jobs:
 
 That `if:` names no status function such as `always()`, so the review still
 waits for `test` to pass. A replies job in the same workflow needs the same two
-events in its `if:`.
+events in its `if:`. Keep `push` to the default branch, and add no other event
+that can run the workflow on a pull request's head commit, such as
+`pull_request_target`: a job its `if:` skips passes a required check, and
+branch protection reads only the newest run of a workflow on a commit. A push
+of that commit to another branch, or a tag on it, would start a newer run whose
+skipped `review` and `replies` pass, and the pull request's failing ones would
+no longer count. If your CI must also run on those, leave `review` and
+`replies` out of it and keep them in the quickstart's workflow, which has no
+`push` trigger.
 
 **Run the gate even when the review fails.** The replies job runs after the
 review, so threads the review just resolved count as answered, and is skipped

@@ -419,13 +419,73 @@ def _event_condition(condition: str) -> set[str]:
     return events
 
 
+def _workflow_events(block: str) -> dict[str, dict[str, list[str]]]:
+    """The events of the workflow *block*'s ``on:`` mapping, each with its filters.
+
+    A filter's value is a flow list (``[a, b]``) or a block list; anything else,
+    or an ``on:`` written another way, fails the test.
+    """
+    match = re.search(r"^on:\n((?:(?: .*)?\n)*)", block, re.MULTILINE)
+    assert match, "the workflow has no on: mapping"
+    events: dict[str, dict[str, list[str]]] = {}
+    event = flt = None
+    for line in match.group(1).splitlines():
+        text = line.split(" #", 1)[0].rstrip()
+        if not text.strip():
+            continue
+        if m := re.fullmatch(r"  ([a-z_]+):", text):
+            event, flt = m.group(1), None
+            events[event] = {}
+        elif (m := re.fullmatch(r"    ([a-z_-]+):(?: \[(.*)\])?", text)) and event:
+            flt = m.group(1)
+            items = m.group(2)
+            events[event][flt] = [] if items is None else [i.strip() for i in items.split(",") if i.strip()]
+        elif (m := re.fullmatch(r"      - (.+)", text)) and event and flt:
+            events[event][flt].append(m.group(1).strip())
+        else:
+            raise AssertionError(f"on: line not supported by this test: {line!r}")
+    return events
+
+
 class TestCiRecipe:
-    def _review_if(self) -> str:
+    def _block(self) -> str:
         readme = DOCS["README.md"]
         (block,) = [b for b in _yaml_blocks(readme) if re.search(r"^    needs: test$", b, re.MULTILINE)]
-        match = re.search(r"^  review:\n(?:    .*\n)*?    if: (.*)$", block, re.MULTILINE)
+        return block
+
+    def _review_if(self) -> str:
+        match = re.search(r"^  review:\n(?:    .*\n)*?    if: (.*)$", self._block(), re.MULTILINE)
         assert match, "the review job in the CI recipe has no if:"
         return match.group(1)
+
+    def _text(self) -> str:
+        paragraph = _section(DOCS["README.md"], "## Workflow recipes")
+        return " ".join(paragraph[paragraph.index("**Review only once CI passes.**"):
+                                  paragraph.index("**Run the gate")].split())
+
+    def test_its_push_runs_only_on_the_default_branch(self) -> None:
+        # A job its if: skips reports Success, and branch protection reads only
+        # the newest run of a workflow on a commit. A push run on a pull
+        # request's head commit (another branch, a tag) would stand its skipped
+        # review and replies in for the pull request's failing ones.
+        events = _workflow_events(self._block())
+        assert set(events) <= {"push", "pull_request", "merge_group"}, events
+        assert {"push", "pull_request", "merge_group"} <= set(events), events
+        assert events["push"] == {"branches": ["main"]}, events["push"]
+
+    def test_the_event_parser_reads_the_filters(self) -> None:
+        block = "on:\n  push:\n    branches: [main, 'dev/*']  # x\n    tags:\n      - v*\n  pull_request:\n\njobs:\n"
+        assert _workflow_events(block) == {
+            "push": {"branches": ["main", "'dev/*'"], "tags": ["v*"]}, "pull_request": {},
+        }
+
+    def test_it_says_why_push_stays_on_the_default_branch(self) -> None:
+        text = self._text()
+        assert "a job its `if:` skips passes a required check" in text, text
+        assert "only the newest run of a workflow on a commit" in text, text
+        assert "a tag" in text and "`review` and `replies`" in text, text
+        # And where to go when CI must run on more pushes.
+        assert "the quickstart's workflow" in text, text
 
     def test_the_review_runs_only_where_a_pull_request_is_named(self) -> None:
         # CI also runs on push, where pr-number is empty and the step fails.
