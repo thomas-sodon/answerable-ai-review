@@ -424,7 +424,8 @@ driver, text conversion, pager, file system monitor or signature check, and it
 fetches nothing: in a partial clone, an object the diff or a file at `HEAD`
 needs that is not there yet is not fetched from the promisor remote (which
 would run the upload-pack, ssh, credential or remote helper programs its
-configuration names), so the run stops (exit `1`) until you fetch it. Its
+configuration names), so the run stops (exit `1`) until you fetch it, in any
+locale (git's messages are read untranslated, `LC_MESSAGES=C`). Its
 diffs run no filter driver the repository's own git configuration sets
 (`.git/config`, the files it includes, the worktree's file), and the files
 under one are not reviewed under `--uncommitted`, as above; filters set only

@@ -15,9 +15,10 @@ pager, a file system monitor or signature checks, and fetches nothing: a
 partial clone's missing objects are not fetched from its promisor remote
 (that would run the upload-pack, ssh, credential or remote helper programs
 its configuration names) and no transport is allowed, so the call fails
-instead (:class:`MissingObjectsError`).  The diffs also run without the
-filter drivers the repository's own configuration sets
-(:func:`_filter_guard`) and without looking inside submodules.  So none of
+instead (:class:`MissingObjectsError`; git's messages are untranslated, so
+that failure is told apart from an absent file in any locale).  The diffs
+also run without the filter drivers the repository's own configuration
+sets (:func:`_filter_guard`) and without looking inside submodules.  So none of
 these lets the repository's configuration make git run another program.
 Filters from the user's global and system configuration, such as Git LFS,
 still run.
@@ -101,11 +102,16 @@ def _git(
 
     *config* is more ``-c`` options, such as :func:`_filter_guard`'s; *stdin*
     is git's input.
+
+    git's messages are untranslated (``LC_MESSAGES=C``, without the
+    ``LC_ALL`` or ``LANGUAGE`` that would override it), so a missing
+    object is told apart from any other failure in every locale.
     """
     env = {
-        name: value for name, value in os.environ.items() if name != "GIT_EXTERNAL_DIFF"
+        name: value for name, value in os.environ.items()
+        if name not in {"GIT_EXTERNAL_DIFF", "LC_ALL", "LANGUAGE"}
     } | {
-        "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0", "LC_MESSAGES": "C",
         # No fetch from a partial clone's promisor remote (git 2.44 and
         # later), and no transport for any fetch on older git: an empty list
         # overrides every protocol.*.allow the repository sets.

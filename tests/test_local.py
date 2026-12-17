@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +30,7 @@ from answerable.local import (
     LocalError,
     LocalFileContentError,
     LocalHost,
+    MissingObjectsError,
     local_diff,
     repo_root,
 )
@@ -45,6 +47,56 @@ def _git(root: Path, *args: str) -> str:
         ["git", *args], cwd=root, check=True, capture_output=True, text=True,
         env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
     ).stdout
+
+
+def _mo(messages: dict[str, str]) -> bytes:
+    """A gettext ``.mo`` catalog of *messages* (msgid to translation), UTF-8."""
+    table = {
+        key.encode(): value.encode()
+        for key, value in {"": "Content-Type: text/plain; charset=UTF-8\n", **messages}.items()
+    }
+    keys = sorted(table)
+    ids = strs = b""
+    places: list[tuple[int, int, int, int]] = []
+    for key in keys:
+        places.append((len(ids), len(key), len(strs), len(table[key])))
+        ids += key + b"\0"
+        strs += table[key] + b"\0"
+    key_start = 7 * 4 + 16 * len(keys)
+    value_start = key_start + len(ids)
+    key_table = [n for at, size, _, _ in places for n in (size, at + key_start)]
+    value_table = [n for _, _, at, size in places for n in (size, at + value_start)]
+    header = struct.pack("<Iiiiiii", 0x950412DE, 0, len(keys), 7 * 4, 7 * 4 + 8 * len(keys), 0, 0)
+    return header + struct.pack(f"<{4 * len(keys)}i", *key_table, *value_table) + ids + strs
+
+
+def _german_git(tmp_path: Path) -> dict[str, str]:
+    """An environment in which git prints its messages in German, as with
+    its own German translation installed (skips when no locale can be built)."""
+    if shutil.which("localedef") is None:
+        pytest.skip("needs localedef")
+    locales = tmp_path / "locales"
+    locales.mkdir()
+    built = subprocess.run(
+        ["localedef", "-i", "de_DE", "-f", "UTF-8", str(locales / "de_DE.UTF-8")],
+        capture_output=True, check=False,
+    )
+    if not (locales / "de_DE.UTF-8").is_dir():
+        pytest.skip(f"cannot build a German locale (localedef exit {built.returncode})")
+    catalog = tmp_path / "po" / "de" / "LC_MESSAGES"
+    catalog.mkdir(parents=True)
+    # Git's own German translations of these messages.
+    (catalog / "git.mo").write_bytes(_mo({
+        "warning: ": "Warnung: ",
+        "fatal: ": "Schwerwiegend: ",
+        "lazy fetching disabled; some objects may not be available":
+            "lazy fetching deaktiviert; einige Objekte sind möglicherweise nicht verfügbar",
+        "could not fetch %s from promisor remote": "konnte %s nicht von Promisor-Remote abrufen",
+    }))
+    return {
+        "LOCPATH": str(locales), "GIT_TEXTDOMAINDIR": str(tmp_path / "po"),
+        "LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANGUAGE": "de",
+    }
 
 
 @pytest.fixture
@@ -365,6 +417,44 @@ class TestDiff:
         with pytest.raises(LocalError):
             local_mod._git(["fetch", "-q", "origin"], clone)
         assert not marker.exists()
+
+    def test_a_partial_clone_fetches_nothing_in_any_locale(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # git translates the messages that tell a missing object apart from
+        # an absent file; in German neither says "promisor remote" or "lazy
+        # fetching disabled", and a missing trusted file must not read as absent.
+        marker = tmp_path / "ran"
+        _git(repo, "config", "uploadpack.allowFilter", "true")
+        clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", "--filter=blob:none", "--branch", "feature", f"file://{repo}", str(clone))
+        _git(clone, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
+        german = _german_git(tmp_path)
+        probe = subprocess.run(
+            ["git", "cat-file", "-t", "origin/main:app.py"], cwd=clone, capture_output=True, text=True,
+            env={**os.environ, **german, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        )
+        if "Promisor-Remote" not in probe.stderr:
+            pytest.skip("git here does not translate its messages")
+        for name, value in german.items():
+            monkeypatch.setenv(name, value)
+        main = _git(clone, "rev-parse", "origin/main").strip()
+        files = GitFiles(clone, main)
+        with pytest.raises(MissingObjectsError):
+            files.get_file_text("app.py", main)
+        assert files.get_file_text("missing.md", main) is None
+        with pytest.raises(MissingObjectsError):
+            local_diff(clone, base="origin/main")
+        assert not marker.exists()
+
+    def test_git_runs_with_untranslated_messages(self, repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Where no locale can be built for the test above: what git sees.
+        for name, value in (("LANG", "de_DE.UTF-8"), ("LC_ALL", "de_DE.UTF-8"), ("LANGUAGE", "de:fr"),
+                            ("LC_MESSAGES", "de_DE.UTF-8")):
+            monkeypatch.setenv(name, value)
+        seen = local_mod._git(["-c", "alias.seen=!env", "seen"], repo).splitlines()
+        assert "LC_MESSAGES=C" in seen and "LANG=de_DE.UTF-8" in seen
+        assert not [line for line in seen if line.startswith(("LC_ALL=", "LANGUAGE="))]
 
     def test_repo_root(self, repo: Path) -> None:
         (repo / "sub").mkdir()
