@@ -32,6 +32,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from answerable.gitattributes import unquote_c
 from answerable.policy import gate_severity
 from answerable.settings import CATEGORIES, CONFIDENCES, PRE_EXISTING_POLICIES, SEVERITIES
 
@@ -212,7 +213,10 @@ class DiffFacts:
     copies or deletes; ``paths`` every file it names.  ``unknown`` holds changed
     files whose lines the run could not read, and ``unlisted`` says GitHub
     did not list every changed file, so any file the diff does not name may
-    be one.
+    be one.  ``unsure`` says the same of a diff that names a file git quoted
+    (a name with bytes outside ASCII, a quote, a backslash or a control
+    character), which a finding may spell another way, or one whose name
+    could not be read.
     """
 
     added: dict[str, frozenset[int]] = field(default_factory=dict)
@@ -220,6 +224,7 @@ class DiffFacts:
     paths: frozenset[str] = frozenset()
     unknown: frozenset[str] = frozenset()
     unlisted: bool = False
+    unsure: bool = False
 
     @classmethod
     def of(cls, diff: object, coverage: Any = None) -> DiffFacts:
@@ -228,8 +233,11 @@ class DiffFacts:
         added: dict[str, set[int]] = {}
         fresh: set[str] = set()
         paths: set[str] = set()
+        unsure = False
         for block in _file_blocks(diff if isinstance(diff, str) else ""):
             path, is_fresh, lines = _read_block(block)
+            if block and block[0].startswith("diff --git ") and (path is None or '"' in block[0]):
+                unsure = True
             if path is None:
                 continue
             paths.add(path)
@@ -248,6 +256,7 @@ class DiffFacts:
             paths=frozenset(paths),
             unknown=frozenset(unknown),
             unlisted=isinstance(unlisted, int) and not isinstance(unlisted, bool) and unlisted > 0,
+            unsure=unsure,
         )
 
     def confirms_pre_existing(self, file: object, line: object) -> bool:
@@ -256,7 +265,7 @@ class DiffFacts:
             return False
         if line <= 0 or file in self.fresh or line in self.added.get(file, frozenset()):
             return False
-        return file in self.paths or not (file in self.unknown or self.unlisted)
+        return file in self.paths or not (file in self.unknown or self.unlisted or self.unsure)
 
 
 def _file_blocks(diff: str) -> list[list[str]]:
@@ -268,12 +277,35 @@ def _file_blocks(diff: str) -> list[list[str]]:
     return blocks
 
 
+def _git_name(text: str) -> str:
+    """A file name as git writes it in a diff header: C-quoted names
+    (``"b/caf\\303\\251.py"``) decoded, others as they are; ``""`` for a
+    quoted name that is not closed where *text* ends."""
+    if not text.startswith('"'):
+        return text
+    unquoted = unquote_c(text)
+    if unquoted is None or unquoted[1]:
+        return ""
+    return unquoted[0]
+
+
+def _git_line_path(line: str) -> str | None:
+    """The ``b/`` path of a ``diff --git`` line, quoted or not."""
+    if line.endswith('"'):
+        start = line.rfind(' "b/')
+        name = _git_name(line[start + 1:]) if start != -1 else ""
+        return (name[2:] or None) if name.startswith("b/") else None
+    match = _GIT_PATH_RE.search(line)
+    return match.group(1) if match else None
+
+
 def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
     """One file's ``(path, fresh, added line numbers)``.
 
     The path is the ``+++ b/`` one, else the ``diff --git`` line's ``b/``
     path for a file with no hunks.  A deleted file has its ``--- a/`` path
-    and counts as fresh: none of its lines are in the new code.
+    and counts as fresh: none of its lines are in the new code.  Names git
+    quoted are decoded (:func:`_git_name`).
     """
     path: str | None = None
     old_path: str | None = None
@@ -300,18 +332,19 @@ def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
                 continue
             in_hunk = False
         if line.startswith("+++ "):
-            target = line[4:]
+            target = _git_name(line[4:])
             if target.startswith("b/"):
                 path = target[2:]
             elif target.strip() == "/dev/null":
                 deleted = True
         elif line.startswith(_FRESH_HEADERS) or line.strip() == "--- /dev/null":
             fresh = True
-        elif line.startswith("--- a/"):
-            old_path = line[6:]
+        elif line.startswith("--- "):
+            source = _git_name(line[4:])
+            if source.startswith("a/"):
+                old_path = source[2:]
     if deleted:
-        return old_path, True, set()
+        return old_path or None, True, set()
     if path is None and lines and lines[0].startswith("diff --git "):
-        match = _GIT_PATH_RE.search(lines[0])
-        path = match.group(1) if match else None
-    return path, fresh, added
+        path = _git_line_path(lines[0])
+    return path or None, fresh, added

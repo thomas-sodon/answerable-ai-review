@@ -431,3 +431,61 @@ def test_no_diff_confirms_nothing_it_shows() -> None:
         facts = DiffFacts.of(diff)
         assert facts.paths == frozenset()
         assert facts.confirms_pre_existing("a.py", 0) is False
+
+
+# Git C-quotes a name with bytes outside ASCII, or with a quote, a backslash or a
+# control character in it.
+QUOTED = """\
+diff --git "a/src/caf\\303\\251.py" "b/src/caf\\303\\251.py"
+index 1111111..2222222 100644
+--- "a/src/caf\\303\\251.py"
++++ "b/src/caf\\303\\251.py"
+@@ -1,2 +1,3 @@
+ one
++two = 1 / 0
+ three
+diff --git "a/say \\"hi\\".py" "b/say \\"hi\\".py"
+new file mode 100644
+--- /dev/null
++++ "b/say \\"hi\\".py"
+@@ -0,0 +1 @@
++print("hi")
+diff --git "a/pic\\tone.png" "b/pic\\tone.png"
+Binary files "a/pic\\tone.png" and "b/pic\\tone.png" differ
+diff --git "a/old\\303\\251.py" "b/old\\303\\251.py"
+deleted file mode 100644
+--- "a/old\\303\\251.py"
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+"""
+
+
+def test_quoted_names_are_read_as_the_files_they_name() -> None:
+    facts = DiffFacts.of(QUOTED)
+    assert facts.paths == {"src/café.py", 'say "hi".py', "pic\tone.png", "oldé.py"}
+    assert facts.added["src/café.py"] == {2}
+    assert facts.fresh == {'say "hi".py', "oldé.py"}
+
+
+@pytest.mark.parametrize(("file", "line", "confirmed"), [
+    ("src/café.py", 2, False),           # added
+    ("src/café.py", 1, True),            # context
+    ('say "hi".py', 1, False),           # a new file
+    ("oldé.py", 1, False),               # deleted
+    ("src/caf\\303\\251.py", 2, False),  # the name as git wrote it
+    ("untouched.py", 5, False),          # the diff names files in a form a finding may not use
+])
+def test_a_diff_with_quoted_names_confirms_only_what_it_shows(file: str, line: int, confirmed: bool) -> None:
+    assert DiffFacts.of(QUOTED).confirms_pre_existing(file, line) is confirmed
+
+
+@pytest.mark.parametrize("header", [
+    'diff --git "a/x\\303.py" "b/x\\303',  # never closed
+    "diff --git a/x.py",                      # no b/ path at all
+])
+def test_a_file_whose_name_cannot_be_read_confirms_nothing_outside_the_diff(header: str) -> None:
+    facts = DiffFacts.of(header + "\n@@ -1,1 +1,2 @@\n one\n+two\n" + DIFF)
+    assert not facts.confirms_pre_existing("untouched.py", 5)
+    assert not facts.confirms_pre_existing("x.py", 2)
+    assert facts.confirms_pre_existing("app/a.py", 1)

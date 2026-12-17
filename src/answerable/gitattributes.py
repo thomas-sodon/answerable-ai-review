@@ -38,8 +38,9 @@ class AttributeRule:
     state: bool | None
 
 
-def _unquote(text: str) -> tuple[str, str] | None:
-    """A C-quoted pattern at the start of *text* and the rest, or ``None`` if unclosed.
+def unquote_c(text: str) -> tuple[str, str] | None:
+    """A C-quoted string at the start of *text* (as git quotes a pattern or
+    a file name) and the rest, or ``None`` if unclosed.
 
     Octal escapes are bytes, as git writes a UTF-8 name (``\\303\\251`` is ``é``).
     """
@@ -162,7 +163,7 @@ class GitAttributes:
             if not line or line.startswith("#"):
                 continue
             if line.startswith('"'):
-                unquoted = _unquote(line)
+                unquoted = unquote_c(line)
                 if unquoted is None:
                     continue
                 pattern, rest = unquoted

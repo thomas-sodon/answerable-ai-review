@@ -895,7 +895,7 @@ and may have suggested code. It may also say:
 | Field | Meaning | What the run does with it |
 |---|---|---|
 | `category` | `logic`, `security`, `concurrency`, `error-handling`, `performance`, `data`, `api`, `test` or `other` | Any other value becomes `other` |
-| `pre_existing` | The defect is in code the pull request does not add or change | Kept only when the diff shows it. It is forced to `false` for a line the diff adds, a file the diff creates, renames, copies or deletes, a finding with no line, and a changed file the run could not read |
+| `pre_existing` | The defect is in code the pull request does not add or change | Kept only when the diff shows it. It is forced to `false` for a line the diff adds, a file the diff creates, renames, copies or deletes, a finding with no line, and a changed file the run could not read. Names git quotes in the diff (bytes outside ASCII, a quote, a backslash or a control character) are read decoded; when the diff has such a name, or one that can't be read, it is also forced to `false` for every file the diff does not show |
 | `trigger` | For a bug, what makes it happen | Shown as one line, up to 500 characters. It never refutes a finding |
 | `rule` | The id of a path instruction or learning that the finding applies | Kept only when the id is one of the run's and covers the finding's file. An exclusion's id is dropped |
 
