@@ -698,6 +698,12 @@ different severity, folded into a broader comment, or already resolved.
   broken on resolved threads (would reopen)*; they fail the run like a newly
   posted finding. Nits and suggestions that repeat a resolved thread are plain
   duplicates.
+- **A bug that repeats one of the reviewer's own open, outdated threads**
+  (no issue link, and the reviewer's last reply on it is not already the
+  *defect persists* one) is not dropped either: an outdated thread no longer
+  gates, so the thread gets the *defect persists* reply at posting time,
+  after the same re-check, and stays open. It fails the run like a newly
+  posted finding, and the replies check then needs an answer to it.
 - **A bug that repeats a review summary or conversation comment** is still
   posted: neither can be reopened or gates the merge, so dropping it would let
   a verified, still-present bug pass the run. Nits and suggestions that repeat

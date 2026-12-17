@@ -1150,10 +1150,11 @@ class DuplicateFinding:
 
 @dataclass
 class PersistingFinding:
-    """A bug the dedupe session matched to a *resolved* thread it still affects.
+    """A bug the dedupe session matched to a thread it still affects: a
+    *resolved* one, or one of the reviewer's own open, outdated threads.
 
     Not posted as a new comment: :meth:`PRReviewer.post_review` replies on
-    *thread* that the defect persists and unresolves it.
+    *thread* that the defect persists, and unresolves it if resolved.
     """
 
     finding: ReviewFinding
@@ -1185,7 +1186,8 @@ class ReviewResult:
     correction, whose ``revised`` finding is the one in ``findings``;
     ``duplicates`` holds findings the dedupe session matched to feedback
     already on the PR, which are never posted either; ``persisting`` holds
-    bugs it matched to a resolved thread, which posting reopens instead;
+    bugs it matched to a resolved thread, or to one of the reviewer's own
+    open, outdated threads, which posting reopens instead;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
     answer was unusable twice, which fail the run once the findings are posted;
@@ -1921,6 +1923,15 @@ class PRReviewer:
             and finding.severity == "bug"
             and not self._thread_has_issue_link(thread, ctx)
             and self._last_reviewer_marker(thread, ctx) != _DEFECT_PERSISTS_MARKER
+        )
+
+    def _raises_own_again(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """:meth:`_should_raise_again`, for a thread that is one of the
+        reviewer's own (:meth:`_own_threads`)."""
+        return ctx.reviewer_may_suppress(thread.root_by) and self._should_raise_again(
+            finding, thread, ctx,
         )
 
     def _reopen_thread(
@@ -2670,8 +2681,11 @@ class PRReviewer:
         such author) means that thread's defect is still present, so it goes to
         ``result.persisting`` instead, and posting replies on the thread and
         unresolves it — the same rule :meth:`_categorize_by_thread_state`
-        applies to the reviewer's own threads.  At most one finding reopens a
-        given thread; any further match is a plain duplicate.
+        applies to the reviewer's own threads.  So does a ``bug`` that repeats
+        one of the reviewer's own open, outdated threads
+        (:meth:`_raises_own_again`), which no longer gates: posting replies
+        on it that the defect persists.  At most one finding reopens a given
+        thread; any further match is a plain duplicate.
 
         A ``bug`` is dropped only when the item it repeats still carries the
         defect: an open thread, an issue-linked one, or one being reopened.
@@ -2750,16 +2764,19 @@ class PRReviewer:
             thread = thread_by_item.get(existing_id)
             if (
                 thread is not None
-                and self._should_reopen(finding, thread, ctx)
                 and thread.thread_id not in reopening
+                and (
+                    self._should_reopen(finding, thread, ctx)
+                    or self._raises_own_again(finding, thread, ctx)
+                )
             ):
-                # The verified defect repeats a resolved thread: it is still
-                # there, so posting reopens that thread rather than staying
-                # silent about it.
+                # The verified defect repeats a resolved thread, or an
+                # outdated one of the reviewer's that no longer gates: it is
+                # still there, so posting reopens that thread rather than
+                # staying silent about it.
                 reopening.add(thread.thread_id)
                 logger.info(
-                    "Dedupe matched %s '%s' in %s:%d to resolved %s — defect "
-                    "persists: %s",
+                    "Dedupe matched %s '%s' in %s:%d to %s — defect persists: %s",
                     finding.severity, finding.title, finding.file, finding.line,
                     labels[existing_id], reason or "(no reason given)",
                 )
@@ -4060,11 +4077,12 @@ class PRReviewer:
         otherwise all findings are posted as-is.
 
         *persisting* (from :attr:`ReviewResult.persisting`) are bugs the dedupe
-        session matched to resolved threads.  Each is re-checked against the
-        freshly fetched threads — skipped if its thread is gone, no longer
-        resolved, or now issue-linked, filtered if an open issue tracks it —
-        and otherwise its thread gets a "defect persists" reply and is
-        unresolved, exactly like a ``reopen`` from
+        session matched to resolved threads, or to the reviewer's own open,
+        outdated ones.  Each is re-checked against the freshly fetched threads
+        (:meth:`_recheck_persisting`) — skipped if its thread is gone, no
+        longer one it may reopen, or now issue-linked, filtered if an open
+        issue tracks it — and otherwise its thread gets a "defect persists"
+        reply and is unresolved if resolved, exactly like a ``reopen`` from
         :meth:`_categorize_by_thread_state`.  One reply per thread.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
@@ -4343,8 +4361,9 @@ class PRReviewer:
         The dedupe session saw the threads as they were during the review; by
         posting time a thread may have been unresolved, linked to an issue, or
         deleted.  Each entry is looked up again by thread ID in *threads* and
-        re-checked with :meth:`_should_reopen`; an entry whose finding an open
-        issue now tracks (:meth:`_issue_tracker`) is filtered.
+        re-checked with :meth:`_should_reopen`, or for one of the reviewer's
+        own open threads :meth:`_raises_own_again`; an entry whose finding an
+        open issue now tracks (:meth:`_issue_tracker`) is filtered.
         """
         if not persisting:
             return [], [], []
@@ -4360,7 +4379,10 @@ class PRReviewer:
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            if thread is None or not self._should_reopen(finding, thread, ctx):
+            if thread is None or not (
+                self._should_reopen(finding, thread, ctx)
+                or self._raises_own_again(finding, thread, ctx)
+            ):
                 logger.info(
                     "Not reopening thread for '%s' in %s — it is gone, open, "
                     "or issue-linked now",

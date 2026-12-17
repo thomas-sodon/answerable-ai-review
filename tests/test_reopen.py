@@ -22,6 +22,7 @@ from answerable.review import (
     ReviewThread,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # Helpers
@@ -200,6 +201,69 @@ async def test_one_persisting_finding_per_thread() -> None:
     )
     assert [p.finding.title for p in result.persisting] == ["Zero division"]
     assert [d.finding.title for d in result.duplicates] == ["Divides by zero"]
+
+
+# One of the reviewer's own findings, on code that has changed since.
+OWN = "\U0001f41b **Unchecked divide when computing y**\n\nx / 0 raises."
+
+
+@pytest.mark.asyncio
+async def test_bug_repeating_the_reviewers_own_outdated_thread_is_persisting() -> None:
+    # The title matcher misses (other words), the dedupe session ties them. An
+    # open, outdated thread no longer gates, so dropping the bug as a plain
+    # duplicate would let it pass both checks.
+    node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions")
+    result = await _dedupe([node], [_bug()], [{"id": 0, "existing": "T0", "reason": "same zero division"}])
+    assert result.findings == []
+    assert result.duplicates == []
+    (pf,) = result.persisting
+    assert pf.thread.thread_id == "PRRT_own"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", [
+    _node("PRRT_own", OWN, resolved=False, author="github-actions"),  # open and current: it gates
+    _node("PRRT_h", HUMAN, resolved=False, outdated=True),  # someone else's thread
+    _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
+          replies=("Tracked in #12",)),  # an issue tracks it
+    _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
+          replies=(_DEFECT_PERSISTS_MARKER + " in the current PR:\n\nsame",)),  # already said
+])
+async def test_other_open_threads_are_plain_duplicates(node: dict[str, Any]) -> None:
+    result = await _dedupe([node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}])
+    assert result.persisting == []
+    assert len(result.duplicates) == 1
+
+
+@pytest.mark.asyncio
+async def test_non_bug_repeating_an_outdated_thread_is_a_duplicate() -> None:
+    node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions")
+    result = await _dedupe([node], [_bug(severity="nit")], [{"id": 0, "existing": "T0"}])
+    assert result.persisting == []
+    assert len(result.duplicates) == 1
+
+
+def test_persisting_on_an_own_outdated_thread_gets_the_reply_and_stays_open() -> None:
+    node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
+                 comment_id=777)
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    pf = _persisting(node)
+
+    result = reviewer.post_review(1, [], "Summary", diff="", persisting=[pf])
+
+    pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+    assert (pr, comment_id) == (1, 777)
+    assert body.startswith(_DEFECT_PERSISTS_MARKER)
+    host.unresolve_review_thread.assert_not_called()
+    assert result.reopened == [pf.finding]
+    # In replies mode the thread now needs an answer, as a bug.
+    audit_host = _host([])
+    audit_host.get_pr_review_threads.return_value = [{
+        **node, "comments": {"nodes": [*node["comments"]["nodes"], {"body": body}]},
+    }]
+    audit = PRReviewer("owner/repo", code_host=audit_host, settings=Settings().replace(fail_on="bug"))
+    assert [t.thread_id for t in audit.find_unreplied_comments(1).inline] == ["PRRT_own"]
 
 
 async def _dedupe_against_bodies(
