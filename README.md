@@ -71,8 +71,8 @@ Every run also does these, with no setting:
 - It writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs).
 - Only Answerable's own threads, an issue Answerable or a person with push
-  access opened, and a reply that names an issue can keep a finding from being
-  posted. Nothing the PR's author wrote can.
+  access opened, and a reply by one of them that names an issue can keep a
+  finding from being posted. Nothing the PR's author wrote can.
 - `mode: replies` also fails while another open pull request at the same head
   commit has a blocking unanswered finding.
 
@@ -338,16 +338,15 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   workflow commands. See [Output safety](docs/REFERENCE.md#output-safety).
 - **The PR's author can't hold back a finding.** A finding is held back only
   by Answerable's own threads, an issue Answerable or a person with push
-  access opened, a reply that names an issue explicitly, or feedback the
-  dedupe session finds it repeats. None of them counts when the PR's author
-  wrote it or someone else edited it. Answerable reads every page of what it
-  decides on, and fails rather than act on part. Give it its own identity
-  (the default `github-token` is fine): if it posts as the PR's author,
-  nothing on the PR holds back a finding. Each review carries a hidden
-  marker; set `marker-key` from a secret to sign it, and
-  `tamper-check: fail` to fail `mode: replies` when someone else edits or
-  deletes Answerable's comments. See
-  [Trust and markers](docs/REFERENCE.md#trust-and-markers).
+  access opened, a reply by one of them that names an issue explicitly, or
+  feedback the dedupe session finds it repeats. None of them counts when the
+  PR's author wrote it or someone else edited it. Answerable reads every page
+  of what it decides on, and fails rather than act on part. Give it its own
+  identity (the default `github-token` is fine): if it posts as the PR's
+  author, nothing on the PR holds back a finding. Each review carries a hidden
+  marker; set `marker-key` from a secret to sign it, and `tamper-check: fail`
+  to fail `mode: replies` when someone else edits or deletes Answerable's
+  comments. See [Trust and markers](docs/REFERENCE.md#trust-and-markers).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
   [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed (the review says

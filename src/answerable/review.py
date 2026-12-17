@@ -109,7 +109,7 @@ from answerable.shard import (
     shard_header,
     truncate_diff,
 )
-from answerable.tracking import IssueTracker, issue_records, links_issue
+from answerable.tracking import MAX_PERMISSION_LOOKUPS, IssueTracker, issue_records, links_issue
 from answerable.trust import (
     ReviewFacts,
     Tampering,
@@ -1599,6 +1599,10 @@ class PRReviewer:
         self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
         self._authors: AnswerAuthors | None = None
+        # Push access of the people whose replies name an issue
+        # (_may_link_person), read at most MAX_PERMISSION_LOOKUPS times a run.
+        self._link_people: dict[str, bool] = {}
+        self._said_link_cap = False
         self._said_unsigned = False
         # Whether review() may carry the last review's verdict forward
         # (answerable.carry); the caller decides from the event and settings.
@@ -1965,14 +1969,13 @@ class PRReviewer:
         (:meth:`_reply_may_link`).
         """
         for body, by in thread.replies():
-            if ctx is not None and not self._reply_may_link(body, by, ctx):
+            if not self._links_issue(body):
                 continue
-            if self._links_issue(body):
+            if ctx is None or self._reply_may_link(body, by, ctx):
                 return True
         return False
 
-    @staticmethod
-    def _reply_may_link(body: str, by: Authorship, ctx: TrustContext) -> bool:
+    def _reply_may_link(self, body: str, by: Authorship, ctx: TrustContext) -> bool:
         """Whether a reply written *by* may link its thread to an issue (rule S3).
 
         It must be one that may suppress a finding
@@ -1983,12 +1986,46 @@ class PRReviewer:
         reviewer's own replies only its Python-written "Tracked in #N"
         escalation reply (:func:`~answerable.answers.is_tracked_reply`) links:
         the others hold the model's words, which may name any number.
+        Anyone else's links only when :meth:`_may_link_person`: the same
+        people who may open an issue that tracks a finding.
         """
         if body.startswith(_REVIEWER_REPLY_MARKERS) or not ctx.can_suppress(by):
             return False
         if ctx.is_reviewer(by.author):
             return is_tracked_reply(body)
-        return True
+        return self._may_link_person(by.author)
+
+    def _may_link_person(self, actor: Actor | None) -> bool:
+        """Whether *actor*, who is not the reviewer, may link a thread to an
+        issue: a person, not a bot, with push access to the repository.
+
+        At most :data:`~answerable.tracking.MAX_PERMISSION_LOOKUPS` people's
+        access is read in a run; anyone past that, or whose access cannot be
+        read, does not link a thread.
+        """
+        if actor is None or actor.is_bot:
+            return False
+        known = self._link_people.get(actor.login)
+        if known is not None:
+            return known
+        if len(self._link_people) >= MAX_PERMISSION_LOOKUPS:
+            if not self._said_link_cap:
+                self._said_link_cap = True
+                logger.info(
+                    "Asked about %d reply authors' access already; replies by others "
+                    "do not link a thread to an issue", MAX_PERMISSION_LOOKUPS,
+                )
+            return False
+        try:
+            allowed = self._host.get_push_permission(actor.login) is True
+        except Exception:
+            logger.warning(
+                "Could not read a reply author's access to the repository; their "
+                "replies do not link a thread to an issue", exc_info=True,
+            )
+            allowed = False
+        self._link_people[actor.login] = allowed
+        return allowed
 
     def _last_reviewer_marker(
         self, thread: ReviewThread, ctx: TrustContext,

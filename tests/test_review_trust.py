@@ -37,6 +37,7 @@ from answerable.markers import (
 from answerable.review import PRReviewer, ReviewFinding, _parse_overflow_findings
 from answerable.sdk import QueryResult, QueryUsage
 from answerable.settings import Settings
+from answerable.tracking import MAX_PERMISSION_LOOKUPS
 
 SHA = "e" * 40
 KEY = "s" * 24
@@ -246,6 +247,46 @@ class TestIssueLinks:
         )
         new, skip, reopen = _categorize(self._resolved(tracked), _finding())
         assert (new, len(skip), reopen) == ([], 1, [])
+
+    def test_a_link_by_someone_without_push_access_does_not_keep_it_closed(self) -> None:
+        """A second account cannot do what the pull request's author may not:
+        a link needs a person with push access, as a tracking issue does."""
+        host = self._resolved(
+            comment_node("wontfix", by=PR_AUTHOR), comment_node("Tracked in #999", by=OUTSIDER),
+        )
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+        host.get_push_permission.assert_called_once_with(OUTSIDER.login)
+
+    def test_a_link_by_a_bot_does_not_keep_it_closed(self) -> None:
+        host = self._resolved(comment_node("Tracked in #12", by=Actor("other-bot[bot]", True)))
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+        host.get_push_permission.assert_not_called()
+
+    def test_a_link_whose_authors_access_cannot_be_read_does_not_keep_it_closed(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        host = self._resolved(comment_node("Tracked in #12", by=MAINTAINER))
+        host.get_push_permission.side_effect = GitHubError("HTTP 502")
+        with caplog.at_level("WARNING", logger="answerable"):
+            new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+        assert "do not link" in caplog.text
+
+    def test_only_replies_that_name_an_issue_have_their_authors_access_read(self) -> None:
+        host = self._resolved(comment_node("Looks fine to me", by=OUTSIDER))
+        _categorize(host, _finding())
+        host.get_push_permission.assert_not_called()
+
+    def test_the_access_of_at_most_twenty_reply_authors_is_read(self) -> None:
+        people = [Actor(f"person-{n}", False) for n in range(MAX_PERMISSION_LOOKUPS + 2)]
+        host = self._resolved(*(comment_node("See #12", by=p) for p in people))
+        host.get_push_permission.side_effect = lambda login: login == people[-1].login
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+        assert host.get_push_permission.call_count == MAX_PERMISSION_LOOKUPS
 
     @pytest.mark.parametrize("marker", [_AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER])
     def test_a_reply_that_starts_like_the_reviewers_never_links(self, marker: str) -> None:

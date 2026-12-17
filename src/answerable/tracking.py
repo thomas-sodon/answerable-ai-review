@@ -15,10 +15,11 @@ A review thread is linked to an issue (:func:`links_issue`) by a reply that
 names it explicitly: ``#123`` right after *tracked*, *tracking*, *issue*,
 *see*, *in* or *fixed by*, or the URL of an issue of this repository on
 this host.  A bare ``#123`` elsewhere in a sentence is not a link, and the
-model-written root of a thread never links it.  Nor do the reviewer's own
-"defect persists" and "resolved automatically" replies, which hold the
-model's words: of its replies only the Python-written "Tracked in #N"
-escalation reply links a thread
+model-written root of a thread never links it.  The reply must be by a
+person with push access who is not the pull request's author, as for an
+issue, or the reviewer's Python-written "Tracked in #N" escalation reply;
+the reviewer's "defect persists" and "resolved automatically" replies hold
+the model's words and never link a thread
 (:meth:`answerable.review.PRReviewer._reply_may_link`).
 """
 
