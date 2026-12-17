@@ -265,8 +265,9 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   transcripts for debugging. See [Exports](docs/REFERENCE.md#exports).
 - **Skip what was already reviewed:** with `marker-key` set, a review run on a
   diff that the last complete, signed review already covered (same settings,
-  same merge base, no thread someone else resolved) starts no Claude session
-  and passes as `carried-forward`; `full-review: true` turns that off. See
+  same merge base, no thread someone else resolved or that was resolved
+  after it, no finding left to an open issue) starts no Claude session and
+  passes as `carried-forward`; `full-review: true` turns that off. See
   [Carrying a verdict forward](docs/REFERENCE.md#carrying-a-verdict-forward).
 - **Comment commands:** in a `mode: command` workflow on `issue_comment`,
   people with push access can write `/answerable review` (re-run the review
