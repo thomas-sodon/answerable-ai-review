@@ -74,6 +74,18 @@ inputs:
     description: "'false' writes no job summary. Empty means the settings file decides, else true."
     required: false
     default: ""
+  allowed-link-domains:
+    description: Hosts, besides the GitHub host, that links in posted model text may point to, comma or newline separated (empty = the settings file, else none). Links to any other host are shown as code.
+    required: false
+    default: ""
+  sensitive-paths:
+    description: Path globs added to the built-in sensitive paths, comma or newline separated (empty = the settings file, else none). See the reference for the built-in list.
+    required: false
+    default: ""
+  sensitive-paths-policy:
+    description: "'flag' lists the sensitive files a pull request changes in the job summary and warns once; 'off' does not (empty = the settings file, else flag)."
+    required: false
+    default: ""
   model:
     description: Model ID for every Claude session (empty = the settings file, else the built-in model with provider anthropic). Every other provider needs one of its own IDs.
     required: false
@@ -153,7 +165,7 @@ outputs:
     description: Estimated cost of the Claude sessions in US dollars. Empty if none reported one.
     value: ${{ steps.answerable.outputs.cost-usd }}
   reviewed-sha:
-    description: The head commit reviewed. Empty until measured.
+    description: The head commit the review read and posted against. Empty in replies mode, or if the run ended first.
     value: ${{ steps.answerable.outputs.reviewed-sha }}
   run-record-path:
     description: Path of the run record JSON.
@@ -198,6 +210,9 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CONFIG_PATH: ${{ inputs.config-path }}
         INPUT_JOB_SUMMARY: ${{ inputs.job-summary }}
+        INPUT_ALLOWED_LINK_DOMAINS: ${{ inputs.allowed-link-domains }}
+        INPUT_SENSITIVE_PATHS: ${{ inputs.sensitive-paths }}
+        INPUT_SENSITIVE_PATHS_POLICY: ${{ inputs.sensitive-paths-policy }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_FALLBACK_MODEL: ${{ inputs.fallback-model }}
         INPUT_LIGHT_MODEL: ${{ inputs.light-model }}
@@ -285,6 +300,9 @@ runs:
         [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
         [ -n "$INPUT_CONFIG_PATH" ] && args+=(--config-path "$INPUT_CONFIG_PATH")
+        [ -n "$INPUT_ALLOWED_LINK_DOMAINS" ] && args+=(--allowed-link-domains "$INPUT_ALLOWED_LINK_DOMAINS")
+        [ -n "$INPUT_SENSITIVE_PATHS" ] && args+=(--sensitive-paths "$INPUT_SENSITIVE_PATHS")
+        [ -n "$INPUT_SENSITIVE_PATHS_POLICY" ] && args+=(--sensitive-paths-policy "$INPUT_SENSITIVE_PATHS_POLICY")
         [ -n "$INPUT_MODEL" ] && args+=(--model "$INPUT_MODEL")
         [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model "$INPUT_FALLBACK_MODEL")
         [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model "$INPUT_LIGHT_MODEL")

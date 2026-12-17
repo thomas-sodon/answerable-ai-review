@@ -77,6 +77,7 @@ class TestDeclarations:
         "model", "fallback-model", "light-model", "effort", "max-turns", "max-cost-usd",
         "session-timeout-minutes", "provider", "anthropic-base-url", "github-host",
         "allow-credentials-in-checkout", "working-directory",
+        "allowed-link-domains", "sensitive-paths", "sensitive-paths-policy",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -175,6 +176,24 @@ class TestMapping:
         code, _, out = _run(tmp_path, pr="")
         assert code == 1
         assert "pr-number is empty" in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestOutputSafetyInputs:
+    def test_output_safety_inputs_pass_through(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, allowed_link_domains="docs.example.com,wiki.example.com",
+            sensitive_paths="deploy/**", sensitive_paths_policy="off",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--allowed-link-domains", "docs.example.com,wiki.example.com",
+            "--sensitive-paths", "deploy/**", "--sensitive-paths-policy", "off",
+        ]
+
+    def test_empty_inputs_pass_nothing(self, tmp_path: Path) -> None:
+        _, args, _ = _run(tmp_path)
+        assert not any(a.startswith(("--allowed-link", "--sensitive")) for a in args)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

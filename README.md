@@ -135,6 +135,15 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   reference on
   [`CLAUDE.md`](docs/REFERENCE.md#claudemd-and-claude-code-settings) and
   [`answerable.toml`](docs/REFERENCE.md#configuration).
+- **What the model writes is cleaned before it is posted.** HTML, comments,
+  images, mentions, `/commands` and credentials are removed or shown as code,
+  and links stay only to your GitHub host (and hosts you list in
+  `allowed-link-domains`). Every body fits GitHub's size limit, and a review is
+  posted against the commit it reviewed, so a push during the run can't move
+  its comments onto code nobody reviewed. Changes to workflows, lockfiles,
+  `CODEOWNERS` and other [sensitive paths](docs/REFERENCE.md#sensitive-paths)
+  get one warning, and never a one-click suggestion. Log lines can't be read as
+  workflow commands. See [Output safety](docs/REFERENCE.md#output-safety).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
   [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed. Someone who can

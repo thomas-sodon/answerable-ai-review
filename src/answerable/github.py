@@ -36,6 +36,21 @@ class GitHubError(Exception):
 
 
 _HTTP_STATUS_RE = re.compile(r"\(HTTP (\d{3})\)")
+_COMMAND_LINE_PREFIX = "gh command failed"
+
+
+def refusal_detail(exc: GitHubError) -> str | None:
+    """What GitHub said when it refused a request as invalid (HTTP 422).
+
+    ``None`` for any other failure.  The command line that starts the
+    message of a failed gh call is left out, so only GitHub's answer is read.
+    """
+    if exc.status != 422:
+        return None
+    lines = str(exc).splitlines()
+    if lines and lines[0].startswith(_COMMAND_LINE_PREFIX):
+        lines = lines[1:]
+    return "\n".join(lines)
 # A commit ID: SHA-1 (40 hex digits) or SHA-256 (64).
 _COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -90,6 +105,8 @@ class CodeHost(Protocol):
     """Protocol for GitHub review operations — allows test doubles."""
 
     def get_pr_diff(self, pr_number: int) -> str: ...
+
+    def get_pr_head_sha(self, pr_number: int) -> str: ...
 
     def get_pr_info(self, pr_number: int) -> dict[str, str]: ...
 
@@ -195,7 +212,7 @@ class GitHubClient:
                 env=gh_env(self._host),
             )
         except subprocess.CalledProcessError as exc:
-            parts = [f"gh command failed (exit {exc.returncode}): {exc.cmd}"]
+            parts = [f"{_COMMAND_LINE_PREFIX} (exit {exc.returncode}): {exc.cmd}"]
             stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode(errors="replace")
             stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode(errors="replace")
             if stderr.strip():
@@ -273,6 +290,13 @@ class GitHubClient:
             "gh", "pr", "diff", str(pr_number),
             *self._repo_args(),
         ]).stdout
+
+    def get_pr_head_sha(self, pr_number: int) -> str:
+        """The PR's head commit, raising :class:`GitHubError` if GitHub gave none."""
+        sha = self._view_pr(pr_number, "headRefOid").get("headRefOid")
+        if not isinstance(sha, str) or not _COMMIT_SHA_RE.fullmatch(sha):
+            raise GitHubError("gh pr view returned no head commit")
+        return sha
 
     def _view_pr(self, pr_number: int, fields: str) -> dict[str, Any]:
         """Return *fields* of the PR, raising :class:`GitHubError` on failure."""

@@ -21,6 +21,7 @@ these is logged and never changes the run's result.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -112,13 +113,17 @@ class ReportItem:
 
     @classmethod
     def of_finding(cls, finding: object) -> ReportItem:
-        """From a review finding (``severity``, ``file``, ``line``, ``title``)."""
+        """From a review finding (``severity``, ``file``, ``line``, ``title``).
+
+        The title's entities, which cleaning wrote for posting, are decoded:
+        it is shown only as inline code, where they would show as written.
+        """
         line = _int_or_none(getattr(finding, "line", None))
         file = str(getattr(finding, "file", ""))
         return cls(
             label=str(getattr(finding, "severity", "")),
             location=f"{file}:{line}" if line else file,
-            title=str(getattr(finding, "title", "")),
+            title=html.unescape(str(getattr(finding, "title", ""))),
         )
 
 

@@ -157,6 +157,16 @@ class TestSummary:
             assert bad not in outside, bad
         assert "\n## Forged" not in text
 
+    def test_cleaned_titles_are_decoded_for_the_summary(self) -> None:
+        finding = MagicMock(severity="bug", file="a.py", line=3, title="a &lt; b &lt;!-- x")
+        item = ReportItem.of_finding(finding)
+        assert item.title == "a < b <!-- x"
+        report = _report()
+        report.posted_items = [item]
+        report.finish(1)
+        text = report.summary_markdown()
+        assert "<!--" not in _strip_code_spans(text)
+
     def test_lists_are_clipped(self) -> None:
         report = _report()
         report.posted_items = [ReportItem("nit", f"a.py:{i}", "t") for i in range(60)]

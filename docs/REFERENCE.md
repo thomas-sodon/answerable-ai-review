@@ -9,6 +9,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Providers and gateways](#providers-and-gateways)
 - [GitHub Enterprise Server](#github-enterprise-server)
 - [CLI usage](#cli-usage)
+- [Output safety](#output-safety)
 - [Exit codes](#exit-codes)
 - [Run record](#run-record)
 - [Action outputs](#action-outputs)
@@ -275,6 +276,9 @@ answerable --repo owner/repo --pr 42 --config-source default-branch  # read answ
 | `--anthropic-base-url URL` | none | An LLM gateway in front of the Anthropic API |
 | `--github-host HOST` | `GH_HOST`, else `github.com` | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
+| `--allowed-link-domains HOSTS` | none | More hosts that links in posted model text may point to, comma or newline separated. See [Output safety](#output-safety) |
+| `--sensitive-paths GLOBS` | none | Path globs added to the built-in [sensitive paths](#sensitive-paths), comma or newline separated |
+| `--sensitive-paths-policy` | `flag` | `flag` warns once and lists the sensitive files a pull request changes; `off` does not |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
@@ -433,11 +437,103 @@ file order, into at most N parts, each within `--max-diff-chars` and
 A diff that fits in one part is reviewed exactly as without sharding, with a
 single session, so the option costs nothing on small PRs.
 
+## Output safety
+
+Everything the model writes is treated as untrusted. These rules always apply; only the link list and the
+sensitive paths can be changed.
+
+### Cleaning model text
+
+Every string the model writes (titles, descriptions, fix plans, summaries, and the reasons of the verify, dedupe and
+fix-check passes) is cleaned once when the answer is read, and again just before it is posted. Cleaning:
+
+1. decodes HTML entities and normalizes the text (NFC);
+2. removes invisible and formatting characters, such as zero-width spaces, direction overrides and tag characters
+   (line breaks and tabs stay);
+3. outside code, escapes every `<` and `>`, so no HTML tag or comment survives; inside code, turns `<!--` into
+   `<! --`;
+4. drops the `!` of an image, and deletes reference definitions (`[r]: url`);
+5. keeps a link only when its host is the GitHub host or is listed in `allowed_link_domains` (exactly, with no port
+   or user name), or when it is relative. A link to any other host is shown as code. `javascript:`, `data:` and
+   `vbscript:` links are dropped;
+6. puts `@mentions`, `/commands` at the start of a line, `owner/repo#123` references and email addresses in code, so
+   they notify no one and trigger nothing;
+7. replaces credentials with `[redacted]`: GitHub tokens, Anthropic keys, AWS key IDs, Slack tokens, JWTs, private
+   keys, `Authorization` values, and `key`, `token`, `secret` or `password` assignments of 16 or more characters;
+8. puts a one-line field, such as a title, on one line.
+
+Cleaning is idempotent. The job summary counts the strings it changed as "Model text rewritten for safety". A body
+that still holds `<!--`, other than Answerable's own markers, or a hidden direction mark when it is about to be
+posted is not posted, and the run fails (`failure_reason` `UnsafeOutputError`).
+
+A file path is kept as the model wrote it, so it still matches the diff. Where it is shown, a path with characters
+Markdown could read as markup is put in code, with hidden characters shown as `�`.
+
+### Code suggestions
+
+A one-click suggestion is dropped, and the finding shows its fix plan instead, when the suggested code holds
+` ``` `, `<!--`, a credential, or a direction or zero-width character, or when the finding is on a
+[sensitive path](#sensitive-paths).
+
+### Body size
+
+GitHub refuses a body over 65,536 characters. Every comment, reply, review body and issue body is kept within
+65,536 UTF-8 bytes, which is never more characters. Only model text is clipped, and the cut is cleaned again: first
+the summary, then descriptions, then titles. Markers, sentinels, `of-<hash>` handles and the footer are never cut. If
+the overflow findings still do not fit, the rest go into more reviews posted right after the first, each with its own
+`<!-- answerable:overflow -->` sentinel pair; findings that share a handle stay in one of them. The reply-coverage
+gate reads all of them.
+
+If GitHub still refuses a review as too long, the run builds it again within half the size and posts it once more.
+
+### The reviewed commit
+
+`gh pr diff` does not say which commit it shows, so the run reads the pull request's head commit before and after
+it. If the head moved, the diff is fetched again, at most twice more; a head that keeps moving fails the run
+(`failure_reason` `HeadMovedError`). The review is posted with that commit as `commit_id`, so its comments land on the
+lines that were reviewed. If GitHub refuses the commit (the head moved after the review was read), the run fails and
+nothing is posted; it never posts again without `commit_id`. The commit is the `reviewed-sha` output.
+
+### The checkout
+
+The sessions read files from the working directory. When its `HEAD` is neither the reviewed commit nor a merge
+commit whose second parent is the reviewed commit (what `actions/checkout` checks out for a `pull_request` event),
+or git cannot read it, the run warns once and skips the [fix check](#resolve-fixed-threads), which would judge
+threads against other code.
+
+### Sensitive paths
+
+A sensitive file is one whose change alters how the repository builds, deploys, reviews or resolves dependencies.
+The built-in list:
+
+- `.github/workflows/**`, `.github/actions/**`
+- `answerable.toml` (and `config_path`), `REVIEW.md`, `.github/answerable/**`, `CLAUDE.md`, `AGENTS.md`,
+  `.github/copilot-instructions.md`
+- `CODEOWNERS`, `.gitattributes`, `.gitmodules`
+- lockfiles: `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `bun.lockb`,
+  `deno.lock`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`, `uv.lock`, `Cargo.lock`, `Gemfile.lock`, `composer.lock`,
+  `go.sum`, `flake.lock`, `Podfile.lock`, `packages.lock.json`, `mix.lock`, `pubspec.lock`, `gradle.lockfile`,
+  `Package.resolved`
+
+`sensitive_paths` adds globs. In a glob, `**` matches any number of directories, `*` and `?` stay within one
+directory, a pattern without `/` matches a file name at any depth, a leading `/` anchors it at the repository root,
+and a trailing `/` matches everything below a directory. Matching ignores case.
+
+With `sensitive_paths_policy = "flag"` (the default), a run whose pull request changes sensitive files warns once
+and lists them in the job summary. Every file in the diff is checked. `off` turns the warning off. Either way, no
+suggestion is posted on a sensitive file.
+
+### Logs
+
+Every line Answerable logs or prints has hidden characters removed and credentials redacted, and cannot be read as a
+workflow command: `##[` becomes `# #[`, and a `::` at the start of a line, after any spaces, becomes `: :`.
+Annotations are escaped as the Actions toolkit does, and each category appears at most once per run.
+
 ## Exit codes
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log) |
+| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
 | `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed) |
 
@@ -567,7 +663,7 @@ review:
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode) or `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
@@ -604,7 +700,8 @@ wasn't measured is empty.
 | `unanswered-count` | The run record's `unanswered` |
 | `cost-usd` | Estimated cost of the Claude sessions in US dollars, with four decimals |
 | `run-record-path` | Path of the run record |
-| `omitted-files-count`, `reviewed-sha`, `skipped-reason` | Not measured yet; always empty |
+| `reviewed-sha` | The head commit the review read and posted against ([The reviewed commit](#the-reviewed-commit)). Empty in `replies` mode, or if the run ended first |
+| `omitted-files-count`, `skipped-reason` | Not measured yet; always empty |
 
 The step fails when the check fails, so read the outputs in a step with `if: always()`. Pass them through `env`
 rather than writing `${{ }}` inside `run`:
@@ -665,6 +762,9 @@ Each setting takes its value from the first of these that has one:
 | `anthropic_base_url` | URL | empty (none) | `--anthropic-base-url` | `anthropic-base-url` |
 | `github_host` | host | empty (`GH_HOST`, else `github.com`) | `--github-host` | `github-host` |
 | `allow_credentials_in_checkout` | boolean | `false` | `--allow-credentials-in-checkout` | `allow-credentials-in-checkout` |
+| `allowed_link_domains` | list of hosts | empty (the GitHub host only) | `--allowed-link-domains` | `allowed-link-domains` |
+| `sensitive_paths` | list of globs | empty (the built-in list only) | `--sensitive-paths` | `sensitive-paths` |
+| `sensitive_paths_policy` | `flag` or `off` | `flag` | `--sensitive-paths-policy` | `sensitive-paths-policy` |
 
 `config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host` and `allow_credentials_in_checkout`
 are read only from flags and the environment, never from a settings file.
@@ -688,6 +788,9 @@ verify_findings = true            # false = skip adversarial verification of fin
 dedupe_findings = true            # false = skip dedupe against existing PR feedback
 resolve_fixed_threads = true      # false = don't resolve threads whose defect is fixed
 job_summary = true                # false = write no job summary
+allowed_link_domains = []         # more hosts links in posted text may point to
+sensitive_paths = []              # globs added to the built-in sensitive paths
+sensitive_paths_policy = "flag"   # "off" = no warning for sensitive files
 model = ""                        # empty = the built-in model
 effort = "high"
 max_turns = 0                     # 0 = no limit
@@ -757,6 +860,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `provider`, `anthropic-base-url` | empty | See [Providers and gateways](#providers-and-gateways). With `provider` other than `anthropic`, no Anthropic credential is needed |
 | `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
+| `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
 | `python-version` | `3.14` | Python used to run the reviewer |
 

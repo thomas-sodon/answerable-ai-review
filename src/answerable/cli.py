@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import logging
 import os
 import sys
@@ -73,6 +74,7 @@ from answerable.caps import SessionCapError
 from answerable.config import (
     ConfigLoad,
     changed_trusted_files,
+    diff_paths,
     load_default_branch_config,
     toml_error_line,
 )
@@ -80,6 +82,8 @@ from answerable.credentials import find_exposed_credentials
 from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
 from answerable.github import GitHubClient, GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.output import OutputPolicy
+from answerable.pinning import is_commit_sha
 from answerable.provider import base_url_host
 from answerable.report import ReportItem, RunReport, md_code
 from answerable.review import (
@@ -93,7 +97,7 @@ from answerable.review import (
     PRReviewer,
     _extract_thread_title,
 )
-from answerable.sanitize import safe_log
+from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
 
@@ -455,7 +459,7 @@ def main() -> None:
     if args.mode == "replies" and wants_replies is False:
         parser.error("--no-require-comment-replies conflicts with --mode replies")
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    _configure_logging()
     log = logging.getLogger("answerable.cli")
     report = RunReport(
         repo=args.repo, pr=args.pr, version=__version__,
@@ -486,9 +490,10 @@ def main() -> None:
             dedupe_findings=settings.get_bool("dedupe_findings"),
             resolve_fixed=settings.get_bool("resolve_fixed_threads"),
             settings=settings,
+            checkout=_session_root(),
         )
         report.stats = reviewer.stats
-        _run(args, reviewer, log, report)
+        _run(args, reviewer, log, report, settings)
     except SystemExit as exc:
         code = exc.code
         raise
@@ -502,6 +507,21 @@ def main() -> None:
             report.write_run_record(args.run_record, log)
         report.write_outputs(log)
         report.write_job_summary(log)
+
+
+def _configure_logging() -> None:
+    """Log to stderr through :class:`SafeLogFormatter`, so no logged line is a
+    workflow command or carries a token.  A no-op when logging is set up already."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeLogFormatter("%(levelname)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+
+
+def _say(text: object) -> None:
+    """Print *text* to the log: entities decoded for reading, each line made
+    safe by :func:`safe_log`, and tokens scrubbed."""
+    shown = html.unescape(text if isinstance(text, str) else str(text))
+    print(safe_lines(scrub_secrets(shown)))
 
 
 def _check_session_setup(settings: Settings, log: logging.Logger, report: RunReport) -> None:
@@ -590,8 +610,11 @@ def _run(
     reviewer: PRReviewer,
     log: logging.Logger,
     report: RunReport,
+    settings: Settings | None = None,
 ) -> None:
     """Run the selected mode, exiting 1 on failure and noting why in *report*."""
+    if settings is None:
+        settings = reviewer.settings if isinstance(reviewer.settings, Settings) else Settings()
     if report.mode == "replies":
         _run_replies(args, reviewer, log, report)
         return
@@ -604,6 +627,10 @@ def _run(
         log.exception("Review failed")
         _fail(report, type(exc).__name__)
 
+    head_sha = getattr(result, "head_sha", None)
+    if is_commit_sha(head_sha):
+        report.reviewed_sha = head_sha
+    _note_checkout(result, report)
     report.findings = len(result.findings) + len(result.persisting)
     for label, count in (
         ("Refuted by verification", len(result.refuted)),
@@ -645,7 +672,9 @@ def _run(
             len(result.fixed),
         )
     _note_trusted_file_edits(result.diff, log, report)
+    _note_sensitive_paths(result.diff, settings, log, report)
     _note_incomplete(result, log, report)
+    _note_rewritten(reviewer, report)
 
     if args.dry_run:
         _finish_dry_run(args, reviewer, report, result)
@@ -657,13 +686,14 @@ def _run(
             diff=result.diff or None,
             persisting=result.persisting,
             fixed=result.fixed,
+            head_sha=report.reviewed_sha,
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
         # Print to CI log as fallback
-        print(f"Summary: {result.summary}")
+        _say(f"Summary: {result.summary}")
         for f in result.findings:
-            print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {f.description}")
+            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {f.description}")
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
     actioned = post_result.posted + post_result.reopened
@@ -753,6 +783,61 @@ def _note_trusted_file_edits(diff: object, log: logging.Logger, report: RunRepor
     )
 
 
+def _note_checkout(result: Any, report: RunReport) -> None:
+    """Warn once when the sessions' checkout is not the reviewed head commit."""
+    state = getattr(result, "checkout", None)
+    if state not in ("other", "unknown"):
+        return
+    message = (
+        "The working directory is not the pull request's head commit"
+        + ("" if state == "other" else " (git could not tell)")
+        + ", so the review may have read other code and the fix check was skipped. "
+        "Check out the pull request's head, or its merge commit, before Answerable runs."
+    )
+    report.annotate("warning", "checkout", message)
+
+
+# Sensitive paths listed in a warning; the rest are counted.
+_SENSITIVE_SHOWN = 20
+
+
+def _note_sensitive_paths(
+    diff: object, settings: Settings, log: logging.Logger, report: RunReport,
+) -> None:
+    """Warn once that the pull request changes sensitive paths (``sensitive_paths_policy`` flag).
+
+    Every path the diff touches is checked, before any filtering.
+    """
+    if not isinstance(diff, str) or settings.get_str("sensitive_paths_policy") != "flag":
+        return
+    changed = OutputPolicy.from_settings(settings).sensitive.select(sorted(diff_paths(diff)))
+    if not changed:
+        return
+    shown = changed[:_SENSITIVE_SHOWN]
+    more = f" and {len(changed) - len(shown)} more" if len(changed) > len(shown) else ""
+    message = (
+        f"This pull request changes {len(changed)} sensitive path(s): "
+        f"{', '.join(shown)}{more}. Review these changes yourself: they can change "
+        "how CI, dependencies or the review itself behave."
+    )
+    log.warning("%s", message)
+    report.count("Sensitive paths changed", len(changed))
+    report.annotate(
+        "warning", "sensitive-paths", safe_log(message),
+        note=(
+            f"Sensitive paths changed: {', '.join(md_code(path) for path in shown)}{more}."
+        ),
+    )
+
+
+def _note_rewritten(reviewer: Any, report: RunReport) -> None:
+    """Count the model-written strings that cleaning changed."""
+    policy = getattr(reviewer, "output_policy", None)
+    count = getattr(policy, "rewritten", None)
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        report.count("Model text rewritten for safety", count)
+
+
 def _finish_dry_run(
     args: argparse.Namespace,
     reviewer: PRReviewer,
@@ -786,47 +871,47 @@ def _finish_dry_run(
         actioned = [*result.findings, *persisting]
     has_findings = bool(actioned)
 
-    print(f"Summary: {result.summary}")
-    print(f"Findings: {len(result.findings)}")
+    _say(f"Summary: {result.summary}")
+    _say(f"Findings: {len(result.findings)}")
     for f in result.findings:
-        print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}")
+        _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}")
     if result.refuted:
-        print(f"Refuted by verification: {len(result.refuted)}")
+        _say(f"Refuted by verification: {len(result.refuted)}")
         for r in result.refuted:
             f = r.finding
-            print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {r.reason}")
+            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {r.reason}")
     if result.revised:
-        print(f"Revised by verification: {len(result.revised)}")
+        _say(f"Revised by verification: {len(result.revised)}")
         for rv in result.revised:
             o, n = rv.original, rv.revised
-            print(
+            _say(
                 f"  [{o.severity}] {o.file}:{o.line} — {o.title} → "
                 f"[{n.severity}] {n.file}:{n.line} — {n.title}: {rv.reason}"
             )
     if result.persisting:
-        print(f"Still broken on resolved threads (would reopen): {len(result.persisting)}")
+        _say(f"Still broken on resolved threads (would reopen): {len(result.persisting)}")
         for pf in result.persisting:
             f = pf.finding
-            print(
+            _say(
                 f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
                 f"(reopens {pf.existing}): {pf.reason}"
             )
     if result.duplicates:
-        print(f"Already raised on the PR: {len(result.duplicates)}")
+        _say(f"Already raised on the PR: {len(result.duplicates)}")
         for d in result.duplicates:
             f = d.finding
-            print(
+            _say(
                 f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
                 f"(repeats {d.existing}): {d.reason}"
             )
     if result.fixed:
         # Resolving a thread posts no finding, so it never fails the run.
-        print(f"Fixed in the current code (would resolve): {len(result.fixed)}")
+        _say(f"Fixed in the current code (would resolve): {len(result.fixed)}")
         for ft in result.fixed:
             t = ft.thread
             where = f"{t.path}:{t.line}" if t.line else t.path
             title = _extract_thread_title(t.body or "") or "(untitled)"
-            print(f"  {where} — {title}: {ft.reason}")
+            _say(f"  {where} — {title}: {ft.reason}")
     report.posted = 0
     report.blocking = len(actioned)
     report.posted_heading = "Would be posted or reopened"

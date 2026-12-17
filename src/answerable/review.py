@@ -7,8 +7,22 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from answerable.bodies import (
+    MAX_BODY_BYTES,
+    FittedReview,
+    OverflowItem,
+    ReviewBodyParts,
+    clip_bytes,
+    clip_chars,
+    continuation_bodies,
+    continuation_body,
+    fit_review_bodies,
+    refused_too_long,
+    utf8_len,
+)
 from answerable.caps import RunBudget, SessionCapError
 from answerable.github import GitHubClient, GitHubError
 from answerable.markers import (
@@ -17,12 +31,21 @@ from answerable.markers import (
     _DEFECT_PERSISTS_MARKER,
     _DISAGREEMENT_MARKER,
 )
+from answerable.output import OutputPolicy
+from answerable.pinning import (
+    HeadMovedError,
+    checkout_state,
+    fetch_pinned_diff,
+    is_commit_sha,
+    refused_commit,
+)
 from answerable.prompt import (
     CODE_REVIEW_PROMPT,
     DEDUPE_FINDINGS_PROMPT,
     FIX_CHECK_PROMPT,
     VERIFY_FINDINGS_PROMPT,
 )
+from answerable.sanitize import after_label, code_span, is_postable, markdown_path
 from answerable.sdk import (
     DisallowedToolError,
     RunStats,
@@ -723,6 +746,56 @@ class AnswerError(RuntimeError):
     """Claude twice gave an answer that is not the JSON the prompt asks for."""
 
 
+class UnsafeOutputError(RuntimeError):
+    """A body about to be posted failed the last safety check.
+
+    Model text is cleaned when it is read and again before it is posted, so
+    this means a bug: nothing is posted, and the run fails.
+    """
+
+
+# Characters of a file path shown in an overflow or filtered line.
+_PATH_CHARS = 300
+# Characters of an issue title GitHub keeps.
+_ISSUE_TITLE_CHARS = 256
+# Python-built markers a posted body may carry.
+_POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
+# Checkouts the fix check may judge threads against ("unchecked": none given).
+_FIX_CHECK_CHECKOUTS = frozenset({"head", "merge", "unchecked"})
+_REVIEW_FOOTER = "\n\n---\n*AI-generated review by Answerable — new findings fail this check*"
+
+
+def _title_or_untitled(title: str) -> str:
+    """*title*, or a stand-in when cleaning left nothing to show.
+
+    A finding comment must start with its icon and a bold title, which the
+    reply-coverage gate matches (:data:`_AI_FINDING_RE`).
+    """
+    return title if title.strip() else "(untitled)"
+
+
+def _shown_path(path: str) -> str:
+    """*path* as an overflow or filtered line shows it: clipped, and safe as Markdown."""
+    if len(path) > _PATH_CHARS:
+        path = path[:_PATH_CHARS] + "…"
+    return markdown_path(path)
+
+
+def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any]:
+    """*payload* pinned to *head_sha* (``commit_id``) when it is a commit ID."""
+    if is_commit_sha(head_sha):
+        payload["commit_id"] = head_sha
+    return payload
+
+
+def _check_postable(body: object) -> None:
+    """Raise :class:`UnsafeOutputError` unless *body* passes :func:`is_postable`."""
+    if not isinstance(body, str) or not is_postable(body, _POSTED_MARKERS):
+        raise UnsafeOutputError(
+            "A body about to be posted failed the safety check; nothing more was posted",
+        )
+
+
 @dataclass
 class ReviewFinding:
     """A single issue found during code review."""
@@ -822,6 +895,11 @@ class ReviewResult:
     fixed: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    # The head commit the diff was read at (None: the host could not say).
+    head_sha: str | None = None
+    # What the working directory held (:func:`answerable.pinning.checkout_state`),
+    # or "unchecked" when the reviewer was given no checkout to check.
+    checkout: str = "unchecked"
 
 
 @dataclass
@@ -946,12 +1024,15 @@ class PRReviewer:
         dedupe_findings: bool | None = None,
         resolve_fixed: bool | None = None,
         settings: Settings | None = None,
+        checkout: Path | None = None,
     ) -> None:
         """Set up a reviewer for *github_repo*.
 
         *settings* holds every setting (:mod:`answerable.settings`); the
         legacy keyword arguments, where given, override it.  Without either,
-        each setting has its built-in default.
+        each setting has its built-in default.  *checkout* is the directory
+        the sessions read files from; when given, the fix check runs only if
+        it holds the pull request's head (:func:`answerable.pinning.checkout_state`).
         """
         overrides = {
             name: value for name, value in (
@@ -982,6 +1063,8 @@ class PRReviewer:
             github_repo, timeout=self.settings.get_int("gh_timeout"),
             host=self.settings.get_str("github_host") or None,
         )
+        self._checkout = checkout
+        self.output_policy = OutputPolicy.from_settings(self.settings)
 
     @property
     def sessions(self) -> SessionPlan:
@@ -1182,10 +1265,12 @@ class PRReviewer:
             "Replying to thread for '%s' in %s — defect persists; unresolving",
             finding.title, finding.file,
         )
-        reply_body = (
-            f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n"
-            + self._format_finding_body(finding)
+        prefix = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n"
+        reply_body = prefix + self._format_finding_body(
+            finding, policy=self.output_policy,
+            max_bytes=MAX_BODY_BYTES - utf8_len(prefix),
         )
+        _check_postable(reply_body)
         self._host.reply_to_review_comment(
             pr_number, thread.comment_id, reply_body,
         )
@@ -1411,11 +1496,38 @@ class PRReviewer:
         With ``max_shards`` > 1 and a diff that does not fit one shard
         (:func:`~answerable.shard.plan_shards`), the diff is reviewed in parts
         by :meth:`_review_sharded` instead of being truncated.
-        """
-        diff = self.get_pr_diff(pr_number)
-        if not diff.strip():
-            return ReviewResult(summary="No changes to review.")
 
+        The diff is pinned to the head commit it was read at
+        (:func:`~answerable.pinning.fetch_pinned_diff`), recorded as
+        ``result.head_sha``.  The fix check is skipped when the checkout the
+        sessions read is not that commit (``result.checkout``).
+        """
+        diff, head_sha = fetch_pinned_diff(self._host, pr_number)
+        checkout = self._check_checkout(head_sha)
+        fix_check = self._resolve_fixed and checkout in _FIX_CHECK_CHECKOUTS
+        if diff.strip():
+            result = await self._review_diff(pr_number, diff, fix_check=fix_check)
+        else:
+            result = ReviewResult(summary="No changes to review.")
+        result.head_sha = head_sha
+        result.checkout = checkout
+        return result
+
+    def _check_checkout(self, head_sha: str | None) -> str:
+        """What the sessions' checkout holds; logs a warning unless it is the head."""
+        if self._checkout is None:
+            return "unchecked"
+        state = checkout_state(self._checkout, head_sha)
+        if state not in _FIX_CHECK_CHECKOUTS:
+            logger.warning(
+                "The working directory is not the pull request's head commit%s, so "
+                "the review may read other code and the fix check is skipped",
+                "" if state == "other" else " (could not tell)",
+            )
+        return state
+
+    async def _review_diff(self, pr_number: int, diff: str, *, fix_check: bool) -> ReviewResult:
+        """Review a non-empty *diff*; see :meth:`review`."""
         info = self.get_pr_info(pr_number)
         if self._max_shards > 1:
             plan = plan_shards(
@@ -1425,7 +1537,9 @@ class PRReviewer:
                 max_shards=self._max_shards,
             )
             if len(plan.shards) > 1:
-                return await self._review_sharded(pr_number, diff, info, plan)
+                return await self._review_sharded(
+                    pr_number, diff, info, plan, fix_check=fix_check,
+                )
 
         truncated_diff = self._truncate_diff(diff)
 
@@ -1437,18 +1551,27 @@ class PRReviewer:
 
         result = ReviewResult(diff=diff)
         data = await self._ask(prompt, "findings", result)
-        result.findings, result.summary = self._parse_review_data(data)
+        result.findings, result.summary = self._parse_review_data(data, policy=self.output_policy)
         if self._verify_findings and result.findings:
             await self._verify(result, info, truncated_diff)
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
-        if self._resolve_fixed:
+        if fix_check:
             await self._check_fixed(pr_number, result, info, truncated_diff)
         return result
 
     @staticmethod
-    def _parse_review_data(data: dict[str, Any]) -> tuple[list[ReviewFinding], Any]:
-        """Normalise review JSON that has no :func:`_answer_problem` into ``(findings, summary)``."""
+    def _parse_review_data(
+        data: dict[str, Any], *, policy: OutputPolicy | None = None,
+    ) -> tuple[list[ReviewFinding], str]:
+        """Normalise review JSON that has no :func:`_answer_problem` into ``(findings, summary)``.
+
+        Every model-written field is cleaned (:meth:`OutputPolicy.clean`); a
+        suggestion the policy refuses is dropped, so the fix plan shows instead.
+        The file is kept as given: it is matched against the diff, and shown
+        through :func:`~answerable.sanitize.markdown_path`.
+        """
+        policy = policy or OutputPolicy()
         findings: list[ReviewFinding] = []
         for item in data["findings"]:
             try:
@@ -1464,12 +1587,12 @@ class PRReviewer:
                 file=item["file"],
                 line=line_no,
                 severity=raw_severity,
-                title=item["title"],
-                description=item.get("description") or "",
-                fix_plan=item.get("fix_plan") or "",
-                suggested_code=item.get("suggested_code"),
+                title=_title_or_untitled(policy.clean(item["title"], one_line=True)),
+                description=policy.clean(item.get("description") or ""),
+                fix_plan=policy.clean(item.get("fix_plan") or ""),
+                suggested_code=policy.suggestion(item.get("suggested_code"), item["file"]),
             ))
-        return findings, data.get("summary", "")
+        return findings, policy.clean(data.get("summary") or "")
 
     @staticmethod
     def _absorb(target: ReviewResult, source: ReviewResult) -> None:
@@ -1489,6 +1612,8 @@ class PRReviewer:
         diff: str,
         info: dict[str, str],
         plan: ShardPlan,
+        *,
+        fix_check: bool | None = None,
     ) -> ReviewResult:
         """Review *diff* as the shards of *plan*, one concurrent query each.
 
@@ -1517,9 +1642,9 @@ class PRReviewer:
         per_shard: list[list[ReviewFinding]] = []
         summaries: list[str] = []
         for idx, data in enumerate(answers):
-            findings, summary = self._parse_review_data(data)
+            findings, summary = self._parse_review_data(data, policy=self.output_policy)
             per_shard.append(findings)
-            summaries.append(f"Part {idx + 1} of {len(texts)}: {summary}")
+            summaries.append(after_label(f"Part {idx + 1} of {len(texts)}:", summary))
         result.summary = "\n\n".join(summaries)
         result.findings = [f for shard in per_shard for f in shard]
 
@@ -1539,7 +1664,7 @@ class PRReviewer:
                 self._absorb(result, part)
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
-        if self._resolve_fixed:
+        if self._resolve_fixed if fix_check is None else fix_check:
             await self._check_fixed(
                 pr_number, result, info, texts[0],
                 shards=list(zip(texts, plan.files, strict=True)),
@@ -1611,13 +1736,17 @@ class PRReviewer:
         return "\n\n".join(blocks)
 
     @staticmethod
-    def _parse_duplicates(data: Any, valid_ids: set[str]) -> dict[int, tuple[str, str]]:
+    def _parse_duplicates(
+        data: Any, valid_ids: set[str], *, policy: OutputPolicy | None = None,
+    ) -> dict[int, tuple[str, str]]:
         """Map finding id → ``(existing id, reason)`` from the dedupe JSON.
 
         An entry whose finding id is not an integer, or whose ``existing`` id
         does not name an item that was actually shown, is skipped — the
-        finding is then kept.  The first entry for a finding id wins.
+        finding is then kept.  The first entry for a finding id wins.  The
+        reason is cleaned (:meth:`OutputPolicy.clean`).
         """
+        policy = policy or OutputPolicy()
         if isinstance(data, dict):
             items = data.get("duplicates") or []
         elif isinstance(data, list):
@@ -1640,7 +1769,8 @@ class PRReviewer:
             existing = str(item.get("existing") or "").strip()
             if existing not in valid_ids:
                 continue
-            result.setdefault(idx, (existing, str(item.get("reason") or "").strip()))
+            if idx not in result:
+                result[idx] = (existing, policy.clean(str(item.get("reason") or "").strip()))
         return result
 
     async def _dedupe(self, pr_number: int, result: ReviewResult) -> None:
@@ -1716,7 +1846,7 @@ class PRReviewer:
             return
 
         labels = {item_id: f"{item_id} ({label})" for item_id, label, _ in existing}
-        duplicates = self._parse_duplicates(data, set(labels))
+        duplicates = self._parse_duplicates(data, set(labels), policy=self.output_policy)
         drop: dict[int, tuple[str, str]] = {}
         for local_idx, (global_idx, _) in enumerate(candidates):
             if local_idx in duplicates:
@@ -1876,13 +2006,16 @@ class PRReviewer:
         return "\n\n".join(blocks), shown
 
     @staticmethod
-    def _parse_fix_verdicts(data: Any) -> dict[int, tuple[str, str]]:
+    def _parse_fix_verdicts(
+        data: Any, *, policy: OutputPolicy | None = None,
+    ) -> dict[int, tuple[str, str]]:
         """Map thread id → ``(verdict, reason)`` from the fix-check JSON.
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
         other than ``fixed``/``present``/``unsure`` are skipped; the first
-        verdict for an id wins.
+        verdict for an id wins.  The reason is cleaned.
         """
+        policy = policy or OutputPolicy()
         if isinstance(data, dict):
             items = data.get("verdicts") or []
         elif isinstance(data, list):
@@ -1905,7 +2038,8 @@ class PRReviewer:
             verdict = str(item.get("verdict") or "").strip().lower()
             if verdict not in ("fixed", "present", "unsure"):
                 continue
-            verdicts.setdefault(idx, (verdict, str(item.get("reason") or "").strip()))
+            if idx not in verdicts:
+                verdicts[idx] = (verdict, policy.clean(str(item.get("reason") or "").strip()))
         return verdicts
 
     async def _check_fixed(
@@ -2007,6 +2141,7 @@ class PRReviewer:
         try:
             verdicts = self._parse_fix_verdicts(
                 await self._ask(prompt, "verdicts", result, kind="fix-check", share=share),
+                policy=self.output_policy,
             )
         except DisallowedToolError:
             raise
@@ -2091,6 +2226,16 @@ class PRReviewer:
                     title, entry.thread.path,
                 )
                 continue
+            # Built and checked first, so an unsafe reply leaves the thread as it was.
+            reason = clip_chars(
+                self.output_policy.reclean(entry.reason.strip()), _FIX_REASON_CHARS,
+                self.output_policy.reclean, one_line=False,
+            )
+            reply_body = (
+                f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread "
+                f"was resolved.\n\n{reason}"
+            )
+            _check_postable(reply_body)
             if not self._host.resolve_review_thread(thread.thread_id):
                 logger.warning(
                     "Could not resolve fixed thread for '%s' in %s; leaving it open",
@@ -2098,10 +2243,6 @@ class PRReviewer:
                 )
                 unresolvable.append(thread)
                 continue
-            reply_body = (
-                f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread "
-                f"was resolved.\n\n{self._clip(entry.reason, _FIX_REASON_CHARS)}"
-            )
             try:
                 replied = self._host.reply_to_review_comment(
                     pr_number, thread.comment_id, reply_body,
@@ -2163,13 +2304,14 @@ class PRReviewer:
         return "\n\n".join(blocks)
 
     @staticmethod
-    def _parse_verdicts(data: Any) -> dict[int, _Verdict]:
+    def _parse_verdicts(data: Any, *, policy: OutputPolicy | None = None) -> dict[int, _Verdict]:
         """Map finding id → :class:`_Verdict` from the verifier's JSON.
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
         other than ``confirmed``/``refuted``/``revised`` are skipped; the first
-        verdict for an id wins.
+        verdict for an id wins.  The reason is cleaned.
         """
+        policy = policy or OutputPolicy()
         if isinstance(data, dict):
             items = data.get("verdicts") or []
         elif isinstance(data, list):
@@ -2193,17 +2335,20 @@ class PRReviewer:
             if verdict not in ("confirmed", "refuted", "revised"):
                 continue
             revision = item.get("revised")
-            verdicts.setdefault(idx, _Verdict(
-                verdict=verdict,
-                reason=str(item.get("reason") or "").strip(),
-                revision=revision if isinstance(revision, dict) else None,
-            ))
+            if idx not in verdicts:
+                verdicts[idx] = _Verdict(
+                    verdict=verdict,
+                    reason=policy.clean(str(item.get("reason") or "").strip()),
+                    revision=revision if isinstance(revision, dict) else None,
+                )
         return verdicts
 
     @staticmethod
     def _apply_revision(
         finding: ReviewFinding,
         revision: dict[str, Any] | None,
+        *,
+        policy: OutputPolicy | None = None,
     ) -> ReviewFinding | None:
         """Return *finding* with the verifier's *revision* applied, or ``None``.
 
@@ -2219,10 +2364,12 @@ class PRReviewer:
         posts its ``fix_plan`` instead.
 
         Returns ``None`` when *revision* is missing or changes nothing, so the
-        caller keeps the original as if it were confirmed.
+        caller keeps the original as if it were confirmed.  Revised text is
+        cleaned as the review's is (:meth:`_parse_review_data`).
         """
         if not revision:
             return None
+        policy = policy or OutputPolicy()
 
         def text(key: str, default: str) -> str:
             value = revision.get(key)
@@ -2244,17 +2391,24 @@ class PRReviewer:
         if severity not in ("bug", "suggestion", "nit"):
             severity = finding.severity
 
-        raw_code = revision.get("suggested_code")
-        suggested_code = raw_code if isinstance(raw_code, str) and raw_code.strip() else None
+        file = text("file", finding.file).strip()
+
+        def cleaned(key: str, default: str, *, one_line: bool = False) -> str:
+            value = revision.get(key)
+            if isinstance(value, str) and value.strip():
+                text = policy.clean(value, one_line=one_line)
+                if text.strip():
+                    return text
+            return default
 
         revised = ReviewFinding(
-            file=text("file", finding.file).strip(),
+            file=file,
             line=line,
             severity=severity,
-            title=text("title", finding.title),
-            description=text("description", finding.description),
-            fix_plan=text("fix_plan", finding.fix_plan),
-            suggested_code=suggested_code,
+            title=cleaned("title", finding.title, one_line=True),
+            description=cleaned("description", finding.description),
+            fix_plan=cleaned("fix_plan", finding.fix_plan),
+            suggested_code=policy.suggestion(revision.get("suggested_code"), file),
         )
         unchanged = ReviewFinding(
             file=finding.file, line=finding.line, severity=finding.severity,
@@ -2305,6 +2459,7 @@ class PRReviewer:
         try:
             verdicts = self._parse_verdicts(
                 await self._ask(prompt, "verdicts", result, kind="verify", share=share),
+                policy=self.output_policy,
             )
         except DisallowedToolError:
             raise
@@ -2343,7 +2498,9 @@ class PRReviewer:
                 )
                 continue
             if verdict.verdict == "revised":
-                revised = self._apply_revision(finding, verdict.revision)
+                revised = self._apply_revision(
+                    finding, verdict.revision, policy=self.output_policy,
+                )
                 if revised is None:
                     logger.warning(
                         "Verifier marked '%s' in %s revised without a usable "
@@ -2371,21 +2528,145 @@ class PRReviewer:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _format_finding_body(finding: ReviewFinding) -> str:
-        """Format a single finding as a GitHub review comment body."""
+    def _format_finding_body(
+        finding: ReviewFinding,
+        *,
+        policy: OutputPolicy | None = None,
+        max_bytes: int = MAX_BODY_BYTES,
+    ) -> str:
+        """Format a single finding as a GitHub review comment body.
+
+        The finding's text is cleaned again and the body fitted within
+        *max_bytes* UTF-8 bytes: a suggestion that does not fit gives way to
+        the fix plan, then the title, the description and the fix plan are
+        clipped.  The severity icon and the bold title always start it.
+        """
+        policy = policy or OutputPolicy()
         icon = {"bug": "\U0001f41b", "suggestion": "\U0001f4a1", "nit": "\u270f\ufe0f"}.get(
             finding.severity, "\U0001f4a1",
         )
-        parts = [f"{icon} **{finding.title}**"]
-        if finding.description:
-            parts.extend(["", finding.description])
+        text = {
+            "title": _title_or_untitled(policy.reclean(finding.title, True)),
+            "description": policy.reclean(finding.description),
+            "fix_plan": policy.reclean(finding.fix_plan),
+        }
+        code = policy.suggestion(finding.suggested_code, finding.file)
 
-        if finding.suggested_code and finding.suggested_code.strip():
-            parts.extend(["", "```suggestion", finding.suggested_code, "```"])
-        elif finding.fix_plan:
-            parts.extend(["", f"**Fix:** {finding.fix_plan}"])
+        def render() -> str:
+            parts = [f"{icon} **{text['title']}**"]
+            if text["description"]:
+                parts.extend(["", text["description"]])
+            if code:
+                parts.extend(["", "```suggestion", code, "```"])
+            elif text["fix_plan"]:
+                parts.extend(["", after_label("**Fix:**", text["fix_plan"])])
+            return "\n".join(parts)
 
-        return "\n".join(parts)
+        body = render()
+        if utf8_len(body) <= max_bytes:
+            return body
+        code = None
+        text["title"] = clip_chars(text["title"], _PATH_CHARS, policy.reclean, one_line=True)
+        for name in ("description", "fix_plan"):
+            if utf8_len(render()) <= max_bytes:
+                break
+            whole = text[name]
+            # Measured with a one-byte stand-in in block form, the wider layout.
+            text[name] = "\n"
+            room = max_bytes - (utf8_len(render()) - 1)
+            text[name] = clip_bytes(whole, room, policy.reclean) if room > 0 else ""
+        if utf8_len(render()) > max_bytes:
+            text.update(description="", fix_plan="")
+        return render()
+
+    def _overflow_item(self, finding: ReviewFinding) -> OverflowItem:
+        """*finding* as an overflow line: handle, place and severity, then its text.
+
+        Its key is the one the reply-coverage gate merges the rendered line
+        under (:func:`_overflow_merge_key`), so continuation bodies keep the
+        lines that share one together.
+        """
+        policy = self.output_policy
+        head = (
+            f"- {_overflow_fingerprint(finding)} "
+            f"**{_shown_path(finding.file)}:{finding.line}** [{finding.severity}] — "
+        )
+        parsed = _parse_overflow_findings(
+            f"{_OVERFLOW_SENTINEL_OPEN}\n{head}t: d\n{_OVERFLOW_SENTINEL_CLOSE}",
+        )
+        key = _overflow_merge_key(parsed[0]) if parsed else _overflow_fingerprint(finding)
+        return OverflowItem(
+            key=key,
+            head=head,
+            title=policy.reclean(finding.title, True),
+            description=policy.reclean(finding.description, True),
+        )
+
+    def _review_parts(
+        self,
+        findings: list[ReviewFinding],
+        valid_lines: dict[str, set[int]],
+        summary: str,
+        filtered: list[ReviewFinding] | None,
+        *,
+        max_bytes: int,
+    ) -> tuple[list[dict[str, Any]], ReviewBodyParts]:
+        """The inline comments, and the pieces of the review body."""
+        policy = self.output_policy
+        comments: list[dict[str, Any]] = []
+        overflow: list[OverflowItem] = []
+        for finding in findings:
+            file_lines = valid_lines.get(finding.file, set())
+            if finding.line > 0 and finding.line in file_lines:
+                comments.append({
+                    "path": finding.file,
+                    "line": finding.line,
+                    "body": self._format_finding_body(
+                        finding, policy=policy, max_bytes=max_bytes,
+                    ),
+                })
+            else:
+                overflow.append(self._overflow_item(finding))
+        filtered = filtered or []
+        filtered_lines = tuple(
+            f"- **{_shown_path(f.file)}:{f.line}** — "
+            + clip_chars(policy.reclean(f.title, True), _PATH_CHARS, policy.reclean, one_line=True)
+            for f in filtered
+        )
+        parts = ReviewBodyParts(
+            summary=policy.reclean(summary) if isinstance(summary, str) else "",
+            overflow=tuple(overflow),
+            overflow_open="\n\n" + _OVERFLOW_LEGACY_HEADER + "\n" + _OVERFLOW_SENTINEL_OPEN,
+            overflow_close=_OVERFLOW_SENTINEL_CLOSE + "\n" + _OVERFLOW_ANSWER_HINT,
+            filtered_heading=(
+                f"\n\n**Findings already covered by open issues** ({len(filtered)} skipped):"
+            ),
+            filtered=filtered_lines,
+            footer=_REVIEW_FOOTER,
+        )
+        return comments, parts
+
+    def _review_payloads(
+        self,
+        findings: list[ReviewFinding],
+        valid_lines: dict[str, set[int]],
+        summary: str,
+        filtered: list[ReviewFinding] | None = None,
+        *,
+        head_sha: str | None = None,
+        max_bytes: int = MAX_BODY_BYTES,
+    ) -> tuple[dict[str, Any], ReviewBodyParts, FittedReview]:
+        """The review payload, the body's pieces, and how they were fitted.
+
+        ``fitted.continuations`` are the overflow lines the review body could
+        not hold, for :meth:`_post_continuations`.
+        """
+        comments, parts = self._review_parts(
+            findings, valid_lines, summary, filtered, max_bytes=max_bytes,
+        )
+        fitted = fit_review_bodies(parts, self.output_policy.reclean, max_bytes=max_bytes)
+        payload = _with_commit({"event": "COMMENT", "body": fitted.main, "comments": comments}, head_sha)
+        return payload, parts, fitted
 
     def _build_review_payload(
         self,
@@ -2393,65 +2674,89 @@ class PRReviewer:
         valid_lines: dict[str, set[int]],
         summary: str,
         filtered: list[ReviewFinding] | None = None,
+        *,
+        head_sha: str | None = None,
+        max_bytes: int = MAX_BODY_BYTES,
     ) -> dict[str, Any]:
         """Build the GitHub PR Review API payload.
 
         Findings on valid diff lines become inline comments.
         Findings on invalid lines are appended to the review body.
         If *filtered* is non-empty, a note listing issue-tracked findings
-        is appended to the review body.
+        is appended to the review body.  Every body is within *max_bytes*
+        UTF-8 bytes (:func:`~answerable.bodies.fit_review_bodies`); overflow
+        lines the body cannot hold go to continuation reviews, which
+        :meth:`post_review` posts after this one.  With *head_sha* the
+        review is pinned to that commit (``commit_id``).
         """
-        comments: list[dict[str, Any]] = []
-        overflow: list[str] = []
-
-        for finding in findings:
-            file_lines = valid_lines.get(finding.file, set())
-            if finding.line > 0 and finding.line in file_lines:
-                comments.append({
-                    "path": finding.file,
-                    "line": finding.line,
-                    "body": self._format_finding_body(finding),
-                })
-            else:
-                overflow.append(
-                    f"- {_overflow_fingerprint(finding)} "
-                    f"**{finding.file}:{finding.line}** [{finding.severity}] "
-                    f"— {finding.title}: {finding.description}"
-                )
-
-        body_parts = [summary] if summary else []
-        if overflow:
-            body_parts.append(
-                "\n\n"
-                + _OVERFLOW_LEGACY_HEADER
-                + "\n"
-                + _OVERFLOW_SENTINEL_OPEN
-                + "\n"
-                + "\n".join(overflow)
-                + "\n"
-                + _OVERFLOW_SENTINEL_CLOSE
-                + "\n"
-                + _OVERFLOW_ANSWER_HINT,
-            )
-        if filtered:
-            items = "\n".join(
-                f"- **{f.file}:{f.line}** — {f.title}"
-                for f in filtered
-            )
-            body_parts.append(
-                f"\n\n**Findings already covered by open issues** "
-                f"({len(filtered)} skipped):\n{items}",
-            )
-        body_parts.append(
-            "\n\n---\n*AI-generated review by Answerable — new findings "
-            "fail this check*"
+        payload, _parts, _fitted = self._review_payloads(
+            findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=max_bytes,
         )
+        return payload
 
-        return {
-            "event": "COMMENT",
-            "body": "\n".join(body_parts).lstrip("\n"),
-            "comments": comments,
-        }
+    def _send_review(self, pr_number: int, payload: dict[str, Any]) -> None:
+        """Post one review payload once every body in it passes :func:`is_postable`.
+
+        A refusal of its ``commit_id`` raises :class:`HeadMovedError`; it is
+        never posted again without one.
+        """
+        _check_postable(payload.get("body", ""))
+        for comment in payload.get("comments", ()):
+            _check_postable(comment.get("body", ""))
+        try:
+            self._host.post_pr_review(pr_number, payload)
+        except GitHubError as exc:
+            if refused_commit(exc):
+                raise HeadMovedError(
+                    "GitHub refused the review's commit: the pull request's head moved "
+                    "after it was reviewed, so nothing was posted",
+                ) from exc
+            raise
+
+    def _post_review_payloads(
+        self,
+        pr_number: int,
+        findings: list[ReviewFinding],
+        valid_lines: dict[str, set[int]],
+        summary: str,
+        filtered: list[ReviewFinding],
+        head_sha: str | None,
+    ) -> None:
+        """Post the review, then any continuation reviews.
+
+        A refusal as too long builds the review again at half the size and
+        posts it once more; a second refusal raises.
+        """
+        limit = MAX_BODY_BYTES
+        payload, parts, fitted = self._review_payloads(
+            findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=limit,
+        )
+        try:
+            self._send_review(pr_number, payload)
+        except GitHubError as exc:
+            if not refused_too_long(exc):
+                raise
+            limit //= 2
+            logger.warning(
+                "GitHub refused the review as too long; posting it again within %d bytes",
+                limit,
+            )
+            payload, parts, fitted = self._review_payloads(
+                findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=limit,
+            )
+            self._send_review(pr_number, payload)
+        for lines in fitted.continuations:
+            body = continuation_body(parts, list(lines))
+            try:
+                self._send_review(pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha))
+            except GitHubError as exc:
+                if not refused_too_long(exc):
+                    raise
+                logger.warning("GitHub refused a continuation review as too long; splitting it")
+                for piece in continuation_bodies(parts, list(lines), max_bytes=limit // 2):
+                    self._send_review(
+                        pr_number, _with_commit({"event": "COMMENT", "body": piece}, head_sha),
+                    )
 
     # ------------------------------------------------------------------
     # Disputed finding → issue escalation
@@ -2479,23 +2784,48 @@ class PRReviewer:
         pr_number: int,
         finding: ReviewFinding,
     ) -> int | None:
-        """Create a GitHub issue for a finding a thread reply disputed."""
-        title = f"AI Review: {finding.title}"
-        body = (
-            f"## Review Finding (PR #{pr_number})\n\n"
-            f"- **File:** `{finding.file}`\n"
-            f"- **Line:** {finding.line}\n"
-            f"- **Severity:** {finding.severity}\n"
-            f"- **Description:** {finding.description}\n\n"
+        """Create a GitHub issue for a finding a thread reply disputed.
+
+        The finding's text is cleaned again and the body fitted within
+        GitHub's limit; the description and the fix plan are blocks of their
+        own, so a code block in either still renders as one.
+        """
+        policy = self.output_policy
+        title = clip_chars(
+            "AI Review: " + policy.reclean(finding.title, True),
+            _ISSUE_TITLE_CHARS - 2, policy.reclean, one_line=True,
         )
-        if finding.fix_plan:
-            body += f"**Fix plan:** {finding.fix_plan}\n\n"
-        if finding.suggested_code:
-            body += f"**Suggested code:**\n```\n{finding.suggested_code}\n```\n\n"
-        body += (
+        head = (
+            f"## Review Finding (PR #{pr_number})\n\n"
+            f"- **File:** {code_span(finding.file)}\n"
+            f"- **Line:** {finding.line}\n"
+            f"- **Severity:** {finding.severity}\n\n"
+        )
+        tail = (
             "*Escalated by Answerable: a reply on the review thread "
             "disputed this finding, and a later review raised it again.*"
         )
+        code = policy.suggestion(finding.suggested_code, finding.file)
+        code_block = f"**Suggested code:**\n```\n{code}\n```\n\n" if code else ""
+        room = MAX_BODY_BYTES - utf8_len(head + code_block + tail)
+        if room < MAX_BODY_BYTES // 2:
+            code_block = ""
+            room = MAX_BODY_BYTES - utf8_len(head + tail)
+        middle = ""
+        for label, text in (
+            ("**Description:**", finding.description),
+            ("**Fix plan:**", finding.fix_plan),
+        ):
+            cleaned = policy.reclean(text)
+            if not cleaned:
+                continue
+            block = after_label(label, cleaned) + "\n\n"
+            if utf8_len(block) > room // 2:
+                block = after_label(label, clip_bytes(cleaned, room // 2 - 64, policy.reclean)) + "\n\n"
+            middle += block
+        body = head + middle + code_block + tail
+        _check_postable(title)
+        _check_postable(body)
         return self._host.create_issue(
             title, body, labels=["ai-review", finding.severity],
         )
@@ -2623,8 +2953,17 @@ class PRReviewer:
         diff: str | None = None,
         persisting: list[PersistingFinding] | None = None,
         fixed: list[FixedThread] | None = None,
+        head_sha: str | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
+
+        With *head_sha* (from :attr:`ReviewResult.head_sha`) the review is
+        pinned to that commit, so its comments land on the lines that were
+        reviewed; GitHub refusing it raises
+        :class:`~answerable.pinning.HeadMovedError`, and nothing is posted
+        without it.  Every body is cleaned again, checked by
+        :func:`~answerable.sanitize.is_postable` and fitted within GitHub's
+        limit (:mod:`answerable.bodies`).
 
         If *diff* is provided it is used to validate line numbers;
         otherwise all findings are posted as-is.
@@ -2734,12 +3073,11 @@ class PRReviewer:
                 unresolvable=unresolvable,
             )
 
-        payload = self._build_review_payload(
-            new_findings, valid_lines, summary, filtered=filtered,
-        )
-
         try:
-            self._host.post_pr_review(pr_number, payload)
+            self._post_review_payloads(
+                pr_number, new_findings, valid_lines, summary, filtered,
+                head_sha if is_commit_sha(head_sha) else None,
+            )
         except GitHubError as exc:
             logger.warning("Failed to post review: %s", exc)
             raise

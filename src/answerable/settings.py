@@ -80,6 +80,28 @@ def validate_host(value: str) -> str | None:
     return "not a host name such as github.example.com"
 
 
+def validate_link_hosts(values: list[str]) -> str | None:
+    """Return why *values* is not a list of host names (no port), or ``None``."""
+    for value in values:
+        if ":" in value or validate_host(value):
+            return "has an entry that is not a host name such as docs.example.com"
+    return None
+
+
+def validate_globs(values: list[str]) -> str | None:
+    """Return why *values* is not a list of path globs, or ``None``."""
+    for value in values:
+        if len(value) > 512:
+            return "has a glob longer than 512 characters"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            return "has a glob with a control character"
+        if "\\" in value:
+            return "has a glob with a backslash; use forward slashes"
+        if not value.strip("/"):
+            return "has an empty glob"
+    return None
+
+
 def validate_base_url(value: str) -> str | None:
     """Return why *value* is not empty or an http(s) URL without credentials."""
     if not value:
@@ -207,6 +229,32 @@ SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "job_summary", "bool", True, input="job-summary",
         help="Write a summary of the run to $GITHUB_STEP_SUMMARY when it is set",
+    ),
+    # -- Output safety ----------------------------------------------------------
+    SettingSpec(
+        "allowed_link_domains", "list", [], input="allowed-link-domains",
+        validate=validate_link_hosts, metavar="HOSTS",
+        help=(
+            "Hosts, besides the GitHub host, that links in posted model text may "
+            "point to; links to any other host become code (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "sensitive_paths", "list", [], input="sensitive-paths", validate=validate_globs,
+        metavar="GLOBS",
+        help=(
+            "Path globs added to the built-in sensitive paths (workflows, actions, "
+            "settings and instruction files, CODEOWNERS, .gitattributes, .gitmodules, "
+            "lockfiles) (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "sensitive_paths_policy", "enum", "flag", input="sensitive-paths-policy",
+        choices=("flag", "off"),
+        help=(
+            "'flag' lists the sensitive files a pull request changes in the job "
+            "summary and warns once; 'off' does not"
+        ),
     ),
     # -- Claude sessions --------------------------------------------------------
     SettingSpec(
