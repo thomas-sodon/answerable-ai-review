@@ -277,10 +277,15 @@ def _file_blocks(diff: str) -> list[list[str]]:
     return blocks
 
 
-def _git_name(text: str) -> str:
+def git_name(text: str) -> str:
     """A file name as git writes it in a diff header: C-quoted names
     (``"b/caf\\303\\251.py"``) decoded, others as they are; ``""`` for a
-    quoted name that is not closed where *text* ends."""
+    quoted name that is not closed where *text* ends.
+
+    The tab git ends a ``---`` or ``+++`` line with, when the name it gives
+    holds a space, is not part of the name: git quotes a name with a tab.
+    """
+    text = text.removesuffix("\t")
     if not text.startswith('"'):
         return text
     unquoted = unquote_c(text)
@@ -293,7 +298,7 @@ def _git_line_path(line: str) -> str | None:
     """The ``b/`` path of a ``diff --git`` line, quoted or not."""
     if line.endswith('"'):
         start = line.rfind(' "b/')
-        name = _git_name(line[start + 1:]) if start != -1 else ""
+        name = git_name(line[start + 1:]) if start != -1 else ""
         return (name[2:] or None) if name.startswith("b/") else None
     match = _GIT_PATH_RE.search(line)
     return match.group(1) if match else None
@@ -305,7 +310,7 @@ def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
     The path is the ``+++ b/`` one, else the ``diff --git`` line's ``b/``
     path for a file with no hunks.  A deleted file has its ``--- a/`` path
     and counts as fresh: none of its lines are in the new code.  Names git
-    quoted are decoded (:func:`_git_name`).
+    quoted are decoded (:func:`git_name`).
     """
     path: str | None = None
     old_path: str | None = None
@@ -332,7 +337,7 @@ def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
                 continue
             in_hunk = False
         if line.startswith("+++ "):
-            target = _git_name(line[4:])
+            target = git_name(line[4:])
             if target.startswith("b/"):
                 path = target[2:]
             elif target.strip() == "/dev/null":
@@ -340,7 +345,7 @@ def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
         elif line.startswith(_FRESH_HEADERS) or line.strip() == "--- /dev/null":
             fresh = True
         elif line.startswith("--- "):
-            source = _git_name(line[4:])
+            source = git_name(line[4:])
             if source.startswith("a/"):
                 old_path = source[2:]
     if deleted:

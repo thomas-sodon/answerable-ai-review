@@ -489,3 +489,35 @@ def test_a_file_whose_name_cannot_be_read_confirms_nothing_outside_the_diff(head
     assert not facts.confirms_pre_existing("untouched.py", 5)
     assert not facts.confirms_pre_existing("x.py", 2)
     assert facts.confirms_pre_existing("app/a.py", 1)
+
+
+# Git ends a "---" or "+++" line with a tab when the name it gives holds a space.
+SPACED = (
+    "diff --git a/docs/a b.txt b/docs/a b.txt\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/docs/a b.txt\t\n"
+    "+++ b/docs/a b.txt\t\n"
+    "@@ -1,2 +1,3 @@\n one\n+two\n three\n"
+)
+SPACED_QUOTED = (
+    'diff --git "a/caf\\303\\251 x.py" "b/caf\\303\\251 x.py"\n'
+    "index 1111111..2222222 100644\n"
+    '--- "a/caf\\303\\251 x.py"\t\n'
+    '+++ "b/caf\\303\\251 x.py"\t\n'
+    "@@ -1 +1,2 @@\n one\n+x = 1\n"
+)
+
+
+def test_a_name_with_a_space_is_read_without_gits_tab() -> None:
+    facts = DiffFacts.of(SPACED + SPACED_QUOTED)
+    assert facts.paths == {"docs/a b.txt", "café x.py"}
+    assert facts.added == {"docs/a b.txt": {2}, "café x.py": {2}}
+
+
+@pytest.mark.parametrize(("file", "line", "confirmed"), [
+    ("docs/a b.txt", 2, False),  # added
+    ("docs/a b.txt", 1, True),   # context
+    ("other.py", 4, True),       # a file the diff does not touch
+])
+def test_a_diff_with_a_spaced_name_confirms_only_what_it_shows(file: str, line: int, confirmed: bool) -> None:
+    assert DiffFacts.of(SPACED).confirms_pre_existing(file, line) is confirmed
