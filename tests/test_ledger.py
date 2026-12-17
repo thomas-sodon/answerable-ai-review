@@ -110,6 +110,16 @@ class TestSettle:
         ledger.settle(capped=[_f("same")])  # an equal copy settles the one left
         assert [e.status for e in ledger.entries] == ["capped", "posted"]
 
+    def test_a_duplicate_posted_after_all_is_settled_not_added(self) -> None:
+        """A duplicate of a thread that was to be reopened, posted because the
+        thread was not, is the same finding: it is recorded once, as posted."""
+        dup = _f("dup")
+        ledger = FindingsLedger.of_review(_result(duplicates=[DuplicateFinding(dup, "T0", "same")]))
+        ledger.settle(posted=[dup])
+        assert [(e.finding.title, e.status) for e in ledger.entries] == [("dup", "posted")]
+        ledger.settle(posted=[_f("dup")])  # an equal copy is not that duplicate
+        assert [(e.finding.title, e.status) for e in ledger.entries] == [("dup", "posted"), ("dup", "posted")]
+
     def test_a_finding_not_waiting_is_added(self) -> None:
         ledger = FindingsLedger()
         ledger.settle(posted=[_f("new")])

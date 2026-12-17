@@ -1274,13 +1274,19 @@ class PersistingFinding:
     *resolved* one, or one of the reviewer's own open, outdated threads.
 
     Not posted as a new comment: :meth:`PRReviewer.post_review` replies on
-    *thread* that the defect persists, and unresolves it if resolved.
+    *thread* that the defect persists, and unresolves it if resolved.  If
+    *thread* no longer needs that and no longer holds the bug back (it is
+    gone, or open again and not one of the reviewer's own), the bug is
+    posted as a new finding instead, and so is each finding in *held*: the
+    findings of this run the dedupe dropped as duplicates of *thread* only
+    because it was being reopened.
     """
 
     finding: ReviewFinding
     thread: ReviewThread
     existing: str  # Human-readable label of the thread
     reason: str
+    held: list[ReviewFinding] = field(default_factory=list)
 
 
 @dataclass
@@ -3102,7 +3108,9 @@ class PRReviewer:
         blocks where the reviewer's own open thread it repeats does not
         (:meth:`_now_blocks`): posting replies on it that the defect
         persists.  At most one finding reopens a given thread; any further
-        match is a plain duplicate.
+        match is a plain duplicate, recorded on the reopening entry
+        (:attr:`PersistingFinding.held`) when nothing but the reopening holds
+        it back, so it is posted if the thread is not reopened after all.
 
         A ``bug`` is dropped only when the item it repeats still carries the
         defect (:meth:`_holds_finding`): one of the reviewer's own finding
@@ -3186,6 +3194,7 @@ class PRReviewer:
                 drop[global_idx] = duplicates[local_idx]
 
         reopening: set[str] = set()
+        reopened_by: dict[str, PersistingFinding] = {}
         kept: list[ReviewFinding] = []
         for idx, finding in enumerate(result.findings):
             if idx not in drop:
@@ -3216,10 +3225,11 @@ class PRReviewer:
                     finding.severity, finding.title, finding.file, finding.line,
                     labels[existing_id], reason or "(no reason given)",
                 )
-                result.persisting.append(PersistingFinding(
+                reopened_by[thread.thread_id] = PersistingFinding(
                     finding=finding, thread=thread,
                     existing=labels[existing_id], reason=reason,
-                ))
+                )
+                result.persisting.append(reopened_by[thread.thread_id])
                 continue
             if (
                 gate_severity(finding) == "bug" or self.gate.blocks_finding(finding)
@@ -3245,6 +3255,15 @@ class PRReviewer:
                     thread=on_thread,
                 ))
                 continue
+            if (
+                thread is not None and thread.thread_id in reopened_by
+                and (gate_severity(finding) == "bug" or self.gate.blocks_finding(finding))
+                and not self._holds_finding(finding, existing_id, feedback, ctx, set())
+            ):
+                # Held back only because posting reopens that thread: posted
+                # after all if, by then, the thread is not reopened and does
+                # not hold it back (_recheck_persisting).
+                reopened_by[thread.thread_id].held.append(finding)
             logger.info(
                 "Dedupe dropped %s '%s' in %s:%d — repeats %s: %s",
                 finding.severity, finding.title, finding.file, finding.line,
@@ -4528,8 +4547,10 @@ class PRReviewer:
         outdated ones, and findings it matched to the reviewer's own open
         threads that block where those threads do not
         (:meth:`_now_blocks`).  Each is re-checked against the freshly fetched threads
-        (:meth:`_recheck_persisting`) — skipped if its thread is gone, no
-        longer one it may reopen, or now issue-linked, filtered if an open
+        (:meth:`_recheck_persisting`) — skipped if its thread no longer
+        needs reopening but still holds it back (one of the reviewer's own
+        finding threads, or now issue-linked), posted as a new finding if
+        the thread is gone or holds it back no longer, filtered if an open
         issue tracks it — and otherwise its thread gets a "defect persists"
         reply and is unresolved if resolved, exactly like a ``reopen`` from
         :meth:`_categorize_by_thread_state`.  One reply per thread.
@@ -4575,6 +4596,14 @@ class PRReviewer:
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
 
+        # A persisting bug whose thread no longer holds it back, and the
+        # duplicates held back only because that thread was to be reopened,
+        # are posted as new findings: they go through every step below.
+        persist_reopen, persist_skip, persist_filtered, persist_repost = self._recheck_persisting(
+            persisting or [], threads, pr_number,
+        )
+        findings = [*findings, *persist_repost]
+
         # Resolve threads whose defect is gone, unless a finding of this run
         # matches one.  Done first so no early return below skips it.
         resolved, unresolvable = self._resolve_fixed_threads(
@@ -4596,10 +4625,6 @@ class PRReviewer:
         post_disagreement = findings
         findings = self._filter_tracked_findings(findings, pr_number)
         filtered = [f for f in post_disagreement if f not in findings]
-
-        persist_reopen, persist_skip, persist_filtered = self._recheck_persisting(
-            persisting or [], threads, pr_number,
-        )
         filtered.extend(persist_filtered)
 
         if not findings and not persist_reopen:
@@ -4807,8 +4832,9 @@ class PRReviewer:
         list[tuple[ReviewFinding, ReviewThread]],
         list[ReviewFinding],
         list[ReviewFinding],
+        list[ReviewFinding],
     ]:
-        """Split *persisting* into ``(reopen, skip, filtered)`` against fresh state.
+        """Split *persisting* into ``(reopen, skip, filtered, repost)`` against fresh state.
 
         The dedupe session saw the threads as they were during the review; by
         posting time a thread may have been unresolved, linked to an issue, or
@@ -4817,9 +4843,17 @@ class PRReviewer:
         own open threads :meth:`_raises_own_again` or :meth:`_now_blocks`;
         an entry whose finding an open issue now tracks
         (:meth:`_issue_tracker`) is filtered.
+
+        An entry whose thread no longer needs reopening is skipped only while
+        the thread still holds its bug back, as the dedupe judges it
+        (:meth:`_holds_finding`): one of the reviewer's own finding threads,
+        or one an issue link tracks.  Gone, or anyone else's and open again,
+        it gates nothing, so the finding is returned in *repost*, to be
+        posted as new.  So is each finding the entry *held*, whenever the
+        thread is not reopened and does not hold it back.
         """
         if not persisting:
-            return [], [], []
+            return [], [], [], []
         by_id = {t.thread_id: t for t in threads}
         tracker = self._issue_tracker(pr_number)
         ctx = (
@@ -4829,29 +4863,44 @@ class PRReviewer:
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
         skip: list[ReviewFinding] = []
         filtered: list[ReviewFinding] = []
+        repost: list[ReviewFinding] = []
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            if thread is None or not (
+            reopens = thread is not None and (
                 self._should_reopen(finding, thread, ctx)
                 or self._raises_own_again(finding, thread, ctx)
                 or self._now_blocks(finding, thread, ctx)
-            ):
-                logger.info(
-                    "Not reopening thread for '%s' in %s — it is gone, open, "
-                    "or issue-linked now",
-                    finding.title, finding.file,
-                )
-                skip.append(finding)
-            elif self._tracking_issue(finding, tracker) is not None:
+            )
+            if thread is not None and reopens and self._tracking_issue(finding, tracker) is None:
+                reopen.append((finding, thread))
+                continue
+            holds = thread is not None and (
+                self._is_own_finding_thread(thread, ctx) or self._thread_has_issue_link(thread, ctx)
+            )
+            if reopens:
                 logger.info(
                     "Not reopening thread for '%s' in %s — tracked by open issue",
                     finding.title, finding.file,
                 )
                 filtered.append(finding)
+            elif holds:
+                logger.info(
+                    "Not reopening thread for '%s' in %s — it is open or issue-linked "
+                    "now, and still holds the finding",
+                    finding.title, finding.file,
+                )
+                skip.append(finding)
             else:
-                reopen.append((finding, thread))
-        return reopen, skip, filtered
+                logger.info(
+                    "Not reopening thread for '%s' in %s — it is gone or open now, and "
+                    "no longer holds the finding back; posting it as new",
+                    finding.title, finding.file,
+                )
+                repost.append(finding)
+            if not holds:
+                repost.extend(entry.held)
+        return reopen, skip, filtered, repost
 
     # ------------------------------------------------------------------
     # Reply-coverage audit (read-only, makes no model call)

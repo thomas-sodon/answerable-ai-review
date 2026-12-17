@@ -744,6 +744,13 @@ different severity, folded into a broader comment, or already resolved.
   broken on resolved threads (would reopen)*; they fail the run like a newly
   posted finding. Nits and suggestions that repeat a resolved thread are plain
   duplicates.
+- **A persisting bug whose thread no longer needs reopening at posting time**
+  is skipped only when the thread still holds it back: one of the reviewer's
+  own finding threads, or one an issue link now tracks. A thread that is gone,
+  or open again and someone else's, gates nothing, so the bug is posted as a
+  new finding instead, and so is every bug, or other finding that fails the
+  check, the dedupe dropped only because that thread was being reopened. Both
+  go through the usual posting rules (issue filter, thread skip).
 - **A bug that repeats one of the reviewer's own open, outdated threads**
   (no issue link, and the reviewer's last reply on it is not already the
   *defect persists* one) is not dropped either: an outdated thread no longer
@@ -1678,7 +1685,7 @@ duplicate repeats, or the thread a persisting bug was found on):
 
 | `status` | Meaning | `reason` |
 |---|---|---|
-| `posted` | Posted as a new comment, or an *Additional findings* line | `null` |
+| `posted` | Posted as a new comment, or an *Additional findings* line | `null`; dedupe's for a finding posted because the thread it was matched to no longer held it back |
 | `reopened` | A bug replied to on its resolved or outdated thread, which was reopened, or a blocking finding replied to on an open thread the gate judged non-blocking | dedupe's, for a persisting finding |
 | `existing-thread` | Not posted: one of Answerable's open threads already raises it | `null` |
 | `tracked` | Not posted: an open issue tracks it | `null` |

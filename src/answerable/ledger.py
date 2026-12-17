@@ -176,7 +176,12 @@ class FindingsLedger:
         return ledger
 
     def _waiting(self, finding: object) -> LedgerEntry | None:
-        """The ``unposted`` entry of *finding*: the same object, else an equal one."""
+        """The ``unposted`` entry of *finding*: the same object, else an equal one.
+
+        Else the ``duplicate`` entry of the same object: a duplicate held back
+        only by a thread posting was to reopen, posted when it was not
+        (:class:`~answerable.review.PersistingFinding`).
+        """
         waiting = [entry for entry in self.entries if entry.status == "unposted"]
         for entry in waiting:
             if entry.finding is finding:
@@ -187,6 +192,9 @@ class FindingsLedger:
                     return entry
             except Exception:  # pragma: no cover - a finding whose == raises
                 continue
+        for entry in self.entries:
+            if entry.status == "duplicate" and entry.finding is finding:
+                return entry
         return None
 
     def settle(self, **by_status: object) -> None:

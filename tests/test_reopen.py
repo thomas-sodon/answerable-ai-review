@@ -394,13 +394,40 @@ def test_persisting_alongside_new_findings() -> None:
 
 
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
-    ([], "thread gone"),
-    ([_node("PRRT_h", HUMAN, resolved=False)], "already reopened"),
     ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked now"),
+    ([_node("PRRT_own", OWN, resolved=False, author="github-actions")], "the reviewer's own, open"),
 ])
 def test_persisting_rechecked_against_fresh_threads(
     fresh_nodes: list[dict[str, Any]], reason: str,
 ) -> None:
+    """A thread that no longer needs reopening but still holds the bug back
+    (one of the reviewer's own finding threads, or one an issue link tracks)
+    keeps it from being posted."""
+    pf = _persisting(_node(fresh_nodes[0]["id"], fresh_nodes[0]["comments"]["nodes"][0]["body"]))
+    host = _host(fresh_nodes)
+    reviewer = PRReviewer("owner/repo", code_host=host)
+
+    result = reviewer.post_review(1, [], "S", diff="", persisting=[pf])
+
+    host.reply_to_review_comment.assert_not_called()
+    host.unresolve_review_thread.assert_not_called()
+    host.post_pr_review.assert_not_called()
+    assert result.reopened == []
+    assert result.posted == []
+    assert result.skipped == [pf.finding], reason
+
+
+@pytest.mark.parametrize(("fresh_nodes", "reason"), [
+    ([], "thread gone"),
+    ([_node("PRRT_h", HUMAN, resolved=False)], "unresolved by someone"),
+    ([_node("PRRT_h", HUMAN, resolved=False, replies=(_DEFECT_PERSISTS_MARKER + " in the current PR:\n\nx",))],
+     "reopened by another run"),
+])
+def test_a_persisting_bug_whose_thread_no_longer_holds_it_is_posted(
+    fresh_nodes: list[dict[str, Any]], reason: str,
+) -> None:
+    """Someone else's thread holds a bug back only while this run reopens it:
+    deleted, or open again, it gates nothing, so the bug is posted as new."""
     pf = _persisting(_node("PRRT_h", HUMAN))
     host = _host(fresh_nodes)
     reviewer = PRReviewer("owner/repo", code_host=host)
@@ -409,8 +436,80 @@ def test_persisting_rechecked_against_fresh_threads(
 
     host.reply_to_review_comment.assert_not_called()
     host.unresolve_review_thread.assert_not_called()
+    host.post_pr_review.assert_called_once()
     assert result.reopened == []
-    assert result.skipped == [pf.finding], reason
+    assert result.skipped == []
+    assert result.posted == [pf.finding], reason
+    assert len(cli._blocking(Settings(), result.posted, result.reopened)) == 1
+
+
+def test_a_persisting_bug_whose_thread_no_longer_holds_it_is_still_filtered_if_tracked() -> None:
+    pf = _persisting(_node("PRRT_h", HUMAN))
+    issue = {"number": 7, "title": "Division by zero in app/a.py", "body": "app/a.py divides by zero"}
+    host = _host([], issues=[issue])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+
+    result = reviewer.post_review(1, [], "S", diff="", persisting=[pf])
+
+    host.post_pr_review.assert_not_called()
+    assert result.posted == []
+    assert result.filtered == [pf.finding]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_post", ["deleted", "unresolved"])
+async def test_bugs_tied_to_a_thread_that_is_deleted_or_unresolved_before_posting_are_posted(
+    at_post: str,
+) -> None:
+    """The dedupe ties two bugs to someone else's resolved thread: one would
+    reopen it, the other is its duplicate.  Deleted or unresolved before
+    posting, the thread holds neither back, so both are posted and block."""
+    resolved = _node("PRRT_h", "Heads up: dividing by zero on this line (fixed I think)")
+    fresh = [] if at_post == "deleted" else [_node("PRRT_h", resolved["comments"]["nodes"][0]["body"], resolved=False)]
+    host = MagicMock()
+    # The dedupe reads the thread resolved; posting reads it again, changed.
+    host.get_pr_review_threads.side_effect = [[resolved], fresh]
+    host.list_issues.return_value = []
+    host.get_pr_review_bodies.return_value = []
+    host.get_pr_comment_bodies.return_value = []
+    trusted(host)
+    reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
+    first, second = _bug(), _bug("Unhandled ZeroDivisionError on bad input")
+    result = ReviewResult(findings=[first, second])
+    response = QueryResult(response=json.dumps({"duplicates": [
+        {"id": 0, "existing": "T0", "reason": "same"}, {"id": 1, "existing": "T0", "reason": "same"},
+    ]}), usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
+        await reviewer._dedupe(1, result)
+    assert [p.finding for p in result.persisting] == [first]
+    assert [d.finding for d in result.duplicates] == [second]
+
+    posted = reviewer.post_review(1, result.findings, "S", diff=None, persisting=result.persisting)
+
+    assert posted.posted == [first, second]
+    assert posted.skipped == []
+    assert len(cli._blocking(Settings(), posted.posted, posted.reopened)) == 2
+    host.reply_to_review_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_of_a_reopened_thread_stays_a_duplicate_when_it_is_reopened() -> None:
+    node = _node("PRRT_h", HUMAN)
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
+    first, second = _bug(), _bug("Unhandled ZeroDivisionError on bad input")
+    result = ReviewResult(findings=[first, second])
+    response = QueryResult(response=json.dumps({"duplicates": [
+        {"id": 0, "existing": "T0", "reason": "same"}, {"id": 1, "existing": "T0", "reason": "same"},
+    ]}), usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
+        await reviewer._dedupe(1, result)
+
+    posted = reviewer.post_review(1, result.findings, "S", diff=None, persisting=result.persisting)
+
+    assert posted.reopened == [first]
+    assert posted.posted == []
+    host.post_pr_review.assert_not_called()
 
 
 def test_persisting_tracked_by_open_issue_is_filtered() -> None:
