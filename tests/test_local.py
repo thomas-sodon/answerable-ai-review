@@ -99,6 +99,37 @@ def _german_git(tmp_path: Path) -> dict[str, str]:
     }
 
 
+def _latin1_python(tmp_path: Path) -> dict[str, str]:
+    """An environment in which Python starts with a Latin-1 file system
+    encoding, as in a Latin-1 locale (skips when no locale can be built)."""
+    if shutil.which("localedef") is None:
+        pytest.skip("needs localedef")
+    locales = tmp_path / "locales"
+    locales.mkdir()
+    subprocess.run(
+        ["localedef", "-i", "de_DE", "-f", "ISO-8859-1", str(locales / "de_DE.ISO-8859-1")],
+        capture_output=True, check=False,
+    )
+    env = {"LOCPATH": str(locales), "LANG": "de_DE.ISO-8859-1", "LC_ALL": "de_DE.ISO-8859-1"}
+    probe = subprocess.run(
+        [sys.executable, "-I", "-c", "import sys; print(sys.getfilesystemencoding())"],
+        env={**os.environ, **env}, capture_output=True, text=True, check=False,
+    )
+    if probe.stdout.strip() in ("", "utf-8"):
+        pytest.skip("cannot start Python with a Latin-1 file system encoding")
+    return env
+
+
+# local_diff of the working tree, run in another Python (argv[1] is the repository).
+_LOCAL_DIFF = """
+import json, sys
+from pathlib import Path
+from answerable.local import local_diff
+diff = local_diff(Path(sys.argv[1]), uncommitted=True)
+print(json.dumps({"text": diff.text, "omitted": diff.omitted}))
+"""
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
@@ -345,6 +376,71 @@ class TestDiff:
         diff = local_diff(repo, base="main", uncommitted=True)
         assert "changed-secret" not in diff.text
         assert diff.omitted == (("secrets/\ufffd.env", "filter"),)
+
+    @pytest.mark.parametrize("name", [b"", b"\xffx"], ids=["empty", "not-utf8"])
+    def test_a_filter_driver_of_any_name_is_turned_off(self, repo: Path, tmp_path: Path, name: bytes) -> None:
+        # .gitattributes' "filter=" names the driver "", whose clean command
+        # git runs; a driver whose name is not UTF-8 is turned off by its very
+        # bytes, and the files under either are left out.
+        marker = tmp_path / "ran"
+        script = tmp_path / "filter.sh"
+        script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+        script.chmod(0o755)
+        config = repo / ".git" / "config"
+        config.write_bytes(
+            config.read_bytes() + b'[filter "' + name + b'"]\n\tclean = ' + os.fsencode(script) + b"\n",
+        )
+        (repo / ".gitattributes").write_bytes(b"*.py filter=" + name + b"\n")
+        (repo / "app.py").write_text("changed\n")
+        (repo / "new.py").write_text("new\n")
+        (repo / "notes.rst").write_text("unfiltered\n")
+        for diff in (local_diff(repo, uncommitted=True), local_diff(repo, base="main", uncommitted=True)):
+            assert "+unfiltered" in diff.text
+            assert not any(f"b/{path}" in diff.text for path in ("app.py", "new.py"))
+            assert sorted(path for path, why in diff.omitted if why == "filter") == ["app.py", "new.py"]
+        assert not marker.exists()
+
+    def test_a_variable_of_no_driver_turns_nothing_off(self, repo: Path) -> None:
+        # filter.clean (no driver name) is no driver: "filter=" files stay in.
+        _git(repo, "config", "filter.clean", "false")
+        (repo / ".gitattributes").write_text("*.py filter=\n")
+        (repo / "app.py").write_text("changed\n")
+        diff = local_diff(repo, uncommitted=True)
+        assert "+changed" in diff.text
+        assert diff.omitted == ()
+
+    def test_a_filter_is_turned_off_and_its_files_left_out_in_any_locale(
+        self, repo: Path, tmp_path: Path,
+    ) -> None:
+        # Python passes git's arguments in the locale's encoding: in a Latin-1
+        # locale the -c option for the driver "é" and the pathspec that leaves
+        # out "secrets/é.env" would name other bytes than git's UTF-8 ones, so
+        # the filter would run and the decrypted file would be sent.
+        env = _latin1_python(tmp_path)
+        marker = tmp_path / "ran"
+        script = tmp_path / "filter.sh"
+        script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+        script.chmod(0o755)
+        (repo / ".gitattributes").write_bytes("*.py filter=é\nsecrets/** filter=git-crypt\n".encode())
+        (repo / "secrets").mkdir()
+        secret = repo / os.fsdecode("secrets/é.env".encode())
+        secret.write_text("API_KEY=old\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "secrets")
+        _git(repo, "config", "filter.é.clean", str(script))
+        _git(repo, "config", "filter.git-crypt.clean", "false")
+        _git(repo, "config", "filter.git-crypt.required", "true")
+        (repo / "app.py").write_text("changed\n")
+        secret.write_text("API_KEY=changed-secret\n")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _LOCAL_DIFF, str(repo)], env={**os.environ, **env},
+            capture_output=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("latin-1")
+        seen = json.loads(proc.stdout)
+        assert "changed-secret" not in seen["text"]
+        assert sorted(map(tuple, seen["omitted"])) == [("app.py", "filter"), ("secrets/é.env", "filter")]
+        assert not marker.exists()
 
     def test_the_users_own_filters_still_run(self, repo: Path, tmp_path: Path) -> None:
         marker = tmp_path / "ran"

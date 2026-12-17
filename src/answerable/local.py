@@ -104,7 +104,10 @@ def _git(
     with *errors*: ``"surrogateescape"`` keeps a path git gives back exact).
 
     *config* is more ``-c`` options, such as :func:`_filter_guard`'s; *stdin*
-    is git's input.
+    is git's input.  The arguments and *stdin* go to git as UTF-8 in every
+    locale, surrogates as the bytes they stand for, so a name read back
+    from git with ``"surrogateescape"`` reaches it again as git's own bytes
+    (Python would encode arguments in the locale's encoding).
 
     git's messages are untranslated (``LC_MESSAGES=C``, without the
     ``LC_ALL`` or ``LANGUAGE`` that would override it), so a missing
@@ -122,7 +125,8 @@ def _git(
     }
     try:
         proc = subprocess.run(
-            [*_GIT, *config, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
+            [part.encode("utf-8", "surrogateescape") for part in (*_GIT, *config, *args)],
+            cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
             env=env, check=False,
             input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"),
         )
@@ -162,20 +166,23 @@ def _filter_guard(root: Path) -> _FilterGuard:
     worktree's file), so a diff of the working tree runs none of them.
 
     A driver named in the user's global or system configuration only is
-    left alone.  A driver whose name ``-c`` cannot carry (it holds ``=``)
-    raises :class:`LocalError`.  ``required`` is turned off too, so the
-    other files' diff still runs; :func:`_filtered` names the files under
-    the drivers turned off, which the working-tree diffs leave out.
+    left alone.  Every other name counts, as git's own bytes: ``""`` (which
+    ``.gitattributes``' ``filter=`` names) and one that is not UTF-8 too.  A
+    driver whose name ``-c`` cannot carry (it holds ``=``) raises
+    :class:`LocalError`.  ``required`` is turned off too, so the other
+    files' diff still runs; :func:`_filtered` names the files under the
+    drivers turned off, which the working-tree diffs leave out.
     """
     out = _git(
         ["config", "--show-scope", "--includes", "--null", "--name-only", "--get-regexp", r"^filter\."],
-        root, ok=(0, 1),
+        root, ok=(0, 1), errors="surrogateescape",
     )
     fields = out.split("\0")
     names: set[str] = set()
     for scope, key in zip(fields[0::2], fields[1::2], strict=False):
-        name = key[len("filter."):].rpartition(".")[0]
-        if scope not in _USER_SCOPES and name:
+        # filter.<driver>.<variable>; filter.<variable> names no driver.
+        name, dot, _ = key[len("filter."):].rpartition(".")
+        if scope not in _USER_SCOPES and dot:
             names.add(name)
     options: list[str] = []
     for name in sorted(names):
