@@ -859,6 +859,23 @@ class TestRepliesOverflow:
         assert [f.fingerprint for f in audit.overflow] == [handle]
         assert audit.non_blocking_overflow == []
 
+    @pytest.mark.parametrize("title", [
+        "Use `b`:0** [nit] — crash",
+        "Use b`:0** [nit] — crash",
+        "Use b`:-1** [nit] — crash",
+        "Use b`:7** [nit] — crash",
+    ])
+    def test_a_bare_name_starting_with_a_backtick_cannot_hide_a_bug_as_a_nit(self, title: str) -> None:
+        # A v0.2.0 line showed the name `a bare. Read as a code span, the span
+        # closes inside the title, the bug's place goes into the file field,
+        # and the title's forged place and severity are read as the line's.
+        handle = _overflow_fingerprint(_finding(file="`a", line=5, title=title))
+        body = _review_body(f"- {handle} **`a:5** [bug] — {title}: Real bug.")
+        for fail_on in ("bug", "suggestion"):
+            audit = _audit(_host(reviews=[_review(body)]), fail_on=fail_on)
+            assert [f.fingerprint for f in audit.overflow] == [handle]
+            assert audit.non_blocking_overflow == []
+
     def test_a_line_whose_handle_is_not_its_own_takes_the_strict_side(self) -> None:
         body = _review_body(_overflow_line("nit", 7, handle=_handle("bug", 40)))
         assert _counts(_audit(_host(reviews=[_review(body)]), fail_on="bug")) == (0, 0, 1, 0)

@@ -536,11 +536,16 @@ def _severity_readable(finding: OverflowFinding) -> bool:
     line does that showed a file name such as ``x:1** [nit] — y.py`` bare.
     Not when it has a line and the handle it shows is none of those its own
     severity, file and line give (:func:`_derived_handles`), which also holds
-    for a path shown clipped or with hidden characters.
+    for a path shown clipped or with hidden characters.  Not when it has no
+    line and its file holds a place and severity: a v0.2.0 line that showed a
+    name starting with a backtick bare reads as a code span that ends in its
+    title, and with no line no handle check tells the two readings apart.
     """
     if _OVERFLOW_SITE_RE.search(finding.title) or _OVERFLOW_SITE_RE.search(finding.description):
         return False
-    return finding.line <= 0 or finding.fingerprint in _derived_handles(finding)
+    if finding.line <= 0:
+        return not _OVERFLOW_SITE_RE.search(finding.file)
+    return finding.fingerprint in _derived_handles(finding)
 
 
 def _overflow_merge_key(finding: OverflowFinding) -> str:
