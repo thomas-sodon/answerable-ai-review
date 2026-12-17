@@ -44,9 +44,9 @@ from answerable.identity import (
     UNKNOWN_AUTHORSHIP,
     Actor,
     Authorship,
-    actor_of,
     authorship_of,
     same_actor,
+    user_actor_of,
 )
 from answerable.instructions import ReviewContext
 from answerable.markers import (
@@ -1974,7 +1974,7 @@ class PRReviewer:
                 resolved_by=(
                     str(resolved_by.get("login") or "") if isinstance(resolved_by, dict) else ""
                 ),
-                resolver=actor_of(resolved_by),
+                resolver=user_actor_of(resolved_by),
                 reply_at=[
                     c["createdAt"] if isinstance(c.get("createdAt"), str) else ""
                     for c in comments[1:]

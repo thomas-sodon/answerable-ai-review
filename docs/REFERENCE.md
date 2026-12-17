@@ -1406,7 +1406,9 @@ error.
   finding thread as answered only when a reply that counts follows the
   reviewer's last *defect persists* or *resolved automatically* reply (or
   the root). A thread the reviewer itself resolved as fixed, with its
-  *resolved automatically* reply last, stays answered. The default, `any`,
+  *resolved automatically* reply last, stays answered: GitHub names the
+  reviewer, or nobody, as who resolved it (it names a bot as `name[bot]`
+  typed as a user, which is read as that bot). The default, `any`,
   counts resolving the thread, or the code changing under it.
 - `answer_authors` (`answer-authors`): whose replies, overflow
   acknowledgements and disputes count. `any` (the default) is everyone.

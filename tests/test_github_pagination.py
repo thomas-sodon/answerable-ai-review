@@ -193,7 +193,16 @@ class TestViewer:
             assert client.get_viewer() == Actor("github-actions[bot]", True)
         assert run.call_count == 1
 
-    @pytest.mark.parametrize("viewer", [None, {"login": "x"}, {"__typename": "User", "login": "x[bot]"}])
+    def test_a_bots_viewer_typed_user_is_the_bot(self) -> None:
+        """``viewer`` is typed ``User``: a bot's token gives ``name[bot]`` typed ``User``."""
+        client = GitHubClient(repo="o/r")
+        reply = _out({"data": {"viewer": {"__typename": "User", "login": "github-actions[bot]"}}})
+        with patch.object(client, "_run", return_value=reply):
+            assert client.get_viewer() == Actor("github-actions[bot]", True)
+
+    @pytest.mark.parametrize("viewer", [
+        None, {"login": "x"}, {"__typename": "User", "login": "app/x"}, {"__typename": "Robot", "login": "x"},
+    ])
     def test_unknown_viewer_raises(self, viewer: object) -> None:
         client = GitHubClient(repo="o/r")
         with patch.object(client, "_run", return_value=_out({"data": {"viewer": viewer}})), \

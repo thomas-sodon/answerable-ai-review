@@ -435,10 +435,10 @@ class TestReviewerCarriesForward:
         full.assert_awaited_once()
 
     @staticmethod
-    def _auto_resolved(resolved_at: str) -> dict[str, Any]:
+    def _auto_resolved(resolved_at: str, resolved_by: dict[str, str] | None = None) -> dict[str, Any]:
         return {
             "id": "T", "isResolved": True, "isOutdated": False,
-            "resolvedBy": {"__typename": "Bot", "login": REVIEWER.login.removesuffix("[bot]")},
+            "resolvedBy": resolved_by or {"__typename": "Bot", "login": REVIEWER.login.removesuffix("[bot]")},
             "comments": {"nodes": [
                 comment_node("🐛 **Division by zero in parser**\n\nd", databaseId=5, path="a.py",
                              line=2, createdAt=BEFORE),
@@ -461,6 +461,15 @@ class TestReviewerCarriesForward:
         settings = _settings()
         reviews = [replace(r, submitted_at=POSTED) for r in _post(settings, [_finding()])]
         result, full = await _run_review(_host(reviews, threads=[self._auto_resolved(BEFORE)]), settings)
+        assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
+        full.assert_not_awaited()
+
+    async def test_resolved_by_the_reviewer_bot_typed_user_still_carries(self) -> None:
+        """resolvedBy is typed User: GitHub gives the reviewer bot as name[bot] typed User."""
+        settings = _settings()
+        reviews = [replace(r, submitted_at=POSTED) for r in _post(settings, [_finding()])]
+        thread = self._auto_resolved(BEFORE, {"__typename": "User", "login": REVIEWER.login})
+        result, full = await _run_review(_host(reviews, threads=[thread]), settings)
         assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
         full.assert_not_awaited()
 

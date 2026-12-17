@@ -696,7 +696,11 @@ class TestResolvers:
         host = _host([_thread(_root(), _reply(_DP, by=REVIEWER), _reply(), resolved=True)])
         assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
 
-    @pytest.mark.parametrize("resolved_by", [REVIEWER, None, _UNSET])
+    @pytest.mark.parametrize("resolved_by", [
+        REVIEWER, None, _UNSET,
+        # resolvedBy is typed User: GitHub gives the reviewer bot as name[bot] typed User.
+        {"__typename": "User", "login": REVIEWER.login},
+    ])
     def test_resolved_as_fixed_by_the_reviewer(self, resolved_by: object) -> None:
         host = _host([_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True, resolved_by=resolved_by)])
         assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
@@ -707,6 +711,9 @@ class TestResolvers:
         pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True,
                              resolved_by={"login": "answerable-reviewer"}),
                      id="resolver-that-cannot-be-told"),
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True,
+                             resolved_by={"__typename": "User", "login": "helper[bot]"}),
+                     id="resolved-by-another-bot-typed-user"),
         pytest.param(_thread(_root(), _reply(_AR, by=PR_AUTHOR), resolved=True), id="forged-auto-resolved-reply"),
         pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER, edited_by=PR_AUTHOR), resolved=True),
                      id="edited-auto-resolved-reply"),

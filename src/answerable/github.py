@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
-from answerable.identity import Actor, Authorship, actor_of, authorship_of, normalize_actor
+from answerable.identity import (
+    Actor,
+    Authorship,
+    actor_of,
+    authorship_of,
+    normalize_actor,
+    user_actor_of,
+)
 from answerable.provider import gh_env
 from answerable.settings import validate_repo_path
 
@@ -1186,12 +1193,14 @@ class GitHubClient:
         """Who the token belongs to: the identity Answerable posts as.
 
         Read once per client from GraphQL ``viewer`` (REST ``/user`` refuses an
-        Actions token).  Raises :class:`GitHubError` when it cannot be told.
+        Actions token).  ``viewer`` is typed ``User``, so a bot's comes back
+        as ``name[bot]`` typed ``User`` (:func:`~answerable.identity.user_actor_of`).
+        Raises :class:`GitHubError` when it cannot be told.
         """
         if self._viewer is not None:
             return self._viewer
         data = self._graphql("query{viewer{__typename login}}", {}, "the token's account")
-        actor = actor_of(data.get("viewer"))
+        actor = user_actor_of(data.get("viewer"))
         if actor is None:
             raise GitHubError("Could not tell which account the token belongs to")
         self._viewer = actor

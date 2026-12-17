@@ -1,9 +1,10 @@
 """Who wrote something on GitHub, compared one way everywhere.
 
 GitHub spells one account several ways.  GraphQL gives a bot's
-``author.login`` as its bare slug (``github-actions``) and its
-``viewer.login`` as ``github-actions[bot]``; REST adds ``[bot]``; ``gh``
-writes an app as ``app/github-actions``.  A user account may hold the bare
+``author.login`` as its bare slug (``github-actions``, typed ``Bot``) and,
+in fields typed ``User`` (``viewer``, ``resolvedBy``), as
+``github-actions[bot]`` typed ``User`` (:func:`user_actor_of`); REST adds
+``[bot]``; ``gh`` writes an app as ``app/github-actions``.  A user account may hold the bare
 slug of an app.  So an identity is a pair, *is it a bot* and the normalized
 login (:func:`normalize_actor`), and two are the same only when both parts
 are (:func:`same_actor`).  Bare login text is never compared.
@@ -85,6 +86,24 @@ def actor_of(node: object) -> Actor | None:
     if not isinstance(node, dict):
         return None
     return normalize_actor(node.get("login"), node.get("__typename"))
+
+
+def user_actor_of(node: object) -> Actor | None:
+    """The :class:`Actor` of a GraphQL field typed ``User``: ``viewer``, or a
+    review thread's ``resolvedBy``.
+
+    For a bot, such a field gives the bot's ``name[bot]`` login with
+    ``__typename`` ``User``, which :func:`actor_of` refuses as a person whose
+    login holds ``[bot]``.  A person's login can't hold brackets, so a login
+    ending in ``[bot]`` is read as a bot's whatever ``__typename`` says;
+    anything else as :func:`actor_of` reads it.
+    """
+    if not isinstance(node, dict):
+        return None
+    login = node.get("login")
+    if isinstance(login, str) and login.isascii() and login.strip().lower().endswith(_BOT_SUFFIX):
+        return normalize_actor(login, True)
+    return actor_of(node)
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ from answerable.identity import (
     authorship_of,
     normalize_actor,
     same_actor,
+    user_actor_of,
 )
 
 BOT = Actor("github-actions[bot]", True)
@@ -63,6 +64,32 @@ class TestNormalizeActor:
         assert actor_of({"login": "github-actions"}) is None
         assert actor_of(None) is None
         assert actor_of("github-actions") is None
+
+
+class TestUserActorOf:
+    """Fields typed ``User`` (``viewer``, ``resolvedBy``) give a bot as ``name[bot]`` typed ``User``."""
+
+    @pytest.mark.parametrize("node", [
+        {"__typename": "User", "login": "github-actions[bot]"},
+        {"__typename": "User", "login": "GitHub-Actions[BOT]"},
+        {"login": "github-actions[bot]"},
+        {"__typename": "Bot", "login": "github-actions"},
+    ])
+    def test_a_bot_login_is_the_bot_whatever_its_type(self, node: dict[str, str]) -> None:
+        assert user_actor_of(node) == BOT
+
+    def test_a_person_is_read_as_actor_of_reads_one(self) -> None:
+        assert user_actor_of({"__typename": "User", "login": "Octo-Cat"}) == Actor("octo-cat", False)
+
+    @pytest.mark.parametrize("node", [
+        None, "github-actions[bot]", {"login": "someone"}, {"__typename": "User", "login": "[bot]"},
+        {"__typename": "User", "login": "app/someone"}, {"__typename": "User", "login": "caf\u00e9[bot]"},
+    ])
+    def test_unknown_stays_unknown(self, node: object) -> None:
+        assert user_actor_of(node) is None
+
+    def test_actor_of_still_refuses_the_shape(self) -> None:
+        assert actor_of({"__typename": "User", "login": "github-actions[bot]"}) is None
 
 
 class TestSameActor:
