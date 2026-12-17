@@ -992,6 +992,21 @@ class UnsafeOutputError(RuntimeError):
 _PATH_CHARS = 300
 # Characters of an issue title GitHub keeps.
 _ISSUE_TITLE_CHARS = 256
+# What opens the title of the issue a disputed finding is escalated to.
+_ESCALATION_TITLE_RE = re.compile(r"^\s*AI Review:\s*")
+# Answerable's own words in that issue's body, now and as v0.2.0 wrote it
+# (:meth:`PRReviewer._create_issue_for_disputed_finding`): its heading, the
+# File, Line and Severity lines, the labels, the suggested code, and the
+# closing line.  They are not the finding's, so they never match one
+# (:meth:`PRReviewer._issue_keyword_text`).
+_ESCALATION_TEMPLATE_RE = re.compile(
+    r"^## Review Finding \(PR #\d+\)[ \t]*$"
+    r"|^- \*\*(?:File|Line|Severity):\*\*[^\n]*$"
+    r"|^\*\*Suggested code:\*\*\n```\n[\s\S]*?\n```[ \t]*$"
+    r"|^(?:- )?\*\*(?:Description|Fix plan):\*\*"
+    r"|^\*Escalated by Answerable: [^\n]*\*[ \t]*$",
+    re.MULTILINE,
+)
 # Python-built markers a posted body may carry.
 _POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
 # Checkouts the fix check may judge threads against ("unchecked": none given).
@@ -1766,9 +1781,36 @@ class PRReviewer:
         return ""
 
     @staticmethod
+    def _issue_keyword_text(issue: object) -> str:
+        """*issue*'s text without the words Answerable writes into an
+        escalation issue (:data:`_ESCALATION_TITLE_RE`,
+        :data:`_ESCALATION_TEMPLATE_RE`), whoever wrote it.
+
+        What is left of an escalation issue is the finding's own title,
+        description and fix plan.
+        """
+        if isinstance(issue, IssueRecord):
+            title, body = issue.title, issue.body
+        elif isinstance(issue, dict):
+            title, body = str(issue.get("title") or ""), str(issue.get("body") or "")
+        else:
+            return ""
+        return f"{_ESCALATION_TITLE_RE.sub('', title)} {_ESCALATION_TEMPLATE_RE.sub(' ', body)}"
+
+    @staticmethod
     def _issue_matches(finding: ReviewFinding, issue: object) -> bool:
-        """Whether *issue*'s text names *finding*'s file and two of its title's keywords."""
-        finding_keywords = PRReviewer._extract_keywords(finding.title)
+        """Whether *issue*'s text names *finding*'s file and two of its title's keywords.
+
+        The keywords are the title's words that are not also words of the
+        file's path: the file is matched on its own, and an issue about it
+        names its path.  They are looked for in the issue's text without
+        Answerable's own words (:meth:`_issue_keyword_text`), so the
+        escalation issue of one finding does not track every finding in its
+        file whose title shares two of those words.
+        """
+        finding_keywords = (
+            PRReviewer._extract_keywords(finding.title) - PRReviewer._extract_keywords(finding.file)
+        )
         if len(finding_keywords) < 2:
             return False
         file_lower = finding.file.lower()
@@ -1778,7 +1820,8 @@ class PRReviewer:
         # Use word-boundary-aware search so "a.py" does not match "data.py".
         if not re.search(r"(?<![a-z0-9_/\\])" + re.escape(file_lower) + r"(?![a-z0-9_]|\.(?:[a-z0-9]))", issue_text):
             return False
-        return len(finding_keywords & PRReviewer._extract_keywords(issue_text)) >= 2
+        keywords = PRReviewer._extract_keywords(PRReviewer._issue_keyword_text(issue))
+        return len(finding_keywords & keywords) >= 2
 
     @staticmethod
     def _find_matching_issue(

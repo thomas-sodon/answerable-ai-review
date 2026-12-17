@@ -1182,9 +1182,15 @@ Nor does it when either identity can't be read.
   opened it with the `ai-review` label (an escalation), or a person with push
   access who is not the pull request's author opened it. Nobody else may have
   edited it, and whoever gave it its current title must be one of those too.
-  Within those issues the keyword match is unchanged. The 1,000 newest open
-  issues are read, and a run asks about the push access of at most 20 issue
-  authors.
+  Within those issues a finding is matched by keywords, as before: the issue
+  names the finding's file and holds two words of its title. Words of the
+  file's own path don't count, and neither do the words Answerable writes
+  into an escalation issue (the `AI Review:` title prefix, the heading, the
+  *File*, *Line* and *Severity* lines, the *Description* and *Fix plan*
+  labels, the suggested code and the closing line), so one finding's
+  escalation issue doesn't track other findings in its file. The 1,000 newest
+  open issues are read, and a run asks about the push access of at most 20
+  issue authors.
 - **Issue link on a thread.** Only a reply links a thread to an issue, never
   the root the model wrote, and only an explicit reference: `#123` right after
   *tracked*, *tracking*, *issue*, *see*, *in* or *fixed by*, or the URL of an

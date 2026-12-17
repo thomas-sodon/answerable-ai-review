@@ -375,6 +375,68 @@ class TestTrackedIssues:
         host.list_open_issues.side_effect = GitHubError("down")
         assert len(_reviewer(host)._filter_tracked_findings([_finding()], 1)) == 1
 
+    @staticmethod
+    def _escalation(finding: ReviewFinding, pr: int = 5) -> Any:
+        """The issue the reviewer files when *finding*'s dispute is raised again."""
+        host = _host()
+        host.create_issue.return_value = 77
+        _reviewer(host)._create_issue_for_disputed_finding(pr, finding)
+        (call,) = host.create_issue.call_args_list
+        title, body = call.args
+        return issue_record(77, title, body, by=written(REVIEWER), labels=tuple(call.kwargs["labels"]))
+
+    NIT = ReviewFinding(
+        file="src/auth/login.py", line=12, severity="nit", title="Rename variable cfg",
+        description="cfg holds the settings; a longer name reads better", fix_plan="rename it",
+    )
+
+    @pytest.mark.parametrize("title", [
+        "File handle leaked when line parsing fails",  # File, Line bullets
+        "Review finding severity ignored",  # the heading, the Severity bullet
+        "Fix for empty description never applied",  # the Description and Fix plan labels
+        "Escalated later review disputed",  # the closing line
+        "Auth bypass on login with empty password",  # the file's own path
+    ])
+    def test_an_escalation_issue_tracks_no_finding_by_its_template_or_path_words(self, title: str) -> None:
+        """An escalation issue holds Answerable's own words and the file's
+        path besides the finding's: neither may make it track another one."""
+        host = _host(issues=[self._escalation(self.NIT)])
+        bug = ReviewFinding(
+            file="src/auth/login.py", line=40, severity="bug", title=title,
+            description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
+
+    def test_an_escalation_issue_still_tracks_its_own_finding(self) -> None:
+        host = _host(issues=[self._escalation(self.NIT)])
+        again = ReviewFinding(
+            file="src/auth/login.py", line=14, severity="nit", title="Rename the cfg variable",
+            description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+
+    def test_a_v020_escalation_issue_tracks_no_finding_by_its_template_words(self) -> None:
+        body = (
+            "## Review Finding (PR #5)\n\n- **File:** `src/core.py`\n- **Line:** 3\n"
+            "- **Severity:** nit\n- **Description:** cfg is unclear\n\n**Fix plan:** rename\n\n"
+            "*Escalated by Answerable: a reply on the review thread disputed this finding, "
+            "and a later review raised it again.*"
+        )
+        issue = issue_record(
+            77, "AI Review: Rename variable cfg", body, by=written(REVIEWER), labels=("ai-review", "nit"),
+        )
+        host = _host(issues=[issue])
+        bug = ReviewFinding(
+            file="src/core.py", line=40, severity="bug",
+            title="File handle leaked when line parsing fails", description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
+        again = ReviewFinding(
+            file="src/core.py", line=3, severity="nit", title="Unclear cfg variable",
+            description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+
 
 # -- Dedupe: the pull request's author's items are context only ---------------------
 
