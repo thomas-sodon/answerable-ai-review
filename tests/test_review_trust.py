@@ -26,6 +26,7 @@ from hosts import (
 from answerable.github import CommentRecord, GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
+    _AUTO_RESOLVED_MARKER,
     _DEFECT_PERSISTS_MARKER,
     FINDING_MARKER,
     REVIEW_MARKER,
@@ -194,6 +195,63 @@ class TestIssueLinks:
         )
         _, _, reopen = _categorize(_host([_node(root, resolved=True)]), _finding())
         assert len(reopen) == 1
+
+    def test_the_reviewers_resolved_automatically_reply_never_links(self) -> None:
+        """The reply holds the fix check's own words, which may name a number:
+        a bug that comes back on that thread still reopens it."""
+        resolved = comment_node(
+            f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread was resolved."
+            "\n\nThe guard added in #12 now handles x == 0.",
+            by=REVIEWER,
+        )
+        host = _host([_node(_root(), resolved, resolved=True)])
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+
+    def test_the_reviewers_defect_persists_reply_never_links(self) -> None:
+        """Its finding text is the model's; resolving the thread again does not
+        keep the bug from reopening it."""
+        persists = comment_node(
+            f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n🐛 **{TITLE}**\n\n"
+            "y divides by zero; see #12",
+            by=REVIEWER,
+        )
+        host = _host([_node(
+            _root(), comment_node("wontfix", by=PR_AUTHOR), persists,
+            comment_node("still wontfix", by=PR_AUTHOR), resolved=True,
+        )])
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+
+    def test_a_reopen_reply_naming_a_number_does_not_stop_the_next_reopen(self) -> None:
+        """End to end: the reopen reply posted for a finding whose text names
+        a number, then resolved again, is reopened on the next run."""
+        finding = _finding(description="y divides by zero, as the comment in #12 already notes")
+        host = _host([_node(_root(), comment_node("wontfix", by=PR_AUTHOR), resolved=True)])
+        first = _reviewer(host).post_review(1, [finding], "s", diff=DIFF, head_sha=SHA)
+        assert len(first.reopened) == 1
+        reply = host.reply_to_review_comment.call_args[0][2]
+        again = _host([_node(
+            _root(), comment_node("wontfix", by=PR_AUTHOR), comment_node(reply, by=REVIEWER),
+            comment_node("still wontfix", by=PR_AUTHOR), resolved=True,
+        )])
+        second = _reviewer(again).post_review(1, [finding], "s", diff=DIFF, head_sha=SHA)
+        assert len(second.reopened) == 1
+
+    def test_the_reviewers_tracked_reply_links(self) -> None:
+        tracked = comment_node(
+            "Tracked in #12 \u2014 this finding was disputed on the thread and raised "
+            "again on a later review, so it is now tracked as an issue.",
+            by=REVIEWER,
+        )
+        new, skip, reopen = _categorize(self._resolved(tracked), _finding())
+        assert (new, len(skip), reopen) == ([], 1, [])
+
+    @pytest.mark.parametrize("marker", [_AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER])
+    def test_a_reply_that_starts_like_the_reviewers_never_links(self, marker: str) -> None:
+        reply = comment_node(f"{marker} in the current PR.\n\nTracked in #12", by=MAINTAINER)
+        new, skip, reopen = _categorize(self._resolved(reply), _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
 
 
 # -- Outdated threads ----------------------------------------------------------------

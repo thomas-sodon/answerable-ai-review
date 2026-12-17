@@ -1961,16 +1961,34 @@ class PRReviewer:
 
         Only replies count, never the model-written root, and only an
         explicit reference (:func:`~answerable.tracking.links_issue`).  With
-        *ctx*, only replies that may suppress a finding count
-        (:meth:`~answerable.trust.TrustContext.can_suppress`): not the pull
-        request's author's, nor one edited by someone else.
+        *ctx*, only replies that may link the thread count
+        (:meth:`_reply_may_link`).
         """
         for body, by in thread.replies():
-            if ctx is not None and not ctx.can_suppress(by):
+            if ctx is not None and not self._reply_may_link(body, by, ctx):
                 continue
             if self._links_issue(body):
                 return True
         return False
+
+    @staticmethod
+    def _reply_may_link(body: str, by: Authorship, ctx: TrustContext) -> bool:
+        """Whether a reply written *by* may link its thread to an issue (rule S3).
+
+        It must be one that may suppress a finding
+        (:meth:`~answerable.trust.TrustContext.can_suppress`): not the pull
+        request's author's, nor one edited by someone else.  A reply that
+        starts like the reviewer's "defect persists" or "resolved
+        automatically" reply never links, whoever wrote it.  Of the
+        reviewer's own replies only its Python-written "Tracked in #N"
+        escalation reply (:func:`~answerable.answers.is_tracked_reply`) links:
+        the others hold the model's words, which may name any number.
+        """
+        if body.startswith(_REVIEWER_REPLY_MARKERS) or not ctx.can_suppress(by):
+            return False
+        if ctx.is_reviewer(by.author):
+            return is_tracked_reply(body)
+        return True
 
     def _last_reviewer_marker(
         self, thread: ReviewThread, ctx: TrustContext,

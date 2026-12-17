@@ -1144,7 +1144,10 @@ Nor does it when either identity can't be read.
   *tracked*, *tracking*, *issue*, *see*, *in* or *fixed by*, or the URL of an
   issue of this repository on this host. A bare `#123` in a sentence is not a
   link. A reply by the pull request's author, or one someone else edited,
-  doesn't link the thread.
+  doesn't link the thread. Of the reviewer's own replies only its *Tracked in
+  #N* escalation reply links one: its *defect persists* and *resolved
+  automatically* replies hold the model's words, so they never do, and
+  neither does anyone's reply that starts like one of them.
 - **Dedupe.** Items by the pull request's author, or edited by someone else,
   are shown to the dedupe session as context only, and a finding is never a
   duplicate of one (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
