@@ -1679,7 +1679,8 @@ rather than writing `${{ }}` inside `run`:
         env:
           RESULT: ${{ steps.review.outputs.result }}
           BLOCKING: ${{ steps.review.outputs.blocking-count }}
-        run: echo "Answerable: $RESULT, $BLOCKING blocking"
+        run: |
+          echo "Answerable: $RESULT, $BLOCKING blocking"
 ```
 
 ## Job summary
