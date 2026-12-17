@@ -1682,7 +1682,10 @@ Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 A diff that can't be fetched fails the run; only a diff that was fetched and is
 empty passes as "No changes to review". A PR whose diff GitHub refuses to serve
 because it is too large is reviewed from its list of changed files instead
-([What the review covered](#what-the-review-covered)).
+([What the review covered](#what-the-review-covered)). 0.2.0 failed such a PR;
+now the files GitHub gives no patch for are not reviewed, which fails the run
+only with `fail-on-incomplete: true`, and when no file has one, no review runs
+and the run passes with a warning.
 
 A finding counts as **answered** when (with the default `resolvers` and
 `answer-authors`; see [Gate policy](#gate-policy) for the stricter values):

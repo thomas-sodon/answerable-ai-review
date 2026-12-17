@@ -69,6 +69,11 @@ Every run also does these, with no setting:
 - It leaves lockfiles, and generated or minified files that look like it, out
   of the review, and the review names every file it did not read. That warns;
   it fails only with `fail-on-incomplete: true`.
+- A pull request GitHub refuses to diff as too large (over 300 files or
+  20,000 lines), which 0.2.0 failed, is reviewed from its list of changed
+  files; a file GitHub gives no patch for is not reviewed, and when none has
+  one, no review runs and the check passes with a warning. Set
+  `fail-on-incomplete: true` to fail it, as 0.2.0 did.
 - It writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs).
 - Nothing the PR's author wrote can keep a finding from being posted.
