@@ -95,7 +95,7 @@ from answerable.prompt import (
 from answerable.provider import github_host
 from answerable.rules import RULE_ID_RE
 from answerable.sanitize import after_label, code_span, is_postable, markdown_path
-from answerable.scope import Coverage, DiffScope, coverage_note
+from answerable.scope import REASON_TEXT, Coverage, DiffScope, coverage_note
 from answerable.sdk import (
     DisallowedToolError,
     RunStats,
@@ -2730,11 +2730,9 @@ class PRReviewer:
         if diff.strip():
             result = await self._review_diff(0, diff, fix_check=False, listed=listed)
         elif listed is not None and listed.not_reviewed:
+            reasons = ", ".join(f"{REASON_TEXT[why]}: {n}" for why, n in listed.by_reason().items())
             result = ReviewResult(
-                summary=(
-                    "Nothing to review: every changed file was over the size or file limits, "
-                    "or git gave no diff of it."
-                ),
+                summary=f"Nothing to review: no changed file could be reviewed ({reasons}).",
                 coverage=listed, whole_diff=listed.complete,
             )
         else:

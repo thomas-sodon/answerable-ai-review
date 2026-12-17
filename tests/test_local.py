@@ -525,6 +525,33 @@ class TestReviewLocal:
         assert result.summary.startswith("Nothing to review")
         assert result.coverage is listed and not result.complete
 
+    async def test_the_summary_says_why_no_changed_file_was_reviewed(self, repo: Path) -> None:
+        # The only change is a notebook under nbstripout, a filter the
+        # repository's own configuration sets: neither the size limits nor
+        # a missing diff left it out.
+        (repo / ".gitattributes").write_text("*.ipynb filter=nbstripout\n")
+        (repo / "a.ipynb").write_text("{}\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "notebook")
+        _git(repo, "config", "filter.nbstripout.clean", "cat")
+        (repo / "a.ipynb").write_text('{"outputs": [1]}\n')
+        diff = local_diff(repo, uncommitted=True)
+        assert diff.text == "" and diff.omitted == (("a.ipynb", "filter"),)
+        reviewer = PRReviewer("local/repository", code_host=LocalHost(diff.title))  # type: ignore[arg-type]
+        with patch("answerable.review.query", side_effect=AssertionError("no session")):
+            result = await reviewer.review_local(diff.text, listed=diff.coverage)
+        assert result.summary == (
+            "Nothing to review: no changed file could be reviewed "
+            "(under a filter the repository's git configuration sets: 1)."
+        )
+        listed = Coverage(files=3, omitted=[("big.py", "size"), ("dir", "no-diff"), ("b.py", "size")])
+        with patch("answerable.review.query", side_effect=AssertionError("no session")):
+            result = await reviewer.review_local("", listed=listed)
+        assert result.summary == (
+            "Nothing to review: no changed file could be reviewed "
+            "(over the size limits: 2, no diff from git: 1)."
+        )
+
     async def test_an_empty_diff_starts_no_session(self) -> None:
         reviewer = PRReviewer("local/repository", code_host=LocalHost("t"))  # type: ignore[arg-type]
         with patch("answerable.review.query", side_effect=AssertionError("no session")):
