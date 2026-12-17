@@ -189,3 +189,24 @@ async def test_structured_output_still_works(repo: Path, monkeypatch: pytest.Mon
         output_format={"type": "json_schema", "schema": schema},
     )
     assert result.structured_output == {"findings": []}
+
+
+@pytest.mark.asyncio
+async def test_answering_with_structured_output_uninvited_is_refused_and_the_session_goes_on(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model does this now and then when asked for JSON."""
+    result, model = await _run(repo, monkeypatch, ("StructuredOutput", {"findings": ["from the tool"]}))
+    (call,) = result.tool_calls
+    assert call.is_error and "No such tool" in (call.result or "")
+    assert result.structured_output is None
+    assert result.parse_json() == {"findings": []}
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_never_stops_trying_structured_output_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(DisallowedToolError, match="StructuredOutput"):
+        await _run(repo, monkeypatch, *[("StructuredOutput", {"findings": []})] * 20)

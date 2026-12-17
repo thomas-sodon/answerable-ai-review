@@ -52,8 +52,13 @@ REVIEW_EFFORT: Final[Effort] = "high"
 # The only tools any session gets.
 READ_ONLY_TOOLS: Final = ("Read", "Glob", "Grep")
 # The CLI adds this tool itself when a session has an ``output_format``: calling
-# it is how the model returns the structured answer.
+# it is how the model returns the structured answer.  Asked for JSON without one,
+# the model sometimes tries the tool anyway.  The CLI refuses, and the model then
+# answers in text.  The tool can only hand back an answer, so that is no reason
+# to fail the run.
 _STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
+# Refused calls to it that a session may make; nothing else would end a loop.
+_MAX_REFUSED_ANSWERS: Final = 3
 
 # What every session runs with. The checkout and the prompt (PR text and diff)
 # are written by whoever opened the PR, so neither may widen this.
@@ -76,7 +81,10 @@ _SESSION_LIMITS: Final[dict[str, Any]] = {
 
 
 class DisallowedToolError(RuntimeError):
-    """A session called a tool other than the ones it was given."""
+    """A session called a tool other than the ones it was given.
+
+    Not raised for the first few calls to :data:`_STRUCTURED_OUTPUT_TOOL`.
+    """
 
 
 def _patch_sdk_stderr_drain() -> None:
@@ -349,12 +357,14 @@ async def query(
     """Run a claude_agent_sdk query and return the final result.
 
     Every session runs under :data:`_SESSION_LIMITS`.  A call to any other
-    tool, even one the CLI refused, raises :class:`DisallowedToolError`.
+    tool, even one the CLI refused, raises :class:`DisallowedToolError`, except
+    to :data:`_STRUCTURED_OUTPUT_TOOL`: that is logged and the session goes on,
+    up to :data:`_MAX_REFUSED_ANSWERS` times.
     """
     sdk_kwargs: dict[str, Any] = {"prompt": prompt}
     sdk_opts: dict[str, Any] = dict(_SESSION_LIMITS)
     stats = RunStats()
-    expected_tools = set(READ_ONLY_TOOLS)
+    given_tools = set(READ_ONLY_TOOLS)
     if system is not None:
         sdk_opts["system_prompt"] = system
     if options is not None:
@@ -370,7 +380,7 @@ async def query(
             sdk_opts["effort"] = options.effort
         if options.output_format is not None:
             sdk_opts["output_format"] = options.output_format
-            expected_tools.add(_STRUCTURED_OUTPUT_TOOL)
+            given_tools.add(_STRUCTURED_OUTPUT_TOOL)
         if options.max_budget_usd is not None:
             sdk_opts["max_budget_usd"] = options.max_budget_usd
 
@@ -416,8 +426,15 @@ async def query(
                     )
                     names = [call.name for call in tool_calls[seen:]]
                     stats.tool_counts.update(names)
-                    unexpected = sorted(set(names) - expected_tools)
-                    if unexpected:
+                    unexpected = sorted(set(names) - given_tools)
+                    if unexpected == [_STRUCTURED_OUTPUT_TOOL] and (
+                        sum(call.name == _STRUCTURED_OUTPUT_TOOL for call in tool_calls) <= _MAX_REFUSED_ANSWERS
+                    ):
+                        logger.warning(
+                            "Session tried to answer with %s, which it was not given; "
+                            "waiting for its answer in text", _STRUCTURED_OUTPUT_TOOL,
+                        )
+                    elif unexpected:
                         logger.error(
                             "Session called a tool it was not given: %s",
                             ", ".join(unexpected),
