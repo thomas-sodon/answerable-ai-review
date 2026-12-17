@@ -914,6 +914,9 @@ After verification, and before dedupe, these settings hold findings back. They a
 | `ignore_categories` | findings in these categories. Never a bug | empty (none) |
 | `pre_existing = "omit"` | pre-existing findings | `block` (none) |
 
+The filters and `max_findings` judge a finding by the severity the [gate](#gate-policy) does: the higher of the
+review's and the verifier's, so a bug the verifier revised down is still a bug here.
+
 A finding held back is not posted and does not fail the review. Its open thread, if it has one, is not resolved as
 fixed. The log, `--dry-run` and the job summary list it with the reason, and the run record counts it under
 `suppressed`.

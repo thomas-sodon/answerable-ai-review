@@ -15,6 +15,7 @@ from answerable.noise import (
     normalize_confidence,
     severity_rank,
 )
+from answerable.policy import GatePolicy
 from answerable.scope import Coverage
 from answerable.settings import PROFILES, SPEC_BY_NAME, coerce, resolve
 
@@ -30,6 +31,7 @@ class F:
     pre_existing: bool = False
     confidence: str | None = None
     title: str = "t"
+    reported_severity: str = ""
 
 
 @dataclass
@@ -126,6 +128,37 @@ def test_ignore_categories_never_drops_a_bug() -> None:
     kept, held = policy.split(findings)
     assert kept == [findings[0], findings[3], findings[4]]
     assert [why for _, why in held] == ["ignore-categories", "ignore-categories"]
+
+
+def _revised_down(**kw: Any) -> F:
+    """A bug the review reported and the verifier revised to a suggestion: the gate judges it a bug."""
+    return F("suggestion", reported_severity="bug", confidence="low", category="security", **kw)
+
+
+@pytest.mark.parametrize("values", [
+    {"min_severity": "bug"}, {"min_confidence": "medium"}, {"ignore_categories": ["security"]},
+    {"profile": "quiet"},
+])
+def test_a_bug_revised_down_is_still_a_bug_to_the_filters(values: dict[str, Any]) -> None:
+    finding = _revised_down()
+    assert GatePolicy(fail_on="bug").blocks_finding(finding)
+    assert _policy(**values).split([finding]) == ([finding], [])
+
+
+def test_a_revision_up_counts_too() -> None:
+    raised = F("bug", reported_severity="nit", confidence="low", category="security")
+    assert _policy(min_confidence="high", ignore_categories=["security"]).split([raised]) == ([raised], [])
+    # Only the higher of the two counts: a nit revised to a suggestion is a suggestion.
+    nit = F("suggestion", reported_severity="nit")
+    assert _policy(min_severity="suggestion").split([nit]) == ([nit], [])
+
+
+def test_the_cap_never_drops_a_bug_revised_down_and_ranks_it_as_one() -> None:
+    findings = [F("suggestion", "a.py", 1, confidence="high"), F("suggestion", "a.py", 2, confidence="high"),
+                _revised_down(line=3)]
+    posted, capped = NoisePolicy(max_findings=2).cap(findings)
+    assert findings[2] in posted
+    assert capped == [findings[1]]
 
 
 def test_pre_existing_omit_holds_back_even_bugs() -> None:

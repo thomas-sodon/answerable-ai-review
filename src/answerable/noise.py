@@ -17,7 +17,10 @@ claim, so each is checked or bounded here before it changes anything:
   and ``pre_existing = "omit"`` (:meth:`NoisePolicy.split`), and
   ``max_findings`` (:meth:`NoisePolicy.cap`).  ``min_confidence`` and
   ``ignore_categories`` never hold back a bug, and neither does the cap.
-  A finding without a confidence (verification off, or no verdict) is kept.
+  A finding is judged by the severity the gate judges it by
+  (:func:`~answerable.policy.gate_severity`), so a bug the verifier revised
+  down is still a bug here.  A finding without a confidence (verification
+  off, or no verdict) is kept.
 
 Everything here is pure: the review, the dry run and posting share it.
 """
@@ -29,6 +32,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from answerable.policy import gate_severity
 from answerable.settings import CATEGORIES, CONFIDENCES, PRE_EXISTING_POLICIES, SEVERITIES
 
 if TYPE_CHECKING:
@@ -86,8 +90,16 @@ def confidence_rank(confidence: object) -> int:
     return CONFIDENCES.index(confidence) + 1 if confidence in CONFIDENCES else 0
 
 
+def _severity(finding: object) -> object:
+    """The severity the filters and the cap judge *finding* by: the gate's
+    (:func:`~answerable.policy.gate_severity`, the higher of its severity and
+    the one the review first reported), else its own."""
+    severity = gate_severity(finding)
+    return severity if severity is not None else getattr(finding, "severity", None)
+
+
 def _is_bug(finding: object) -> bool:
-    return getattr(finding, "severity", None) == "bug"
+    return _severity(finding) == "bug"
 
 
 def _is_pre_existing(finding: object) -> bool:
@@ -125,7 +137,7 @@ class NoisePolicy:
 
     def reason(self, finding: object) -> str | None:
         """Why *finding* is not posted (one of :data:`SUPPRESS_REASONS`), or ``None``."""
-        severity = getattr(finding, "severity", None)
+        severity = _severity(finding)
         if severity_rank(severity) < severity_rank(self.min_severity):
             return "min-severity"
         if not _is_bug(finding):
@@ -184,7 +196,7 @@ class NoisePolicy:
 def _cap_key(finding: object) -> tuple[int, int, str, int]:
     line = getattr(finding, "line", 0)
     return (
-        -severity_rank(getattr(finding, "severity", None)),
+        -severity_rank(_severity(finding)),
         -confidence_rank(getattr(finding, "confidence", None)),
         str(getattr(finding, "file", "")),
         line if isinstance(line, int) and not isinstance(line, bool) else 0,
