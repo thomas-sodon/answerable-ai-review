@@ -1746,7 +1746,9 @@ class PRReviewer:
         """Whether resolved *thread* is shut because its finding was disputed.
 
         Either the reviewer accepted the dispute, or it didn't and someone who may
-        answer overruled it by resolving the thread.  A later "fixed", "tracked"
+        answer overruled it by resolving the thread.  If someone unresolved it
+        since, resolving it again takes the reviewer or someone who may answer
+        (:meth:`_resolver_counts`).  A later "fixed", "tracked"
         or "reopened" by someone who may answer ends that: a bug found again is
         then news.  The reviewer's reply has to follow a dispute by someone who
         may answer, and be by a bot or someone who may answer: a copy on a thread
@@ -1762,7 +1764,10 @@ class PRReviewer:
                 ):
                     continue
                 return self._dispute_in(replies[:idx]) is not None and (
-                    body.startswith(_DISPUTE_ACCEPTED_MARKER)
+                    (
+                        body.startswith(_DISPUTE_ACCEPTED_MARKER)
+                        and self._resolver_counts(thread, unread=False)
+                    )
                     or (
                         body.startswith(_DISPUTE_REJECTED_MARKER)
                         and self._can_answer(thread.resolved_by, unread=False)

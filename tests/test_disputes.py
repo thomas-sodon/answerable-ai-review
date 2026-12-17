@@ -421,3 +421,14 @@ def test_a_reviewer_whose_own_permission_is_unreadable_judges_once(verdict: dict
     host.get_permission.side_effect = permission
     _run(host, verdict)
     host.reply_to_review_comment.assert_not_called()
+
+
+@pytest.mark.parametrize(("by", "reopened"), [
+    ("reviewer[bot]", False), ("dev", False), ("stranger", True), ("evil[bot]", True),
+])
+def test_resolving_again_after_an_accepted_dispute_takes_someone_who_counts(by: str, reopened: bool) -> None:
+    """A maintainer may have unresolved the thread to overrule the reviewer."""
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED))
+    _resolve(node, by)
+    _, posted, _ = _run(_host(node), finding=BUG)
+    assert bool(posted.reopened) is reopened
