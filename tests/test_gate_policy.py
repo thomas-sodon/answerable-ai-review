@@ -608,6 +608,24 @@ class TestRepliesSeverity:
         host = _host([_thread(_root("nit"), _reply(), _reply(_DP, by=REVIEWER))])
         assert _counts(_audit(host, fail_on="bug")) == (1, 0, 0, 0)
 
+    @pytest.mark.parametrize("by", [OUTSIDER, PR_AUTHOR, MAINTAINER])
+    def test_someone_elses_resolved_reply_does_not_undo_the_defect_persisting(self, by: Actor) -> None:
+        # A reply that only starts like the reviewer's own may not lower the severity
+        # the reviewer's last word gave the thread.
+        spoof = _reply(_AUTO_RESOLVED_MARKER + " (not really)", by=by)
+        host = _host([_thread(_root("suggestion"), _reply(_DP, by=REVIEWER), spoof)])
+        audit = _audit(host, fail_on="bug", answer_authors="write-access")
+        assert _counts(audit) == (1, 0, 0, 0)
+
+    def test_a_reviewer_resolved_reply_after_its_defect_persists_counts(self) -> None:
+        # The reviewer's own later word stands: resolved as fixed, then unresolved by someone.
+        host = _host([_thread(_root("suggestion"), _reply(_DP, by=REVIEWER), _reply(_AR, by=REVIEWER))])
+        assert _counts(_audit(host, fail_on="bug")) == (0, 1, 0, 0)
+
+    def test_someone_elses_defect_persists_reply_only_makes_it_stricter(self) -> None:
+        host = _host([_thread(_root("nit"), _reply(_DP, by=OUTSIDER))])
+        assert _counts(_audit(host, fail_on="bug")) == (1, 0, 0, 0)
+
     def test_pre_existing_only_from_a_trusted_marker(self) -> None:
         pre = finding_marker("bug", pre_existing=True)
         trusted_pre = _host([_thread(_root("bug", marker=pre))])

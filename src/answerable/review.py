@@ -4686,15 +4686,20 @@ class PRReviewer:
         """``(severity, pre_existing)`` the gate judges an unanswered *thread* by.
 
         A thread whose last reviewer reply says the defect persists is a bug.
+        Only the reviewer's own replies, unedited, are its replies: a reply by
+        anyone else that starts like one may make the thread a bug (its last
+        such reply says the defect persists), never undo the reviewer's.
         Otherwise the root's finding marker, when the reviewer wrote the root
         and nobody else edited it (the higher of ``sev`` and ``was``); else
         that root's icon; else nothing is known (``None``), which blocks.
         """
-        last = ""
-        for body in thread.reply_bodies or []:
-            if isinstance(body, str) and body.startswith(_REVIEWER_REPLY_MARKERS):
+        last = mine = ""
+        for body, by in thread.replies():
+            if body.startswith(_REVIEWER_REPLY_MARKERS):
                 last = body
-        if last.startswith(_DEFECT_PERSISTS_MARKER):
+                if ctx.is_reviewer_item(by):
+                    mine = body
+        if mine.startswith(_DEFECT_PERSISTS_MARKER) or last.startswith(_DEFECT_PERSISTS_MARKER):
             return "bug", False
         marker = ctx.trusted_marker(thread.body or "", thread.root_by, FINDING_MARKER)
         if marker is not None:

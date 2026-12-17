@@ -1211,7 +1211,10 @@ error.
   reviewer's line at the same severity, file and line (it makes that one
   fail at every `fail_on` too). Such a line is answered only by a handle
   of its own fields, never by the `of-<hash>` it shows.
-  A thread whose last reviewer reply says the defect persists is a bug. A
+  A thread whose last reviewer reply says the defect persists is a bug.
+  Only replies the reviewer wrote, and nobody else edited, are its replies:
+  a reply by someone else that starts like one can make the thread a bug,
+  never undo the reviewer's *defect persists*. A
   finding whose severity can't be read that way fails at every `fail_on`.
   Findings that do not fail are listed in the [job summary](#job-summary)
   as *Unanswered, not blocking*.
