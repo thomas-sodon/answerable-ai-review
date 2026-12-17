@@ -83,7 +83,7 @@ def _says_tracked(body: str) -> bool:
     previous = ""
     for line in map(str.strip, body.splitlines()):
         match = _TRACKED_RE.match(line)
-        if match and (not previous or previous.endswith((".", "!", ":")) or match["item"]):
+        if match and (not previous or previous.endswith((".", "!")) or match["item"]):
             return True
         previous = line
     return False

@@ -2320,7 +2320,7 @@ def test_thread_has_issue_link(reply: str) -> None:
     "Fixed in abc1234. Remaining callers: tracked in #42.", "The bug in `load()` is tracked in #42",
     "Not tracked in #42", "The TODO says it is tracked in #42",
     "Fixed. The other callers are\ntracked in #42.", "This is not\ntracked in #42.",
-    "Fixed. The other callers are\n**tracked** in #42.", "This is not\n*tracked in #42*",
+    "Fixed. Remaining callers:\ntracked in #42.", "Fixed. The other callers are\n**tracked** in #42.", "This is not\n*tracked in #42*",
     # Questions
     "Tracked in #42?", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
     "Tracked in [#42](https://github.com/o/r/issues/42)?",
