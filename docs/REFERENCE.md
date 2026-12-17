@@ -900,7 +900,9 @@ session starts and the summary says so.
 GitHub refuses the diff of a pull request over 300 files or 20,000 lines (HTTP 406). The run then builds the diff
 from the list of changed files GitHub gives (`pulls/{n}/files`, up to 3,000 files). A file that list gives no patch
 for, one whose name can't be written into a diff, and the files past the list's end are *not reviewed*; the run
-fails for them only with `fail-on-incomplete: true`.
+fails for them only with `fail-on-incomplete: true`. A file the list names still counts as changed, under its old
+and new name, whether or not it was reviewed: the [sensitive paths](#sensitive-paths) warning and the notice that
+edits to a file read from the default branch apply after merge check every one.
 
 ## Skipping a review
 
@@ -1106,8 +1108,10 @@ and a trailing `/` matches everything below a directory. Matching ignores case.
 
 With `sensitive_paths_policy = "flag"` (the default), a run whose pull request changes sensitive files warns once
 and lists them in the job summary. Every file in the diff is checked, by the paths its header lines give (as in
-[Diff scope](#diff-scope)), so a binary, empty or mode-only change counts too. `off` turns the warning off. Either
-way, no suggestion is posted on a sensitive file.
+[Diff scope](#diff-scope)), so a binary, empty or mode-only change counts too. When GitHub refuses the diff, every
+file its list of changed files names is checked, the ones it gives no patch for too
+([What the review covered](#what-the-review-covered)). `off` turns the warning off. Either way, no suggestion is
+posted on a sensitive file.
 
 ### Logs
 
