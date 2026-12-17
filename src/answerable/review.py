@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import secrets
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,9 @@ from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
     _DEFECT_PERSISTS_MARKER,
     _DISAGREEMENT_MARKER,
+    _DISPUTE_ACCEPTED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
+    _REVIEWER_NOTE_MARKERS,
 )
 from answerable.prompt import (
     CODE_REVIEW_PROMPT,
@@ -95,6 +99,13 @@ _THREAD_TITLE_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 # omitted (oldest kept first, matching GitHub's chronological order).
 _DEDUPE_ITEM_CHARS = 2_000
 _DEDUPE_TOTAL_CHARS = 60_000
+
+# What the fix-check session may say of a thread; the last two only of one that
+# someone disputes.
+_FIX_VERDICTS = ("fixed", "present", "unsure", "dispute_right", "dispute_wrong")
+
+# Longest reply whose dispute the fix-check session judges: never a part of one.
+_DISPUTE_CHARS = 6_000
 
 # Most characters of the fix-check session's reason quoted in the reply posted
 # when a thread is resolved automatically.
@@ -731,6 +742,28 @@ def _read_reply(body: str) -> str:
     return near_miss
 
 
+def _states_dispute(body: str) -> bool:
+    """Whether *body*, which holds an answer, only disputes the finding: no line
+    says that it is fixed or tracked too."""
+    lines = _prose_lines(body)
+    disputes = [
+        _disputes(line, following) or (_tool_phrase(line) or "").startswith("Could not prove")
+        for line, following in zip(lines, [*lines[1:], ""], strict=False)
+    ]
+    return any(disputes) and not any(
+        _line_fixes(line) or _tracks(line) or (_tool_phrase(line) and not disputed)
+        for line, disputed in zip(lines, disputes, strict=True)
+    )
+
+
+def _states_change(body: str) -> bool:
+    """Whether a line of *body* says that the finding is fixed or tracked."""
+    return any(
+        _line_fixes(line) or _tracks(line) or (_tool_phrase(line) or "").startswith(("Fixed", "Tracked"))
+        for line in _prose_lines(body)
+    )
+
+
 # Printed under the overflow list.  These findings have no thread to reply on,
 # and nothing else on the PR says that an answer has a set form.  Outside the
 # sentinel pair, so it is not part of the block consumers parse.  It must never
@@ -1233,14 +1266,17 @@ class PersistingFinding:
 
 @dataclass
 class FixedThread:
-    """An open review thread the fix-check session found fixed in current code.
+    """An open review thread the fix-check session settled against current code.
 
-    Not resolved yet: :meth:`PRReviewer.post_review` re-checks it against the
-    threads as they are at posting time, resolves it, and replies why.
+    Its defect is fixed or, with *disputed*, the answer disputing it is right.
+    In :attr:`ReviewResult.rejected` that answer is wrong instead.  Nothing is
+    posted yet: :meth:`PRReviewer.post_review` re-checks it against the threads
+    as they are at posting time, resolves it unless rejected, and replies why.
     """
 
     thread: ReviewThread
     reason: str
+    disputed: bool = False
 
 
 @dataclass
@@ -1255,8 +1291,9 @@ class ReviewResult:
     ``duplicates`` holds findings the dedupe session matched to feedback
     already on the PR, which are never posted either; ``persisting`` holds
     bugs it matched to a resolved thread, which posting reopens instead;
-    ``fixed`` holds open threads the fix-check session found fixed, which
-    posting resolves; ``unusable`` names the passes after the review whose
+    ``fixed`` holds open threads the fix-check session found fixed or rightly
+    disputed, which posting resolves; ``rejected`` those whose dispute the code
+    contradicts, which posting replies on; ``unusable`` names the passes after the review whose
     answer was unusable twice, which fail the run once the findings are posted;
     ``unreviewed`` names the files the size limits left out or cut short.
     """
@@ -1271,6 +1308,7 @@ class ReviewResult:
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[PersistingFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
+    rejected: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
@@ -1301,7 +1339,8 @@ class PostReviewResult:
     filtered: list[ReviewFinding]   # Findings skipped (tracked by issues)
     skipped: list[ReviewFinding]    # Findings skipped (existing unresolved threads)
     disputed: list[ReviewFinding] = field(default_factory=list)  # Findings escalated to issues after a disputing reply
-    resolved: list[ReviewThread] = field(default_factory=list)  # Fixed threads resolved with a reply
+    resolved: list[ReviewThread] = field(default_factory=list)  # Fixed or rightly disputed threads resolved with a reply
+    rejected: list[ReviewThread] = field(default_factory=list)  # Threads whose dispute got a reply contradicting it
     unresolvable: list[ReviewThread] = field(default_factory=list)  # Fixed threads GitHub refused to resolve
 
 
@@ -1697,7 +1736,7 @@ class PRReviewer:
                 (thread.body or "", *thread.reply_bodies), (thread.author, *thread.reply_authors), strict=True,
             )
             if not _AI_FINDING_RE.match(body)
-            and not body.startswith((_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER))
+            and not body.startswith(_REVIEWER_NOTE_MARKERS)
         )
 
     def _should_reopen(self, finding: ReviewFinding, thread: ReviewThread) -> bool:
@@ -1706,14 +1745,51 @@ class PRReviewer:
         The thread must be resolved without an issue link (a linked issue
         already tracks it), and the finding must be a ``bug`` — nits and
         suggestions on a resolved thread are left alone.  An answer that still
-        counts (:meth:`_answer_stands`) keeps it shut too.
+        counts (:meth:`_answer_stands`) keeps it shut too, and so does a settled
+        dispute (:meth:`_dispute_settled`).
         """
         return (
             thread.is_resolved
             and finding.severity == "bug"
             and not self._thread_has_issue_link(thread)
             and not self._answer_stands(thread)
+            and not self._dispute_settled(thread)
         )
+
+    def _dispute_settled(self, thread: ReviewThread) -> bool:
+        """Whether resolved *thread* is shut because its finding was disputed.
+
+        Either the reviewer accepted the dispute, or it didn't and someone who may
+        answer overruled it by resolving the thread.  If someone unresolved it
+        since, resolving it again takes the reviewer or someone who may answer
+        (:meth:`_resolver_counts`).  A later "fixed", "tracked"
+        or "reopened" by someone who may answer ends that: a bug found again is
+        then news.  The reviewer's reply has to follow a dispute by someone who
+        may answer, and be by a bot or someone who may answer: a copy on a thread
+        made to look like a finding would hide the bug.
+        """
+        replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
+        own = self._reviewer_login(thread)
+        for idx, (body, author) in reversed(list(enumerate(replies))):
+            if body.startswith(_REVIEWER_NOTE_MARKERS):
+                if not (
+                    author == _REVIEWER_LOGIN or (author == own and own.endswith("[bot]"))
+                    or self._can_answer(author, unread=False)
+                ):
+                    continue
+                return self._dispute_in(replies[:idx]) is not None and (
+                    (
+                        body.startswith(_DISPUTE_ACCEPTED_MARKER)
+                        and self._resolver_counts(thread, unread=False)
+                    )
+                    or (
+                        body.startswith(_DISPUTE_REJECTED_MARKER)
+                        and self._can_answer(thread.resolved_by, unread=False)
+                    )
+                )
+            if (_read_reply(body) == REPLY_REOPENS or _states_change(body)) and self._can_answer(author, unread=True):
+                return False
+        return False
 
     def _answer_stands(self, thread: ReviewThread) -> bool:
         """Whether resolved *thread* was answered before someone who can't answer
@@ -2340,28 +2416,66 @@ class PRReviewer:
     # ------------------------------------------------------------------
 
     def _is_reviewer_note(self, body: str, author: str, *, unread: bool | None = None) -> bool:
-        """Whether *body* is the reviewer's "defect persists" or "resolved
-        automatically" reply.
+        """Whether *body* is one of the reviewer's own replies
+        (:data:`_REVIEWER_NOTE_MARKERS`).
 
         Anyone can copy one, so it has to be by a bot or someone who may answer
         (:meth:`_can_answer`, where *unread* is explained).
         """
-        return body.startswith((_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)) and (
+        return body.startswith(_REVIEWER_NOTE_MARKERS) and (
             author.endswith("[bot]") or self._can_answer(author, unread=unread)
         )
 
     def _last_reviewer_marker(self, thread: ReviewThread) -> str | None:
         """Return the marker opening the reviewer's latest reply on *thread*.
 
-        Only the reviewer's own "defect persists" and "resolved automatically"
-        replies count.  ``None`` when *thread* carries neither.
+        Only the reviewer's own replies (:data:`_REVIEWER_NOTE_MARKERS`) count, but
+        not "dispute not accepted": it leaves the thread as the one before it did.
+        ``None`` when *thread* carries none.
         """
         replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
         for body, author in reversed(replies):
-            if self._is_reviewer_note(body, author, unread=False):
-                persists = body.startswith(_DEFECT_PERSISTS_MARKER)
-                return _DEFECT_PERSISTS_MARKER if persists else _AUTO_RESOLVED_MARKER
+            if not body.startswith(_DISPUTE_REJECTED_MARKER) and self._is_reviewer_note(body, author, unread=False):
+                return next(m for m in _REVIEWER_NOTE_MARKERS if body.startswith(m))
         return None
+
+    def _standing_dispute(self, thread: ReviewThread) -> str | None:
+        """Return the reply that answers *thread* by disputing it
+        (:func:`_states_dispute`), or ``None``.
+
+        That is the newest reply that says something by someone who may answer, as
+        in :meth:`_unanswered_reason`, so a dispute is judged once: the reviewer's
+        own reply comes after it.  ``None`` too if it can't be read whether that
+        person may answer: an older dispute may not stand any more.
+        """
+        return self._dispute_in(list(zip(thread.reply_bodies, thread.reply_authors, strict=True)))
+
+    def _dispute_in(self, replies: list[tuple[str, str]]) -> str | None:
+        """:meth:`_standing_dispute` after *replies*, as ``(body, author)``."""
+        for body, author in reversed(replies):
+            if self._is_reviewer_note(body, author, unread=True):
+                return None
+            said = REPLY_NO_ANSWER if body.startswith(_REVIEWER_NOTE_MARKERS) else _read_reply(body)
+            if said in (REPLY_ANSWERS, REPLY_REOPENS) and self._can_answer(author, unread=True):
+                readable = self._can_answer(author, unread=False)
+                return body if readable and said == REPLY_ANSWERS and _states_dispute(body) else None
+        return None
+
+    def _dispute_to_judge(self, thread: ReviewThread) -> str | None:
+        """Return the dispute on open *thread* that the fix check is to judge, or ``None``.
+
+        Unlike :meth:`_is_fix_candidate`, also on a thread someone unresolved
+        after the reviewer had resolved it: the dispute is newer.  One too long to
+        show whole (:data:`_DISPUTE_CHARS`) stands unjudged.
+        """
+        if (
+            thread.is_resolved or not thread.thread_id
+            or not (_AI_FINDING_RE.match(thread.body or "") or self._last_reviewer_marker(thread))
+            or self._thread_has_issue_link(thread, unread=True)
+        ):
+            return None
+        dispute = self._standing_dispute(thread)
+        return dispute if dispute and len(dispute) <= _DISPUTE_CHARS else None
 
     def _is_fix_candidate(self, thread: ReviewThread) -> bool:
         """Return ``True`` if *thread* may be resolved once its defect is fixed.
@@ -2372,11 +2486,13 @@ class PRReviewer:
 
         * its root is one of the reviewer's findings (:data:`_AI_FINDING_RE`),
           and the reviewer has not already resolved it once — if its latest
-          reviewer reply is the "resolved automatically" one, someone
-          unresolved it since, and that decision stands; or
+          reviewer reply is the "resolved automatically" or "dispute accepted"
+          one, someone unresolved it since, and that decision stands; or
         * its root is someone else's, but the reviewer's latest reply on it is
           the "defect persists" one: the reviewer reopened it, so it may
           resolve it again once the defect is gone.
+
+        "Dispute not accepted" changes neither (:meth:`_last_reviewer_marker`).
         """
         if (
             thread.is_resolved or not thread.thread_id
@@ -2385,7 +2501,7 @@ class PRReviewer:
             return False
         last = self._last_reviewer_marker(thread)
         if _AI_FINDING_RE.match(thread.body or ""):
-            return last != _AUTO_RESOLVED_MARKER
+            return last not in (_AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER)
         return last == _DEFECT_PERSISTS_MARKER
 
     def _claimed_thread_ids(
@@ -2417,10 +2533,13 @@ class PRReviewer:
         return ids
 
     def _format_fix_candidates(
-        self, threads: list[ReviewThread],
+        self, threads: list[ReviewThread], disputes: dict[str, str] | None = None, key: str = "",
     ) -> tuple[str, list[ReviewThread]]:
         """Render *threads* for the fix-check prompt; return the text and those shown.
 
+        *disputes* maps thread IDs to the dispute to judge
+        (:meth:`_dispute_to_judge`), shown apart from the other replies under a
+        heading with *key*, which nobody who comments can know.
         Thread ``n`` in the text is ``shown[n]``.  Each thread is clipped to
         :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; threads past the budget are left out and
@@ -2433,8 +2552,11 @@ class PRReviewer:
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
             state = " (outdated)" if thread.is_outdated else ""
             parts = [thread.body or ""]
-            parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip())
+            dispute = (disputes or {}).get(thread.thread_id)
+            parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip() and r != dispute)
             text = self._clip("\n\n".join(p for p in parts if p.strip()), _DEDUPE_ITEM_CHARS)
+            if dispute:
+                text += f"\n\n#### Dispute of thread {len(shown)} [{key}]\n{dispute.strip()}"
             block = f"### Thread {len(shown)} — {where}{state}\n{text}"
             if total + len(block) > _DEDUPE_TOTAL_CHARS and shown:
                 logger.warning(
@@ -2453,8 +2575,7 @@ class PRReviewer:
         """Map thread id → ``(verdict, reason)`` from the fix-check JSON.
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
-        other than ``fixed``/``present``/``unsure`` are skipped; the first
-        verdict for an id wins.
+        not in :data:`_FIX_VERDICTS` are skipped; the first verdict for an id wins.
         """
         if isinstance(data, dict):
             items = data.get("verdicts") or []
@@ -2476,7 +2597,7 @@ class PRReviewer:
             except (TypeError, ValueError):
                 continue
             verdict = str(item.get("verdict") or "").strip().lower()
-            if verdict not in ("fixed", "present", "unsure"):
+            if verdict not in _FIX_VERDICTS:
                 continue
             verdicts.setdefault(idx, (verdict, str(item.get("reason") or "").strip()))
         return verdicts
@@ -2497,9 +2618,16 @@ class PRReviewer:
         accepts, except threads this run's findings match
         (:meth:`_claimed_thread_ids`): the reviewer just found those defects
         again.  It reads the current code with the same read-only tools and
-        answers ``fixed``, ``present`` or ``unsure`` per thread.  Threads
+        answers one of :data:`_FIX_VERDICTS` per thread.  Threads
         answered ``fixed`` with a reason go to ``result.fixed``, and
         :meth:`post_review` resolves them.
+
+        A thread answered by a dispute (:meth:`_standing_dispute`) also has that
+        judged, even if this run's findings match it: the review may have found
+        the defect again without knowing the reason.  It can't be called fixed
+        then.  ``dispute_right`` puts it in ``result.fixed`` too and
+        ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
+        dispute stand.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -2526,14 +2654,13 @@ class PRReviewer:
         claimed = self._claimed_thread_ids(
             result.findings, threads, result.duplicates, result.persisting,
         )
-        candidates = [
-            t for t in threads
-            if self._is_fix_candidate(t) and t.thread_id not in claimed
-        ]
+        disputes = {t.thread_id: d for t in threads if (d := self._dispute_to_judge(t)) is not None}
+        fixable = {t.thread_id for t in threads if t.thread_id not in claimed and self._is_fix_candidate(t)}
+        candidates = [t for t in threads if t.thread_id in fixable or t.thread_id in disputes]
         if not candidates:
             return
         if shards is None:
-            await self._check_fixed_candidates(result, info, truncated_diff, candidates)
+            await self._check_fixed_candidates(result, info, truncated_diff, candidates, disputes, fixable)
             return
 
         lines = [self._parse_diff_lines(shard_diff) for shard_diff, _ in shards]
@@ -2547,12 +2674,13 @@ class PRReviewer:
             routed[idx].append(thread)
         parts = [ReviewResult() for _ in shards]
         await asyncio.gather(*(
-            self._check_fixed_candidates(part, info, shard_diff, threads)
+            self._check_fixed_candidates(part, info, shard_diff, threads, disputes, fixable)
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
         ))
         for part in parts:
             result.fixed.extend(part.fixed)
+            result.rejected.extend(part.rejected)
             self._absorb(result, part)
 
     async def _check_fixed_candidates(
@@ -2561,17 +2689,22 @@ class PRReviewer:
         info: dict[str, str],
         truncated_diff: str,
         candidates: list[ReviewThread],
+        disputes: dict[str, str],
+        fixable: set[str],
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
-        See :meth:`_check_fixed`; fixed threads and usage go to *result*.
+        See :meth:`_check_fixed`; settled threads and usage go to *result*.
+        Those not in *fixable* are there for their dispute only.
         """
-        thread_text, shown = self._format_fix_candidates(candidates)
+        key = secrets.token_hex(4)
+        thread_text, shown = self._format_fix_candidates(candidates, disputes, key)
         prompt = FIX_CHECK_PROMPT.format(
             pr_title=info["title"],
             pr_body=info["body"] or "(no description)",
             diff=truncated_diff,
             threads=thread_text,
+            dispute_key=key,
         )
         try:
             verdicts = self._parse_fix_verdicts(await self._ask(prompt, "verdicts", result))
@@ -2590,7 +2723,8 @@ class PRReviewer:
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path
             title = _extract_thread_title(thread.body or "") or "(untitled)"
             verdict, reason = verdicts.get(idx, ("", ""))
-            if verdict != "fixed":
+            disputed = verdict.startswith("dispute_") and thread.thread_id in disputes
+            if not disputed and (verdict != "fixed" or thread.thread_id not in fixable):
                 logger.info(
                     "Fix check left '%s' in %s open (%s)%s",
                     title, where, verdict or "no verdict",
@@ -2599,12 +2733,13 @@ class PRReviewer:
                 continue
             if not reason:
                 logger.warning(
-                    "Fix check marked '%s' in %s fixed without a reason; "
-                    "leaving it open", title, where,
+                    "Fix check marked '%s' in %s %s without a reason; "
+                    "leaving it open", title, where, verdict,
                 )
                 continue
-            logger.info("Fix check found '%s' in %s fixed: %s", title, where, reason)
-            result.fixed.append(FixedThread(thread=thread, reason=reason))
+            logger.info("Fix check found '%s' in %s %s: %s", title, where, verdict, reason)
+            settled = result.rejected if verdict == "dispute_wrong" else result.fixed
+            settled.append(FixedThread(thread=thread, reason=reason, disputed=disputed))
 
     def _resolve_fixed_threads(
         self,
@@ -2619,8 +2754,8 @@ class PRReviewer:
         entry is looked up again by ID in the freshly fetched *threads* and
         skipped if it is gone, no longer :meth:`_is_fix_candidate` (resolved,
         issue-linked, or reopened after an earlier automatic resolve), matched
-        by one of *findings*, or has replies it did not have when it was
-        checked — someone may have said it is not fixed.
+        by one of *findings* (unless its dispute was found right), or has replies
+        it did not have when it was checked — someone may have said it is not fixed.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -2644,8 +2779,10 @@ class PRReviewer:
             if (
                 thread is None
                 or thread.thread_id in resolved_ids
-                or thread.thread_id in claimed
-                or not self._is_fix_candidate(thread)
+                or not (
+                    self._dispute_to_judge(thread) if entry.disputed
+                    else thread.thread_id not in claimed and self._is_fix_candidate(thread)
+                )
                 or thread.reply_bodies != entry.thread.reply_bodies
             ):
                 logger.info(
@@ -2661,9 +2798,10 @@ class PRReviewer:
                 )
                 unresolvable.append(thread)
                 continue
+            opening = _DISPUTE_ACCEPTED_MARKER if entry.disputed else f"{_AUTO_RESOLVED_MARKER} in the current PR"
             reply_body = (
-                f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread "
-                f"was resolved.\n\n{self._clip(entry.reason, _FIX_REASON_CHARS)}"
+                f"{opening}, so this thread was resolved.\n\n"
+                f"{self._clip(entry.reason, _FIX_REASON_CHARS)}"
             )
             try:
                 replied = self._host.reply_to_review_comment(
@@ -2692,10 +2830,60 @@ class PRReviewer:
             thread.reply_bodies.append(reply_body)
             thread.reply_authors.append(_REVIEWER_LOGIN)
             thread.is_resolved = True
+            thread.resolved_by = _REVIEWER_LOGIN
             logger.info("Resolved fixed thread for '%s' in %s", title, thread.path)
             resolved_ids.add(thread.thread_id)
             resolved.append(thread)
         return resolved, unresolvable
+
+    def _reject_disputes(
+        self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],
+    ) -> list[ReviewThread]:
+        """Reply on each *rejected* thread why the code contradicts its dispute,
+        after which that no longer counts as an answer (:meth:`_unanswered_reason`).
+
+        Each is looked up again in the freshly fetched *threads*, as in
+        :meth:`_resolve_fixed_threads`.  Returns the threads replied on; after a
+        failed reply the dispute stands until the next run.
+        """
+        by_id = {t.thread_id: t for t in threads}
+        done: list[ReviewThread] = []
+        for entry in rejected:
+            thread = by_id.get(entry.thread.thread_id)
+            title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
+            if (
+                thread is None
+                or not self._dispute_to_judge(thread)
+                or thread.reply_bodies != entry.thread.reply_bodies
+            ):
+                logger.info(
+                    "Not replying to the dispute of '%s' in %s — the thread changed since",
+                    title, entry.thread.path,
+                )
+                continue
+            reply_body = (
+                f"{_DISPUTE_REJECTED_MARKER}, so this thread needs another answer.\n\n"
+                f"{self._clip(entry.reason, _FIX_REASON_CHARS)}\n\n"
+                "If that is wrong, resolve the thread to overrule it, or start a new reply with "
+                "`disputed:` and say what it misses."
+            )
+            try:
+                replied = self._host.reply_to_review_comment(
+                    pr_number, thread.comment_id, reply_body,
+                ) is not False
+            except Exception:
+                logger.debug("Reply to a dispute raised", exc_info=True)
+                replied = False
+            if not replied:
+                logger.warning(
+                    "Could not reply to the dispute of '%s' in %s; it stands until the next run",
+                    title, thread.path,
+                )
+                continue
+            thread.reply_bodies.append(reply_body)
+            thread.reply_authors.append(_REVIEWER_LOGIN)
+            done.append(thread)
+        return done
 
     # ------------------------------------------------------------------
     # Adversarial verification (fresh session)
@@ -3076,8 +3264,12 @@ class PRReviewer:
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
         matches: dict[int, ReviewThread] | None = None,
+        judged: set[str] | None = None,
     ) -> tuple[list[ReviewFinding], list[ReviewFinding]]:
         """Escalate findings a thread reply previously disputed.
+
+        Not on the *judged* threads, whose dispute the fix check has settled: if
+        posting that failed, the next run retries it, which an issue would stop.
 
         For each finding whose matching thread ends with a "Could not prove"
         reply (:meth:`_thread_disputes_finding`) and has no existing issue link,
@@ -3112,6 +3304,7 @@ class PRReviewer:
                 thread is None
                 or thread.is_resolved
                 or thread.is_outdated
+                or thread.thread_id in (judged or ())
                 or not self._thread_disputes_finding(thread)
                 or self._thread_has_issue_link(thread)
             ):
@@ -3188,6 +3381,7 @@ class PRReviewer:
         persisting: list[PersistingFinding] | None = None,
         fixed: list[FixedThread] | None = None,
         unreviewed: Unreviewed | None = None,
+        rejected: list[FixedThread] | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -3204,8 +3398,10 @@ class PRReviewer:
         whose thread can't be reopened is posted as a new comment.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
-        check found fixed; each still eligible is resolved with a reply saying
-        why (:meth:`_resolve_fixed_threads`).
+        check found fixed or rightly disputed; each still eligible is resolved
+        with a reply saying why (:meth:`_resolve_fixed_threads`).  *rejected*
+        (from :attr:`ReviewResult.rejected`) are those whose dispute the code
+        contradicts; each gets a reply (:meth:`_reject_disputes`).
 
         *unreviewed* (from :attr:`ReviewResult.unreviewed`) is named in the
         review body if a review is posted; it never causes one.
@@ -3214,7 +3410,7 @@ class PRReviewer:
         flagged as persisting on a resolved thread, filtered (tracked by
         issues), skipped (existing threads), and resolved as fixed.
         """
-        if not findings and not persisting and not fixed:
+        if not findings and not persisting and not fixed and not rejected:
             # Nothing to post, so a failed thread read must not fail the run.
             logger.info("No findings to post")
             return PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
@@ -3242,6 +3438,7 @@ class PRReviewer:
         resolved, unresolvable = self._resolve_fixed_threads(
             pr_number, fixed or [], threads, findings,
         )
+        contradicted = self._reject_disputes(pr_number, rejected or [], threads)
 
         # Escalate findings a thread reply previously disputed BEFORE filtering
         # by issue tracking.  If a finding's matching thread already has a
@@ -3252,6 +3449,7 @@ class PRReviewer:
         # thread (reusing the existing issue) before the filter removes it.
         findings, disputed = self._handle_disagreements(
             pr_number, findings, threads=threads, matches=matches,
+            judged={e.thread.thread_id for e in [*(fixed or []), *(rejected or [])] if e.disputed},
         )
 
         # Filter out remaining findings already tracked by open GitHub issues.
@@ -3272,7 +3470,7 @@ class PRReviewer:
             return PostReviewResult(
                 posted=[], reopened=[], filtered=filtered, skipped=persist_skip,
                 disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable,
+                unresolvable=unresolvable, rejected=contradicted,
             )
 
         # Categorize remaining findings by review thread state
@@ -3305,7 +3503,7 @@ class PRReviewer:
                 posted=[], reopened=reopened_findings,
                 filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable,
+                unresolvable=unresolvable, rejected=contradicted,
             )
 
         payload = self._build_review_payload(
@@ -3323,7 +3521,7 @@ class PRReviewer:
             posted=new_findings, reopened=reopened_findings,
             filtered=filtered, skipped=skip,
             disputed=disputed, resolved=resolved,
-            unresolvable=unresolvable,
+            unresolvable=unresolvable, rejected=contradicted,
         )
 
     def _recheck_persisting(
@@ -3419,19 +3617,23 @@ class PRReviewer:
         resolver as a User even when it is a bot, but keeps the suffix
         ("github-actions[bot]").
         """
-        if thread.resolved_by.endswith("[bot]"):
-            if _AI_FINDING_RE.match(thread.body or ""):
-                own = thread.author
-            else:
-                own = next((
-                    author for body, author in zip(
-                        [thread.body or "", *thread.reply_bodies],
-                        [thread.author, *thread.reply_authors], strict=True,
-                    ) if body.startswith(_DEFECT_PERSISTS_MARKER) and author.endswith("[bot]")
-                ), "")
-            if thread.resolved_by == own:
-                return True
+        if thread.resolved_by == _REVIEWER_LOGIN:  # in this run
+            return True
+        if thread.resolved_by.endswith("[bot]") and thread.resolved_by == self._reviewer_login(thread):
+            return True
         return self._can_answer(thread.resolved_by, unread=unread)
+
+    @staticmethod
+    def _reviewer_login(thread: ReviewThread) -> str:
+        """The reviewer's login as *thread* tells it (:meth:`_resolver_counts`), or ``""``."""
+        if _AI_FINDING_RE.match(thread.body or ""):
+            return thread.author
+        return next((
+            author for body, author in zip(
+                [thread.body or "", *thread.reply_bodies],
+                [thread.author, *thread.reply_authors], strict=True,
+            ) if body.startswith(_DEFECT_PERSISTS_MARKER) and author.endswith("[bot]")
+        ), "")
 
     def _is_audited(self, thread: ReviewThread) -> bool:
         """Whether *thread* is the reviewer's to audit.
@@ -3456,10 +3658,8 @@ class PRReviewer:
 
         Resolving it does, by the reviewer or someone who may answer
         (:meth:`_resolver_counts`).  Otherwise the newest reply that says something
-        decides: an answer (:func:`_read_reply`), "reopened", or the reviewer's
-        own "defect persists" or "resolved automatically" reply
-        (:data:`_DEFECT_PERSISTS_MARKER`, :data:`_AUTO_RESOLVED_MARKER`), after
-        which the thread needs an answer again.  Anything else is skipped, so a
+        decides: an answer (:func:`_read_reply`), "reopened", or one of the
+        reviewer's own replies (:data:`_REVIEWER_NOTE_MARKERS`), after which the thread needs an answer again.  Anything else is skipped, so a
         "thanks" doesn't undo an answer.  A reply by someone who may not answer
         is skipped too, whatever it says.
         """
@@ -3481,11 +3681,16 @@ class PRReviewer:
         for body, author in reversed(replies):
             who = f"@{author or 'ghost'}"  # GitHub's name for a deleted account
             if self._is_reviewer_note(body, author):
+                if body.startswith(_DISPUTE_REJECTED_MARKER):
+                    return why or vague or (
+                        "The reviewer checked the dispute and the code contradicts it; its reply says "
+                        "how. Resolve the thread to overrule it, or answer again."
+                    )
                 return why or vague or (
                     "The reviewer found it again, or resolved it and someone "
                     "unresolved it, after the last answer."
                 )
-            if body.startswith((_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)):
+            if body.startswith(_REVIEWER_NOTE_MARKERS):
                 continue  # a copy of one
             said = _read_reply(body)
             if said in (REPLY_ANSWERS, REPLY_REOPENS):

@@ -55,6 +55,7 @@ class FakeResult:
     duplicates: list[object] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
     fixed: list[object] = field(default_factory=list)
+    rejected: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
 

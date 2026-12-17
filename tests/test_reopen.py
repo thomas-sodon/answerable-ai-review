@@ -518,6 +518,7 @@ class _Result:
         self.duplicates: list[object] = []
         self.persisting = persisting
         self.fixed: list[object] = []
+        self.rejected: list[object] = []
         self.unusable: list[str] = []
         self.unreviewed = Unreviewed()
 
