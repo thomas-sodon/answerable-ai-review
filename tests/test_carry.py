@@ -500,9 +500,10 @@ class TestCli:
         _, _, reviewer = _main(tmp_path, "--dry-run")
         assert reviewer.carry_forward is False
 
-    def test_pull_request_target_counts(self, tmp_path: Path) -> None:
-        _, _, reviewer = _main(tmp_path, env={"GITHUB_EVENT_NAME": "pull_request_target"})
-        assert reviewer.carry_forward is True
+    @pytest.mark.parametrize("event", ["pull_request_target", "issue_comment", ""])
+    def test_only_a_pull_request_event_counts(self, tmp_path: Path, event: str) -> None:
+        _, _, reviewer = _main(tmp_path, env={"GITHUB_EVENT_NAME": event})
+        assert reviewer.carry_forward is False
 
     def test_a_carried_verdict_posts_nothing_and_passes(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],

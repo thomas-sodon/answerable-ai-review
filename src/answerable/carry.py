@@ -38,8 +38,8 @@ from answerable.github import ReviewRecord
 from answerable.markers import REVIEW_MARKER, UNKNOWN_VALUE, parse_marker
 from answerable.trust import Tampering, TrustContext
 
-# Events whose review runs may carry a verdict forward.
-CARRY_EVENTS = frozenset({"pull_request", "pull_request_target"})
+# Events whose review runs may carry a verdict forward: only ``pull_request``.
+CARRY_EVENTS = frozenset({"pull_request"})
 
 
 @dataclass(frozen=True)

@@ -1121,10 +1121,11 @@ passes with result `carried-forward`, and the run record's
 `carried_forward_from` names the review. This happens only when all of these
 hold, and otherwise the diff is reviewed as usual:
 
-- The run is a review (never a dry run) on a `pull_request` or
-  `pull_request_target` event, at its first attempt (`GITHUB_RUN_ATTEMPT` is
-  `1`: a re-run, such as [`/answerable review`](#comment-commands) makes,
-  always reviews afresh), `full-review` is off, and `marker-key` is set.
+- The run is a review (never a dry run) on a `pull_request` event (no other
+  event, `pull_request_target` included), at its first attempt
+  (`GITHUB_RUN_ATTEMPT` is `1`: a re-run, such as
+  [`/answerable review`](#comment-commands) makes, always reviews afresh),
+  `full-review` is off, and `marker-key` is set.
 - The reviewer identity is known, and nothing was done to its reviews and
   comments ([Tampering](#tampering)), which could be checked.
 - The latest review the reviewer posted with a review marker is trusted:
