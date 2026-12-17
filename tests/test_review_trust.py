@@ -7,6 +7,7 @@ reply, issue or comment first.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -579,8 +580,17 @@ class TestTrackedIssues:
         pytest.param(issue_record(7, TITLE, "a.py", by=written(OUTSIDER)), False, id="no-push"),
         pytest.param(issue_record(7, TITLE, "a.py", by=written(REVIEWER)), False, id="reviewer-unlabelled"),
         pytest.param(
-            issue_record(7, TITLE, "a.py", by=written(REVIEWER), labels=("ai-review",)), True,
+            issue_record(
+                7, f"AI Review: {TITLE}", "## Review Finding (PR #1)\n\n- **File:** `a.py`\n- **Line:** 2\n",
+                by=written(REVIEWER), labels=("ai-review",),
+            ), True,
             id="reviewer-escalation",
+        ),
+        # The reviewer's issues track only the finding they were filed for,
+        # by their File line and title, never by keywords.
+        pytest.param(
+            issue_record(7, TITLE, "a.py", by=written(REVIEWER), labels=("ai-review",)), False,
+            id="reviewer-free-text",
         ),
         pytest.param(
             issue_record(7, TITLE, "a.py", by=written(MAINTAINER, edited_by=PR_AUTHOR)), False,
@@ -663,6 +673,112 @@ class TestTrackedIssues:
             description="d", fix_plan="f",
         )
         assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+
+    ESCALATED = ReviewFinding(
+        file="src/core.py", line=10, severity="bug", title="Missing null check on user lookup",
+        description=(
+            "get_user returns None when the id is unknown, and the caller dereferences "
+            "the result without checking it."
+        ),
+        fix_plan="Check for None before use.",
+    )
+
+    @pytest.mark.parametrize("title", [
+        "Unknown id raises KeyError in get_user",
+        "Crash when result is None",
+        "Race condition when caller retries",
+        "SQL injection without escaping in get_user query",
+        "Off-by-one in pagination before use",  # the fix plan's words
+    ])
+    def test_an_escalation_issue_tracks_no_finding_by_its_description_or_fix_plan(self, title: str) -> None:
+        """The description and fix plan are the model's words about one
+        defect: another bug in the file that shares two of them is another
+        defect, on any pull request."""
+        host = _host(issues=[self._escalation(self.ESCALATED)])
+        bug = ReviewFinding(
+            file="src/core.py", line=40, severity="bug", title=title, description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
+
+    def test_a_nits_escalation_issue_tracks_no_bug_by_its_description(self) -> None:
+        nit = ReviewFinding(
+            file="src/core.py", line=10, severity="nit", title="Rename variable cfg",
+            description="The variable cfg holds the parsed configuration; rename it to config.",
+            fix_plan="Rename it.",
+        )
+        host = _host(issues=[self._escalation(nit)])
+        bug = ReviewFinding(
+            file="src/core.py", line=40, severity="bug", title="Parsed configuration is never validated",
+            description="config values reach the loader unchecked", fix_plan="validate them",
+        )
+        assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
+
+    @pytest.mark.parametrize("title", [
+        "Missing null check on user lookup",
+        "Missing null check on the user lookup",
+        "No null check on user lookup",
+    ])
+    def test_an_escalation_issue_tracks_its_own_finding_by_title(self, title: str) -> None:
+        host = _host(issues=[self._escalation(self.ESCALATED)])
+        again = dataclasses.replace(self.ESCALATED, line=12, title=title)
+        assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+
+    @pytest.mark.parametrize("path", ["src/we`ird.py", "src/<!--x-->.py", "docs/a b.md"])
+    def test_an_escalation_issue_tracks_its_own_finding_whatever_its_path(self, path: str) -> None:
+        escalated = dataclasses.replace(self.ESCALATED, file=path)
+        host = _host(issues=[self._escalation(escalated)])
+        assert _reviewer(host)._filter_tracked_findings([escalated], 9) == []
+
+    def test_an_escalation_issue_tracks_only_the_file_its_file_line_names(self) -> None:
+        # Another file the description names is not the finding's.
+        escalated = dataclasses.replace(
+            self.ESCALATED, description="src/db.py returns None for an unknown id",
+        )
+        host = _host(issues=[self._escalation(escalated)])
+        elsewhere = dataclasses.replace(self.ESCALATED, file="src/db.py")
+        assert _reviewer(host)._filter_tracked_findings([elsewhere], 9) == [elsewhere]
+
+    def test_a_maintainers_issue_still_tracks_by_keywords(self) -> None:
+        issue = issue_record(
+            7, "get_user crashes", "In src/core.py an unknown id raises KeyError in get_user.",
+        )
+        host = _host(issues=[issue])
+        bug = ReviewFinding(
+            file="src/core.py", line=40, severity="bug", title="Unknown id raises KeyError in get_user",
+            description="d", fix_plan="f",
+        )
+        assert _reviewer(host)._filter_tracked_findings([bug], 9) == []
+
+    def test_an_escalation_on_one_pull_request_hides_no_other_bug_on_another(self) -> None:
+        """End to end: a dispute on PR #5 escalates its bug; PR #9's
+        unrelated bug in the same file is posted, and fails the review."""
+        created: list[Any] = []
+
+        def create_issue(title: str, body: str, labels: tuple[str, ...] = ()) -> int:
+            created.append(issue_record(77, title, body, by=written(REVIEWER), labels=tuple(labels)))
+            return 77
+
+        root = comment_node(
+            PRReviewer._format_finding_body(self.ESCALATED), by=REVIEWER, databaseId=11,
+            path="src/core.py", line=10,
+        )
+        dispute = comment_node("Could not prove this defect", by=PR_AUTHOR, databaseId=12)
+        first = _host([_node(root, dispute)])
+        first.create_issue.side_effect = create_issue
+        first.list_open_issues.side_effect = lambda: list(created)
+        escalated = _reviewer(first).post_review(5, [self.ESCALATED], "s", diff=None)
+        assert escalated.disputed == [self.ESCALATED] and len(created) == 1
+
+        second = _host(issues=created)
+        bug = ReviewFinding(
+            file="src/core.py", line=40, severity="bug", title="Unknown id raises KeyError in get_user",
+            description="the dict lookup has no default", fix_plan="use get",
+        )
+        posted = _reviewer(second).post_review(9, [bug], "s", diff=None)
+        assert posted.posted == [bug] and posted.filtered == []
+        second.post_pr_review.assert_called_once()
+        # Found again on PR #5, its own finding is still tracked there.
+        assert _reviewer(_host(issues=created))._filter_tracked_findings([self.ESCALATED], 5) == []
 
 
 # -- Dedupe: the pull request's author's items are context only ---------------------

@@ -1253,15 +1253,21 @@ Nor does it when either identity can't be read.
   opened it with the `ai-review` label (an escalation), or a person with push
   access who is not the pull request's author opened it. Nobody else may have
   edited it, and whoever gave it its current title must be one of those too.
-  Within those issues a finding is matched by keywords, as before: the issue
-  names the finding's file and holds two words of its title. Words of the
-  file's own path don't count, and neither do the words Answerable writes
-  into an escalation issue (the `AI Review:` title prefix, the heading, the
-  *File*, *Line* and *Severity* lines, the *Description* and *Fix plan*
-  labels, the suggested code and the closing line), so one finding's
-  escalation issue doesn't track other findings in its file. The 1,000 newest
-  open issues are read, and a run asks about the push access of at most 20
-  issue authors.
+  An escalation tracks only the finding it was filed for, on any pull
+  request: its *File* line names exactly the finding's file, and its title
+  after the `AI Review:` prefix is the finding's title, matched as the
+  title matcher matches a thread's (the same words, or most of them, and
+  not many more). Its description and fix plan are never matched: they are
+  the model's words about that one defect, and another bug in the file
+  often shares two of them. A finding found again with a title that no
+  longer matches is posted. An issue a person opened is matched by keywords, as
+  before: the issue names the finding's file and holds two words of its
+  title. Words of the file's own path don't count, and neither do the words
+  Answerable writes into an escalation issue (the `AI Review:` title prefix,
+  the heading, the *File*, *Line* and *Severity* lines, the *Description*
+  and *Fix plan* labels, the suggested code and the closing line), should
+  the person have copied one. The 1,000 newest open issues are read, and a
+  run asks about the push access of at most 20 issue authors.
 - **Issue link on a thread.** Only a reply links a thread to an issue, never
   the root the model wrote, and only an explicit reference: `#123` right after
   *tracked*, *tracking*, *issue*, *see*, *in* or *fixed by*, or the URL of an

@@ -8,8 +8,10 @@ opened by the reviewer identity as an escalation (label
 :data:`~answerable.trust.ESCALATION_LABEL`), or by a person with push access
 to the repository who is not the pull request's author.  Nobody else may
 have edited its text, and whoever set its current title must be one of
-those too.  Which finding an eligible issue tracks is still decided by
-keywords (:meth:`answerable.review.PRReviewer._find_matching_issue`).
+those too.  Which finding a person's issue tracks is still decided by
+keywords (:meth:`answerable.review.PRReviewer._issue_matches`); an
+escalation tracks only the finding it was filed for: its file line and its
+title (:meth:`answerable.review.PRReviewer._escalation_matches`).
 
 A review thread is linked to an issue (:func:`links_issue`) by a reply that
 names it explicitly: ``#123`` right after *tracked*, *tracking*, *issue*,
@@ -116,6 +118,11 @@ class IssueTracker:
         if self.ctx.is_reviewer(author):
             return ESCALATION_LABEL in issue.labels
         return self._may_open(author)
+
+    def opened_by_reviewer(self, issue: IssueRecord) -> bool:
+        """Whether the reviewer identity opened *issue*: an escalation, if
+        :meth:`may_track` accepts it."""
+        return self.ctx.is_reviewer(issue.by.author)
 
     def find(self, matches: Callable[[IssueRecord], bool]) -> IssueRecord | None:
         """The first issue that *matches* and :meth:`may_track`, or ``None``."""

@@ -278,8 +278,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   never resolved, and when the session is unsure the thread stays open. Turn
   it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** drops findings already tracked by an issue that a
-  maintainer or Answerable opened, or matching one of Answerable's own open
-  review threads. It replies on and unresolves its own resolved thread whose
+  maintainer opened, or by the issue Answerable opened for that finding, or
+  matching one of Answerable's own open review threads. It replies on and unresolves its own resolved thread whose
   bug is still there, says the same on its own outdated thread, and
   escalates disputed findings to a GitHub issue instead of re-posting them.
   A bug that matches anyone else's thread is posted as a new finding: that

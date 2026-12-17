@@ -1040,6 +1040,10 @@ _ESCALATION_TEMPLATE_RE = re.compile(
     r"|^\*Escalated by Answerable: [^\n]*\*[ \t]*$",
     re.MULTILINE,
 )
+# The File line of that issue's body, the first line of its kind there: the
+# path as one code span (:func:`~answerable.sanitize.code_span`), or in single
+# backticks as v0.2.0 wrote it.
+_ESCALATION_FILE_RE = re.compile(r"^- \*\*File:\*\* (.*?)[ \t\r]*$", re.MULTILINE)
 # Python-built markers a posted body may carry.
 _POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
 # Checkouts the fix check may judge threads against ("unchecked": none given).
@@ -1861,12 +1865,14 @@ class PRReviewer:
     def _issue_matches(finding: ReviewFinding, issue: object) -> bool:
         """Whether *issue*'s text names *finding*'s file and two of its title's keywords.
 
+        The rule for an issue a person opened; an issue the reviewer opened
+        tracks only the finding it was filed for (:meth:`_escalation_matches`).
         The keywords are the title's words that are not also words of the
         file's path: the file is matched on its own, and an issue about it
         names its path.  They are looked for in the issue's text without
-        Answerable's own words (:meth:`_issue_keyword_text`), so the
-        escalation issue of one finding does not track every finding in its
-        file whose title shares two of those words.
+        Answerable's own words (:meth:`_issue_keyword_text`), so a person's
+        copy of an escalation issue does not track every finding in its file
+        whose title shares two of those words.
         """
         finding_keywords = (
             PRReviewer._extract_keywords(finding.title) - PRReviewer._extract_keywords(finding.file)
@@ -1882,6 +1888,25 @@ class PRReviewer:
             return False
         keywords = PRReviewer._extract_keywords(PRReviewer._issue_keyword_text(issue))
         return len(finding_keywords & keywords) >= 2
+
+    @staticmethod
+    def _escalation_matches(finding: ReviewFinding, issue: IssueRecord) -> bool:
+        """Whether *issue*, one the reviewer opened, was filed for *finding*.
+
+        Its File line (:data:`_ESCALATION_FILE_RE`) names exactly the
+        finding's file, as :meth:`_create_issue_for_disputed_finding` writes
+        it or as v0.2.0 did, and its title past the ``AI Review:`` prefix is
+        the finding's by the title matcher's rules (:func:`_same_title`).
+        The rest of its text is the model's words about that one defect: an
+        issue that tracked every finding in its file sharing two of them
+        would keep unrelated bugs from being posted, on any pull request.
+        """
+        if not finding.file or not isinstance(issue.body, str) or not isinstance(issue.title, str):
+            return False
+        line = _ESCALATION_FILE_RE.search(issue.body)
+        if line is None or line.group(1) not in (code_span(finding.file), f"`{finding.file}`"):
+            return False
+        return _same_title(finding.title, _ESCALATION_TITLE_RE.sub("", issue.title))
 
     @staticmethod
     def _find_matching_issue(
@@ -1941,10 +1966,18 @@ class PRReviewer:
     def _tracking_issue(
         self, finding: ReviewFinding, tracker: IssueTracker | None,
     ) -> IssueRecord | None:
-        """The open issue that tracks *finding*, or ``None``."""
+        """The open issue that tracks *finding*, or ``None``.
+
+        An issue the reviewer opened, an escalation, tracks only the finding
+        it was filed for (:meth:`_escalation_matches`); one a person opened is
+        matched by keywords (:meth:`_issue_matches`).
+        """
         if tracker is None:
             return None
-        return tracker.find(lambda issue: self._issue_matches(finding, issue))
+        return tracker.find(lambda issue: (
+            self._escalation_matches(finding, issue) if tracker.opened_by_reviewer(issue)
+            else self._issue_matches(finding, issue)
+        ))
 
     def _filter_tracked_findings(
         self,
