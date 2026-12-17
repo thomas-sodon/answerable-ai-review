@@ -1340,9 +1340,11 @@ honest:
   nobody else; a thread of theirs, or a reply on one, must be at the
   finding's place. Or a thread at its place that such a person's reply
   links to an issue.
-- **An issue.** One this run found tracking the finding (as above), or
-  filed for it when it escalated the finding; or a thread at the finding's
-  place that the reviewer's own *Tracked in #N* reply links.
+- **An issue.** An open issue that tracks the finding (as above; the audit
+  reads them for a finding nothing else holds, as the issue filter would
+  have had the finding reached it), or one this run filed for it when it
+  escalated the finding; or a thread at the finding's place that the
+  reviewer's own *Tracked in #N* reply links.
 - **What the rules above promise besides.** A nit or suggestion found again
   on the reviewer's own outdated open thread, or on its own resolved
   thread a person resolved, is not posted again when the thread's root

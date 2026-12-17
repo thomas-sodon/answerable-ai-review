@@ -182,6 +182,8 @@ _TITLE_OVERLAP_GUARD = 2
 # titles.  Anything further is left to the dedupe session, which sees both
 # places.
 _THREAD_LINE_WINDOW = 5
+# Not read yet (the hold audit reads the open issues only when it needs them).
+_UNREAD = object()
 
 
 def _normalize_title(title: str) -> frozenset[str]:
@@ -3496,8 +3498,10 @@ class PRReviewer:
         verdict.  Each is checked once, from GitHub's data and Answerable's
         own records only: the threads (*threads*, read here when ``None``),
         the reviewer's own review bodies (read only when a nit or
-        suggestion needs them), the issues this run matched or filed, and
-        who wrote the item the dedupe session matched it to.  *reopening*
+        suggestion needs them), the issues this run matched or filed, the
+        open issues that track it (:meth:`_tracking_issue`, read only for a
+        finding nothing else holds), and who wrote the item the dedupe
+        session matched it to.  *reopening*
         names the threads this run replies on that the defect persists;
         with *escalating* (a dry run, which escalates nothing) a thread that
         would escalate the finding to an issue holds it.
@@ -3523,6 +3527,7 @@ class PRReviewer:
         held_open = frozenset(reopening)
         reviews: list[ReviewRecord] | None = None
         read_reviews = False
+        tracker: IssueTracker | object | None = _UNREAD
         audited: list[AuditedFinding] = []
         seen: set[int] = set()
         for entry in entries:
@@ -3543,6 +3548,14 @@ class PRReviewer:
                 entry, ctx, threads, by_id, reviews, held_open, escalating=escalating,
             )
             if reason is None:
+                continue
+            # An open issue that tracks it holds it too (part (c)), as the
+            # issue filter would have, had the finding reached it.
+            if tracker is _UNREAD:
+                tracker = self._issue_tracker(pr_number)
+            issue = self._tracking_issue(finding, tracker) if isinstance(tracker, IssueTracker) else None
+            if issue is not None:
+                self._hold_issue(finding, issue.number)
                 continue
             logger.info(
                 "Hold audit: %s %s '%s' in %s:%d (held back as %s) — %s",

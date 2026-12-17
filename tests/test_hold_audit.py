@@ -367,6 +367,16 @@ class TestTrackedAndEscalated:
         result = _post(host, [bug])
         assert result.posted == [bug] and result.filtered == []
 
+    def test_a_restored_finding_an_open_issue_tracks_stays_held(self) -> None:
+        host = _host([_node()])
+        host.list_open_issues.side_effect = None
+        host.list_open_issues.return_value = [issue_record(
+            5, "Leaked file handle in app/b.py", "app/b.py leaked handle on close", by=written(MAINTAINER),
+        )]
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [] and result.audited == []
+
     def test_a_finding_that_does_not_block_is_not_audited(self) -> None:
         host = _host([])
         reviewer = _reviewer(host, Settings().replace(fail_on="bug"))
