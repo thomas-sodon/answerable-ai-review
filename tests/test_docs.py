@@ -333,3 +333,20 @@ class TestSettingsFileExample:
         assert copied.instructions is not None and without.instructions is not None
         assert copied.instructions.path == without.instructions.path == ".github/answerable/REVIEW.md"
         assert (copied.asked, copied.unused) == (without.asked, without.unused)
+
+
+class TestWhatHoldsAFindingBackDocs:
+    """What may keep a finding from being posted (PRReviewer._holds_finding),
+    never said more broadly than the code does."""
+
+    @pytest.mark.parametrize("claim", [
+        # A bug that repeats a summary, a comment or someone else's open thread is posted.
+        "and drops any finding that repeats one",
+        # Answerable's Additional findings lines and push-access people's feedback hold too.
+        "Only Answerable's own threads, an issue Answerable or a person with push access opened",
+        # A blocking nit that repeats someone else's resolved thread is posted.
+        "Nits and suggestions that repeat a resolved thread are plain duplicates",
+    ])
+    def test_no_doc_says(self, claim: str) -> None:
+        for name, text in DOCS.items():
+            assert claim not in " ".join(text.split()), name

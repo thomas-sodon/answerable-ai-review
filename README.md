@@ -71,9 +71,12 @@ Every run also does these, with no setting:
   it fails only with `fail-on-incomplete: true`.
 - It writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs).
-- Only Answerable's own threads, an issue Answerable or a person with push
-  access opened, and a reply by one of them that names an issue can keep a
-  finding from being posted. Nothing the PR's author wrote can.
+- Nothing the PR's author wrote can keep a finding from being posted.
+  Answerable's own threads and *Additional findings* lines, issues
+  Answerable or a person with push access opened, a reply by one of them
+  that names an issue, and feedback by a person with push access can (fewer
+  of them a bug, and anyone else's feedback a finding that doesn't fail the
+  check); see the [Security model](#security-model).
 - `mode: replies` also fails while another open pull request at the same head
   commit has a blocking unanswered finding.
 
@@ -257,12 +260,18 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **Dedupe against existing feedback:** another fresh session compares the
   surviving findings with everything already on the PR — inline threads, review
   summaries and conversation comments, whether from people, other bots or
-  agents, or earlier Answerable runs, resolved or not — and drops any finding
-  that repeats one. What the PR's author wrote is context only and never
-  makes a finding a duplicate. A bug that repeats a *resolved* thread is still broken, so
-  instead of being dropped it reopens that thread when the thread is
-  Answerable's own, and is posted otherwise (see below). When unsure, it
-  keeps the finding. Turn it off with `dedupe-findings: false`.
+  agents, or earlier Answerable runs, resolved or not — and drops a finding
+  that repeats feedback that may hold it back: a bug, only Answerable's own
+  finding threads or a thread linked to an issue; a finding that fails the
+  check, also Answerable's own *Additional findings* lines that fail it and
+  feedback by a person with push access; a finding that doesn't, any
+  feedback. Other repeats are posted (see
+  [Dedupe](docs/REFERENCE.md#dedupe-against-existing-feedback)). What the
+  PR's author wrote is context only and never makes a finding a duplicate.
+  A bug that repeats a *resolved* thread is still broken, so instead of
+  being dropped it reopens that thread when the thread is Answerable's own,
+  and is posted otherwise (see below). When unsure, it keeps the finding.
+  Turn it off with `dedupe-findings: false`.
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
   replying with the evidence. A thread that a finding from this run matches is
