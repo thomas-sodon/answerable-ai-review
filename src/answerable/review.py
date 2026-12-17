@@ -1752,6 +1752,9 @@ class PRReviewer:
         # The issue this run found tracking a finding, or filed for it, by
         # the finding's id (_hold_issue), for the hold audit.
         self._issue_holds: dict[int, tuple[ReviewFinding, int]] = {}
+        # The findings the last hold audit left to an issue alone, by id
+        # (_left_to_issue): no thread or review body held them.
+        self._issue_only: dict[int, ReviewFinding] = {}
         self._said_unsigned = False
         # Whether review() may carry the last review's verdict forward
         # (answerable.carry); the caller decides from the event and settings.
@@ -3454,6 +3457,12 @@ class PRReviewer:
         """Record that issue *number* tracks *finding*, for the hold audit."""
         self._issue_holds[id(finding)] = (finding, number)
 
+    def _left_to_issue(self, finding: ReviewFinding) -> bool:
+        """Whether the last hold audit held *finding* back by an issue alone
+        (:meth:`_audit_holds`): no thread or review body held it, so it stays
+        held back only while the issue is open."""
+        return self._issue_only.get(id(finding)) is finding
+
     def _hold_reason(
         self,
         entry: WithheldFinding,
@@ -3465,15 +3474,15 @@ class PRReviewer:
         *,
         escalating: bool,
     ) -> str | None:
-        """``None`` when a trusted record holds *entry*'s finding back
-        (:mod:`answerable.holds`), else why it is posted (a reason key).
+        """``None`` when a thread, a review body or the item the dedupe
+        session matched holds *entry*'s finding back (:mod:`answerable.holds`),
+        else why it is posted (a reason key).  An issue that holds it is
+        :meth:`_audit_holds`'s to ask.
 
         *reviews* are the pull request's reviews, ``None`` when they could not
         be read (no review body holds anything back then).
         """
         finding = entry.finding
-        if self._issue_held(finding) is not None:
-            return None
         reason = "no-record"
         candidates = [t for t in threads if t.path == finding.file]
         cited = entry.cited.thread if entry.cited is not None else None
@@ -3535,10 +3544,14 @@ class PRReviewer:
         would escalate the finding to an issue holds it.
 
         The steps keep their own rules; this is the backstop behind them.
-        The caller posts what it returns, and counts it.  A finding it leaves
-        to an open issue is recorded (:meth:`_hold_issue`), so the caller
-        stamps the review ``tracked``, as for the issue filter's.
+        The caller posts what it returns, and counts it.  A finding no
+        thread or review body holds, held only by an issue (one this run
+        matched or filed for it, or an open one the audit finds), is
+        recorded (:meth:`_left_to_issue`), so the caller stamps the review
+        ``tracked``, as for the issue filter's: the issue may be closed by
+        the next run.
         """
+        self._issue_only = {}
         entries = [e for e in withheld if self.gate.blocks_finding(e.finding)]
         if not entries:
             return []
@@ -3579,13 +3592,17 @@ class PRReviewer:
             )
             if reason is None:
                 continue
-            # An open issue that tracks it holds it too (part (c)), as the
-            # issue filter would have, had the finding reached it.
-            if tracker is _UNREAD:
-                tracker = self._issue_tracker(pr_number)
-            issue = self._tracking_issue(finding, tracker) if isinstance(tracker, IssueTracker) else None
-            if issue is not None:
-                self._hold_issue(finding, issue.number)
+            # An issue this run matched or filed for it holds it (part (c)),
+            # and so does an open issue that tracks it, as the issue filter
+            # would have, had the finding reached it.
+            if self._issue_held(finding) is None:
+                if tracker is _UNREAD:
+                    tracker = self._issue_tracker(pr_number)
+                issue = self._tracking_issue(finding, tracker) if isinstance(tracker, IssueTracker) else None
+                if issue is not None:
+                    self._hold_issue(finding, issue.number)
+            if self._issue_held(finding) is not None:
+                self._issue_only[id(finding)] = finding
                 continue
             logger.info(
                 "Hold audit: %s %s '%s' in %s:%d (held back as %s) — %s",
@@ -5429,23 +5446,21 @@ class PRReviewer:
             ),
         ]
         audited = self._audit_holds(pr_number, withheld, threads, reopening=reopening)
-        back = {id(a.finding) for a in audited}
         if audited:
+            back = {id(a.finding) for a in audited}
             filtered = [f for f in filtered if id(f) not in back]
             skip = [f for f in skip if id(f) not in back]
             disputed = [f for f in disputed if id(f) not in back]
             new_findings = [*new_findings, *(a.finding for a in audited)]
         # Left out because an open issue tracks it: what the issue filter
-        # dropped, and what the audit left to an open issue it found
-        # (_issue_held) once no thread or review body held it.  Either issue
-        # may be closed by the next run, so the review is stamped tracked=1
-        # and its verdict is never carried forward.  An escalated finding is
-        # not counted: its thread's "Tracked in #N" reply holds it either way.
-        tracked = bool(filtered) or any(
-            entry.step in ("existing-thread", "duplicate") and id(entry.finding) not in back
-            and self._issue_held(entry.finding) is not None
-            for entry in withheld
-        )
+        # dropped, and what the audit held by an issue alone
+        # (_left_to_issue), once no thread or review body held it: a
+        # duplicate or skip an open issue tracks, or a finding escalated on a
+        # thread at another place, whose "Tracked in #N" reply holds only
+        # what is found there.  The issue may be closed by the next run, so
+        # the review is stamped tracked=1 and its verdict is never carried
+        # forward.
+        tracked = bool(filtered) or any(self._left_to_issue(entry.finding) for entry in withheld)
 
         if not new_findings and not planned:
             logger.info(

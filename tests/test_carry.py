@@ -28,6 +28,7 @@ from answerable.markers import (
     REVIEW_MARKER,
     ReviewStamp,
     diff_hash,
+    finding_marker,
     parse_marker,
     render_signed_marker,
 )
@@ -525,6 +526,53 @@ class TestReviewerCarriesForward:
         result, full = await _run_review(_host(reviews), settings)
         assert result.carried_forward is None
         full.assert_awaited_once()
+
+    @staticmethod
+    def _disputed_thread(line: int = 2) -> dict[str, Any]:
+        root = comment_node(
+            f"\U0001f41b **Division by zero in parser**\n\nx / 0.\n\n{finding_marker('bug')}",
+            by=REVIEWER, databaseId=100, path="a.py", line=line,
+        )
+        dispute = comment_node("Could not prove this defect: x is never 0.", by=MAINTAINER)
+        return {"id": "PRRT_0", "isResolved": False, "isOutdated": False,
+                "comments": {"nodes": [root, dispute]}}
+
+    async def _escalated_run(self, line: int) -> list[ReviewRecord]:
+        # Run 1: the dedupe ties a reworded bug at a.py:<line> to the
+        # reviewer's disputed thread at a.py:2, and posting escalates it to
+        # issue #500 with a "Tracked in #500" reply on that thread.
+        settings = _settings()
+        host = _host(threads=[self._disputed_thread()])
+        host.create_issue.return_value = 500
+        node = PRReviewer._parse_review_threads([self._disputed_thread()])[0]
+        held = _finding(line=line, title="Parser raises for every empty input")
+        disputed = DuplicateFinding(finding=held, existing="T0", reason="same", thread=node)
+        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+            1, [_finding(line=3, title="Unclosed file handle leaks descriptors")], "Summary",
+            diff=DIFF, head_sha=SHA, complete=True, disputed_matches=[disputed],
+        )
+        assert posted.disputed == [held] and posted.audited == []
+        host.create_issue.assert_called_once()
+        return _posted_reviews(host)
+
+    async def test_a_finding_escalated_on_a_thread_at_another_place_is_looked_for_again(self) -> None:
+        # The "Tracked in #500" reply holds only what is found at its thread's
+        # place; the bug 38 lines away is held only by issue #500, which may
+        # be closed by the next run on this diff. That run must post the bug.
+        reviews = await self._escalated_run(line=40)
+        assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is True  # type: ignore[union-attr]
+        result, full = await _run_review(_host(reviews), _settings())
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_a_finding_escalated_on_its_own_thread_still_carries(self) -> None:
+        # At the thread's place the reviewer's "Tracked in #500" reply holds
+        # the bug whether or not the issue is open, so the verdict carries.
+        reviews = await self._escalated_run(line=3)
+        assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is False  # type: ignore[union-attr]
+        result, full = await _run_review(_host(reviews), _settings())
+        assert result.carried_forward is not None
+        full.assert_not_awaited()
 
     async def test_findings_left_out_past_max_findings_are_looked_for_again(self) -> None:
         # Run 1 posts one of two nits and caps the other. A full review of the

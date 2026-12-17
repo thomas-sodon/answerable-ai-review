@@ -16,8 +16,9 @@ strict path is a full review, which costs time but never relaxes the gate):
   key (:meth:`~answerable.trust.TrustContext.signed_review_marker`);
 * its marker says it is the last body of its run (``end=1``), that the
   run reviewed the whole diff and finished every pass (``complete=1``),
-  that no open issue held a finding back (``tracked=0``: whether the issue
-  is still open is not known, and a closed one no longer tracks it), and
+  that no issue held a finding back that no thread or review body at its
+  place holds (``tracked=0``: whether the issue is still open is not
+  known, and a closed one no longer tracks it), and
   that ``max_findings`` left no new finding out (``capped=0``: a full
   review of the same diff finds the posted ones in existing threads, so it
   posts those left out);
