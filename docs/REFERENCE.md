@@ -1432,10 +1432,11 @@ error.
   stopped at a [session cap](#models-effort-and-caps). The default is
   `false`: such a review only warns.
 - `resolvers` (`resolvers`): `has-reply` counts a resolved or outdated
-  finding thread as answered only when a reply that counts follows the
-  reviewer's last *defect persists* or *resolved automatically* reply (or
-  the root). A thread the reviewer itself resolved as fixed, with its
-  *resolved automatically* reply last, stays answered: GitHub names the
+  finding thread as answered only when a reply that counts follows the last
+  reply that starts with the reviewer's *defect persists* or *resolved
+  automatically* words, whoever wrote it (or the root). A thread the
+  reviewer itself resolved as fixed, with its *resolved automatically*
+  reply last, stays answered: GitHub names the
   reviewer, or nobody, as who resolved it (it names a bot as `name[bot]`
   typed as a user, which is read as that bot). The default, `any`,
   counts resolving the thread, or the code changing under it.
@@ -1444,9 +1445,10 @@ error.
   `humans` leaves out bots. `write-access` counts people with push access
   to the repository, and one bot, the `bot_login` setting's. Under either,
   an author who can't be told counts as nobody, and so does an item
-  someone else edited, unless the editor counts too. The reviewer's own
-  *defect persists* and *resolved automatically* replies never answer a
-  finding; its *Tracked in #N* escalation reply always does. A dispute
+  someone else edited, unless the editor counts too. A reply that starts
+  with the reviewer's *defect persists* or *resolved automatically* words
+  never answers a finding, whoever wrote it; the reviewer's own *Tracked in
+  #N* escalation reply always does. A dispute
   (*Could not prove this defect*) from someone who doesn't count is not
   escalated to an issue.
 - `bot_login` (`bot-login`): the one bot, such as `my-app[bot]`, whose
@@ -1512,15 +1514,19 @@ A finding counts as **answered** when (with the default `resolvers` and
 `answer-authors`; see [Gate policy](#gate-policy) for the stricter values):
 
 - *inline*: its thread is resolved, outdated, or has any reply — except
-  that an unresolved thread whose last reply is the reviewer's own *"This
-  finding was previously resolved, but the defect persists"* reply is
-  unanswered until someone replies after it (on any thread, including ones
-  other people opened, and outdated ones), and so is an unresolved thread
-  whose last reply is the reviewer's own *"Resolved automatically"* reply
-  (someone unresolved it without saying why). A thread whose root starts
-  like one of those replies is read the same way: it is what is left of a
-  thread whose author deleted its root, so it is unanswered until someone
-  replies to it;
+  that an unresolved thread whose last reply starts with the reviewer's
+  *"This finding was previously resolved, but the defect persists"* words
+  is unanswered until someone replies after it, on any thread (including
+  ones other people opened, ones that aren't findings, and outdated ones),
+  and so is an unresolved thread whose last reply starts with its
+  *"Resolved automatically"* words (someone unresolved it without saying
+  why). A reply by anyone that starts with those words counts here, the
+  strict side: the reviewer's replies are told by how they start. Such a
+  reply by someone else can make the thread a bug, but never undo the
+  reviewer's *defect persists* ([Gate policy](#gate-policy)). A thread
+  whose root starts like one of those replies is read the same way: it is
+  what is left of a thread whose author deleted its root, so it is
+  unanswered until someone replies to it;
 - *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
   lists its `of-<hash>` handle on a line together with a verdict. That is
   either a fix in plain words, as anyone answers a finding (`fixed in <commit>`,

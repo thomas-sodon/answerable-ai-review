@@ -5374,7 +5374,8 @@ class PRReviewer:
         """Whether *thread* is a finding that still needs an answer.
 
         An answer is a reply that counts (:meth:`_reply_answers`) after the
-        reviewer's last "defect persists" or "resolved automatically" reply,
+        last reply that starts like the reviewer's "defect persists" or
+        "resolved automatically" reply, whoever wrote it (the strict side),
         or after the root when there is none; a later reply that does not
         count does not undo it.  A root that starts like one of those
         replies is such a reply: one left behind when someone deleted the
@@ -5386,7 +5387,8 @@ class PRReviewer:
           "has-reply"``: then a finding's thread needs an answer, unless its
           last reply is the reviewer's own "resolved automatically" reply and
           the reviewer resolved it (or GitHub does not say who did).
-        * An open thread with one of those reviewer replies needs an answer.
+        * An open thread with one of those replies needs an answer, finding
+          or not, outdated or not.
         * Otherwise an open thread whose root is a finding
           (:data:`_AI_FINDING_RE`) needs one, unless it is outdated and
           ``resolvers`` is ``any``.

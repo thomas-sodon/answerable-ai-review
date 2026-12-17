@@ -680,6 +680,22 @@ def test_the_defaults_answer_as_the_gate_always_has() -> None:
         )
 
 
+@pytest.mark.parametrize("outdated", [False, True])
+@pytest.mark.parametrize("values", [{}, {"fail_on": "bug"}, {"answer_authors": "write-access"}])
+def test_a_reply_by_anyone_that_starts_like_defect_persists_needs_an_answer(
+    outdated: bool, values: dict[str, Any],
+) -> None:
+    """The strict side, as REFERENCE.md says: whoever wrote it, a last reply
+    that starts with the *defect persists* words leaves any open thread (a
+    plain discussion, outdated or not) unanswered, as a bug, until a reply
+    that counts follows it."""
+    root = comment_node("Why not use a dict here?", by=MAINTAINER, databaseId=100, path="a.py", line=2)
+    asked = [_reply("Answered.", by=PR_AUTHOR), _reply(_DP, by=OUTSIDER)]
+    assert _counts(_audit(_host([_thread(root, *asked, outdated=outdated)]), **values)) == (1, 0, 0, 0)
+    answered = [*asked, _reply("Not a finding: a list keeps the order.", by=MAINTAINER)]
+    assert _counts(_audit(_host([_thread(root, *answered, outdated=outdated)]), **values)) == (0, 0, 0, 0)
+
+
 class TestResolvers:
     def test_a_resolved_thread_needs_a_reply_under_has_reply(self) -> None:
         host = _host([_thread(_root(), resolved=True, resolved_by=PR_AUTHOR)])
