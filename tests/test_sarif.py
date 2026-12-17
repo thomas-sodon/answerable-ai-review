@@ -113,19 +113,80 @@ def test_only_standing_findings_are_results() -> None:
 
 class TestLocations:
     def test_only_a_file_the_diff_keeps_has_a_location(self) -> None:
-        doc = _sarif(_f(file="gone.py"), _f(file="../../etc/passwd"), _f(file="app/b.py"),
+        # Code scanning refuses a whole file holding a result with no location,
+        # so a finding on any other file is left out, and counted.
+        doc = _sarif(_f(file="gone.py"), _f(file="../../etc/passwd"), _f(file="app/b.py", category="test"),
                      _f(file="https://attacker.example/x"), _f(file="new name.py", line=0))
-        results = _results(doc)
-        assert ["locations" in r for r in results] == [False, False, False, False, True]
-        (location,) = results[4]["locations"]
+        (result,) = _results(doc)
+        (location,) = result["locations"]
         assert location == {"physicalLocation": {
             "artifactLocation": {"uri": "new%20name.py", "uriBaseId": "%SRCROOT%"},
         }}
+        assert doc["runs"][0]["properties"] == {"findingsWithoutLocation": 4}
+        assert [rule["id"] for rule in doc["runs"][0]["tool"]["driver"]["rules"]] == ["answerable/other"]
+
+    def test_every_result_has_a_location(self) -> None:
+        doc = _sarif(*(_f(file=file, line=line) for file in ("app/a.py", "app/b.py", "new name.py", "gone.py")
+                       for line in (0, 2, 99)))
+        assert len(_results(doc)) == 6
+        assert all(len(r["locations"]) == 1 for r in _results(doc))
+        assert doc["runs"][0]["properties"] == {"findingsWithoutLocation": 6}
 
     def test_head_paths(self) -> None:
         assert head_paths(DIFF) == {"app/a.py", "new name.py"}
         assert head_paths("") == set()
         assert head_paths("copy to c.py\n+++ b/d.py\n+++ /dev/null\n") == {"c.py", "d.py"}
+
+    # As git writes the headers: a tab after a "+++" name with a space, C-quoted
+    # names with bytes outside ASCII.
+    NAMED_DIFF = """\
+diff --git a/docs/a b.txt b/docs/a b.txt
+--- a/docs/a b.txt\t
++++ b/docs/a b.txt\t
+@@ -1 +1,2 @@
+ a
++b
+diff --git "a/\\303\\274.py" "b/\\303\\274.py"
+new file mode 100644
+--- /dev/null
++++ "b/\\303\\274.py"
+@@ -0,0 +1 @@
++d
+diff --git "a/\\303\\274 x.py" "b/\\303\\274 x.py"
+new file mode 100644
+--- /dev/null
++++ "b/\\303\\274 x.py"\t
+@@ -0,0 +1 @@
++c
+diff --git a/old.txt "b/new \\303\\274.txt"
+similarity index 100%
+rename from old.txt
+rename to "new \\303\\274.txt"
+diff --git a/x.txt "b/say \\"hi\\".txt"
+similarity index 100%
+copy from x.txt
+copy to "say \\"hi\\".txt"
+diff --git "a/../up.py" "b/../up.py"
+--- "a/../up.py"
++++ "b/../up.py"
+@@ -1 +1 @@
+-e
++f
+"""
+
+    def test_head_paths_reads_names_as_git_writes_them(self) -> None:
+        assert head_paths(self.NAMED_DIFF) == {
+            "docs/a b.txt", "\u00fc.py", "\u00fc x.py", "new \u00fc.txt", 'say "hi".txt',
+        }
+
+    def test_a_file_with_a_space_or_a_quoted_name_has_a_location(self) -> None:
+        findings = [_f(file="docs/a b.txt"), _f(file="\u00fc x.py", line=1), _f(file="docs/a b.txt\t")]
+        ledger = FindingsLedger.of_review(ReviewResult(findings=findings, diff=self.NAMED_DIFF))
+        doc = sarif_document(ledger, META)
+        assert [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in _results(doc)] == [
+            "docs/a%20b.txt", "%C3%BC%20x.py",
+        ]
+        assert doc["runs"][0]["properties"] == {"findingsWithoutLocation": 1}
 
     FORGING_DIFF = """\
 diff --git a/notes.md b/notes.md
@@ -156,8 +217,11 @@ rename to c.py
         findings = [_f(file="src/auth/other_team.py", line=3), _f(file="../../secret/path.py"),
                     _f(file="forged.py"), _f(file="notes.md", line=2)]
         ledger = FindingsLedger.of_review(ReviewResult(findings=findings, diff=self.FORGING_DIFF))
-        results = _results(sarif_document(ledger, META))
-        assert ["locations" in r for r in results] == [False, False, False, True]
+        doc = sarif_document(ledger, META)
+        assert [r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in _results(doc)] == [
+            "notes.md",
+        ]
+        assert doc["runs"][0]["properties"] == {"findingsWithoutLocation": 3}
 
     @pytest.mark.parametrize("path", ["/etc/passwd", "../x.py", "a/../x.py", "a/./x.py", "a//x.py", "a\\x.py", "a/"])
     def test_only_plain_relative_paths(self, path: str) -> None:
@@ -221,3 +285,4 @@ def test_forged_fields_stay_in_bounds() -> None:
 def test_no_findings_is_an_empty_run() -> None:
     doc = sarif_document(FindingsLedger(), META)
     assert doc["runs"][0]["results"] == [] and doc["runs"][0]["tool"]["driver"]["rules"] == []
+    assert doc["runs"][0]["properties"] == {"findingsWithoutLocation": 0}

@@ -8,12 +8,14 @@ are from the pull request.
 
 Model text goes only into ``message.text``, never ``message.markdown``: entities
 the cleaning wrote are decoded, credentials scrubbed, and square brackets
-escaped, so no text becomes an embedded link.  A result has a location only
-when its file is one the diff's file headers say it adds or changes (never a
-line inside a hunk), so no URI comes from the model; the URI is
-percent-encoded.  Rule ids are the categories
-(``answerable/<category>``); a result's level is its severity's (``bug``
-error, ``suggestion`` warning, ``nit`` note).
+escaped, so no text becomes an embedded link.  Every result has a location:
+its file is one the diff's file headers say it adds or changes (never a line
+inside a hunk), so no URI comes from the model; the URI is percent-encoded.
+Code scanning refuses a whole file that holds a result with no location, so
+a finding on any other file is left out, and the run's
+``properties.findingsWithoutLocation`` counts it.  Rule ids are the
+categories (``answerable/<category>``); a result's level is its severity's
+(``bug`` error, ``suggestion`` warning, ``nit`` note).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from typing import Any
 from urllib.parse import quote
 
 from answerable.ledger import ExportMeta, FindingsLedger
-from answerable.noise import normalize_category, normalize_confidence
+from answerable.noise import git_name, normalize_category, normalize_confidence
 from answerable.sanitize import scrub_secrets
 from answerable.settings import CATEGORIES
 
@@ -51,8 +53,9 @@ _RULE_HELP = (
     "disprove it. Answer it on the pull request: fix it, or reply why it is not a defect."
 )
 
-# Paths a unified diff leaves in place after the change: added, changed, renamed to, copied to.
-_HEAD_PATH_RE = re.compile(r"^(?:\+\+\+ b/|rename to |copy to )(.+)$")
+# Header lines naming a path a unified diff leaves in place after the change:
+# added or changed ("+++ b/<path>"), renamed to, copied to.
+_HEAD_PATH_RE = re.compile(r"^(\+\+\+|rename to|copy to) (.+)$")
 
 
 def _plain_path(path: str) -> bool:
@@ -67,7 +70,9 @@ def head_paths(diff: str) -> set[str]:
     Only a file's header lines count, those between its ``diff --git`` line
     and its first hunk: a line inside a hunk is the pull request's content,
     and an added line ``++ b/x`` shows as ``+++ b/x``.  A hunk line never
-    starts with ``diff --git``.  Only plain relative paths count.
+    starts with ``diff --git``.  Names are read as git writes them
+    (:func:`~answerable.noise.git_name`): C-quoted ones decoded, without the
+    tab after a ``+++`` name with a space.  Only plain relative paths count.
     """
     paths: set[str] = set()
     in_header = True
@@ -76,8 +81,12 @@ def head_paths(diff: str) -> set[str]:
             in_header = True
         elif line.startswith("@@"):
             in_header = False
-        elif in_header and (m := _HEAD_PATH_RE.match(line)) and _plain_path(m.group(1)):
-            paths.add(m.group(1))
+        elif in_header and (m := _HEAD_PATH_RE.match(line)):
+            name = git_name(m.group(2))
+            if m.group(1) == "+++":
+                name = name[2:] if name.startswith("b/") else ""
+            if name and _plain_path(name):
+                paths.add(name)
     return paths
 
 
@@ -112,13 +121,25 @@ def _location(file: object, line: object, paths: set[str]) -> dict[str, Any] | N
     return {"physicalLocation": physical}
 
 
+def unlocated_findings(document: dict[str, Any]) -> int:
+    """How many standing findings :func:`sarif_document` left out of *document*
+    for want of a location."""
+    count = document["runs"][0]["properties"]["findingsWithoutLocation"]
+    return count if isinstance(count, int) else 0
+
+
 def sarif_document(ledger: FindingsLedger, meta: ExportMeta) -> dict[str, Any]:
-    """The SARIF log of *ledger*'s standing findings."""
+    """The SARIF log of *ledger*'s standing findings that have a location."""
     paths = head_paths(ledger.diff)
     results: list[dict[str, Any]] = []
     used: set[str] = set()
+    unlocated = 0
     for entry in ledger.standing():
         finding = entry.finding
+        location = _location(getattr(finding, "file", None), getattr(finding, "line", None), paths)
+        if location is None:
+            unlocated += 1
+            continue
         category = normalize_category(getattr(finding, "category", None))
         severity = getattr(finding, "severity", None)
         used.add(category)
@@ -140,10 +161,8 @@ def sarif_document(ledger: FindingsLedger, meta: ExportMeta) -> dict[str, Any]:
                 f"Fix: {fix}" if isinstance(fix, str) and fix.strip() else "",
             )},
             "properties": properties,
+            "locations": [location],
         }
-        location = _location(getattr(finding, "file", None), getattr(finding, "line", None), paths)
-        if location is not None:
-            result["locations"] = [location]
         results.append(result)
     rules = []
     for category in CATEGORIES:
@@ -169,5 +188,6 @@ def sarif_document(ledger: FindingsLedger, meta: ExportMeta) -> dict[str, Any]:
                 "rules": rules,
             }},
             "results": results,
+            "properties": {"findingsWithoutLocation": unlocated},
         }],
     }

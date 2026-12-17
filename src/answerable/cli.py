@@ -119,7 +119,7 @@ from answerable.review import (
     _extract_thread_title,
 )
 from answerable.sanitize import SafeLogFormatter, safe_json, safe_lines, safe_log, scrub_secrets
-from answerable.sarif import sarif_document
+from answerable.sarif import sarif_document, unlocated_findings
 from answerable.scope import REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
@@ -865,11 +865,18 @@ def _write_exports(report: RunReport, log: logging.Logger) -> None:
         ):
             if document is None:
                 continue
-            text = json.dumps(document(ledger, meta), indent=2, ensure_ascii=False) + "\n"
+            data = document(ledger, meta)
+            text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
             written = exports.write(name, text, log=log)
             if written is not None:
                 setattr(report, f"{name}_path", str(written))
                 log.info("Wrote the %s: %s", EXPORT_SETTINGS[name], safe_log(str(written)))
+                if name == "sarif_file" and (left_out := unlocated_findings(data)):
+                    log.info(
+                        "%d finding(s) on files that are not in the diff were left out of the SARIF file",
+                        left_out,
+                    )
+                    report.count("Findings outside the diff left out of the SARIF file", left_out)
     except Exception as exc:
         log.warning("Could not write the exports: %s", type(exc).__name__)
 

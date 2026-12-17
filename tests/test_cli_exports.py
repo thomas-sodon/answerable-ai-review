@@ -140,6 +140,21 @@ class TestReview:
         # The run record still holds counts only.
         assert "SECRET" not in (tmp_path / "run.json").read_text()
 
+    def test_findings_the_sarif_file_cannot_place_are_counted_in_the_summary(
+        self, tmp_path: Path, out: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        placed, elsewhere = _f("placed"), _f("elsewhere", file="docs/other.md")
+        result = ReviewResult(findings=[placed, elsewhere], diff=DIFF, head_sha=SHA)
+        post = PostReviewResult(posted=[placed, elsewhere], reopened=[], filtered=[], skipped=[])
+        summary = tmp_path / "summary.md"
+        run = _main(tmp_path, capsys, "--sarif-file", str(out / "s.sarif"), result=result, post=post,
+                    env={"GITHUB_STEP_SUMMARY": str(summary)})
+        assert run.code == 1
+        log = json.loads((out / "s.sarif").read_text())
+        assert [r["message"]["text"].split("\n")[0] for r in log["runs"][0]["results"]] == ["placed"]
+        assert log["runs"][0]["properties"] == {"findingsWithoutLocation": 1}
+        assert "| Findings outside the diff left out of the SARIF file | 1 |" in summary.read_text()
+
     def test_nothing_is_written_by_default(self, tmp_path: Path, out: Path,
                                            capsys: pytest.CaptureFixture[str]) -> None:
         run = _main(tmp_path, capsys, result=ReviewResult(findings=[], diff=DIFF))

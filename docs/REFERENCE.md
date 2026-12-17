@@ -1596,14 +1596,17 @@ The text is the cleaned Markdown Answerable posts ([Cleaning model text](#cleani
 A SARIF 2.1.0 log with one run, for [code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file).
 It holds one result for each finding the review stands behind: `posted`, `reopened`, `existing-thread`,
 `tracked`, `escalated`, `duplicate` and `unposted`. Refuted findings, and those the noise settings or
-`max_findings` held back, are left out, as they are from the pull request.
+`max_findings` held back, are left out, as they are from the pull request. So is a finding on a file that is not
+one of the diff's (see `locations`): code scanning refuses the whole file when a result has no location. The run's
+`properties.findingsWithoutLocation` counts those, the job summary shows the count when there are any, and they
+stay in the findings file and on the pull request.
 
 | Part | Holds |
 |---|---|
 | `ruleId` | `answerable/<category>`, such as `answerable/security`. The driver lists the rules used |
 | `level` | `error` for a bug, `warning` for a suggestion, `note` for a nit |
 | `message.text` | The title, the description and the fix, as plain text: entities decoded, credentials scrubbed, `[` and `]` escaped so nothing becomes a link. There is no `message.markdown` |
-| `locations` | Only when the finding's file is one the diff adds, changes, renames to or copies to, as the file headers before its first hunk say (a line inside a hunk never counts), and a plain relative path with no `.` or `..` segment; a percent-encoded URI from `%SRCROOT%`, and the line when there is one |
+| `locations` | One: the finding's file, which is one the diff adds, changes, renames to or copies to, as the file headers before its first hunk say (a line inside a hunk never counts; names git quotes are decoded, and the tab git puts after a name with a space is dropped), and a plain relative path with no `.` or `..` segment; a percent-encoded URI from `%SRCROOT%`, and the line when there is one |
 | `properties` | `severity`, `category`, `preExisting`, `answerableStatus` (the findings file's `status`) and `confidence` |
 
 To upload it, give the job `security-events: write` (and `actions: read` in a private repository) and add a
@@ -1720,7 +1723,8 @@ When `$GITHUB_STEP_SUMMARY` is set, as it is in GitHub Actions, each run adds a 
 summary page. It shows the result, a table of counts, the findings posted (or that would be, in a dry run) or left
 unanswered, the unanswered findings that do not block, the findings the [noise settings](#findings-and-noise) did
 not post and why, the files the review did not read in full and why, notes for the warnings and errors the run annotated,
-the number of session transcripts written, if any, and where the settings file came from. A run that [`on-error: warn`](#gate-policy) let pass starts with a *Review
+the number of session transcripts written, if any, the findings left out of the [SARIF file](#the-sarif-file)
+for want of a location, if any, and where the settings file came from. A run that [`on-error: warn`](#gate-policy) let pass starts with a *Review
 did not run* banner, and a `withheld` run names the other pull requests. Text from the
 pull request or the model, such as a finding's title or file, appears only as inline code, so it can't add links or
 formatting. Each list stops at 50 items, and the summary is shortened to fit GitHub's size limit.

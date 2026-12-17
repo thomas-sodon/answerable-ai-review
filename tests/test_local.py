@@ -203,8 +203,9 @@ def _main(
     if record.exists():
         record.unlink()
     reviewer = MagicMock(stats=RunStats())
-    reviewer.review_local = AsyncMock(return_value=ReviewResult(
-        summary="Looked at it", findings=findings or [], whole_diff=True,
+    # As the real one does, the result carries the diff it reviewed.
+    reviewer.review_local = AsyncMock(side_effect=lambda diff: ReviewResult(
+        summary="Looked at it", findings=findings or [], whole_diff=True, diff=diff,
     ))
     reviewer_class = MagicMock(return_value=reviewer)
     old = Path.cwd()
@@ -362,6 +363,9 @@ class TestCli:
         ]
         (result,) = json.loads(sarif.read_text())["runs"][0]["results"]
         assert result["ruleId"] == "answerable/other" and result["level"] == "error"
+        assert result["locations"][0]["physicalLocation"] == {
+            "artifactLocation": {"uri": "app.py", "uriBaseId": "%SRCROOT%"}, "region": {"startLine": 2},
+        }
         assert record is not None and record["exports"] == ["findings-file", "sarif-file"]
 
     def test_a_findings_file_in_the_repository_stops_the_run(self, repo: Path) -> None:
