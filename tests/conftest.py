@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from answerable import cli
 from answerable.cli import _CONFIG_KEYS, _ENV_PREFIX, CONFIG_ENV_VAR, IGNORE_REPO_CONFIG_ENV_VAR
+from answerable.credentials import CREDENTIAL_FILE_VARS
 from answerable.settings import ENV_NAMES
 
 # Variables that would change what a run reads or where it writes: CI runs
@@ -23,6 +27,24 @@ _RUNNER_ENV = (
     "CLAUDE_CODE_USE_FOUNDRY",
     "ANTHROPIC_BASE_URL",
     "GH_HOST",
+    # Provider credentials and credential files (provider.py, credentials.py).
+    "ANTHROPIC_AUTH_TOKEN",
+    "AWS_REGION",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    *CREDENTIAL_FILE_VARS,
 )
 
 
@@ -35,3 +57,19 @@ def _isolate_review_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(_ENV_PREFIX + key.upper(), raising=False)
     for name in (*ENV_NAMES, *_RUNNER_ENV):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="session")
+def _empty_session_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("session-root")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_session_root(monkeypatch: pytest.MonkeyPatch, _empty_session_root: Path) -> None:
+    """Scan an empty directory for credentials, not the checkout running the tests.
+
+    In CI that checkout's .git/config holds actions/checkout's token, which
+    would make every review run in a test refuse to start.  Tests of the
+    refusal point ``cli._session_root`` at a directory of their own.
+    """
+    monkeypatch.setattr(cli, "_session_root", lambda: _empty_session_root)

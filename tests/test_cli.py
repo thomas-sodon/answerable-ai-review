@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import claude_agent_sdk
 import pytest
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
 
@@ -55,6 +56,7 @@ class FakeResult:
     persisting: list[object] = field(default_factory=list)
     fixed: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1180,12 +1182,15 @@ class TestRunRecord:
         record = json.loads(path.read_text())
         assert datetime.fromisoformat(record.pop("time")).tzinfo is not None
         assert record.pop("duration_seconds") >= 0
+        assert record.pop("sdk_version") == claude_agent_sdk.__version__
+        assert isinstance(record.pop("claude_code_version"), str | None)
         assert record == {
             "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
             "outcome": "passed", "result": "passed", "failure_reason": None, "sessions": 2,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
             "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
-            "skipped_reason": None, "config_source": "none",
+            "skipped_reason": None, "config_source": "none", "provider": "anthropic",
+            "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:

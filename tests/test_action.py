@@ -35,9 +35,13 @@ def _input_block(name: str) -> str:
 
 
 def _run(
-    tmp_path: Path, env: dict[str, str] | None = None, **inputs: str,
+    tmp_path: Path, env: dict[str, str] | None = None, stub: str | None = None, **inputs: str,
 ) -> tuple[int, list[str], str]:
-    """Run the step with *inputs* (``verify_findings="true"``) and extra *env*."""
+    """Run the step with *inputs* (``verify_findings="true"``) and extra *env*.
+
+    *stub* replaces the body of the ``answerable`` function, which by default
+    prints its arguments one per line.
+    """
     full = {
         "PATH": "/usr/bin:/bin",
         "RUNNER_TEMP": str(tmp_path),
@@ -51,9 +55,9 @@ def _run(
         full.setdefault(name, "")
     full.update({"INPUT_" + k.upper(): v for k, v in inputs.items()})
     full.update(env or {})
-    stub = 'answerable() { printf "%s\\n" "$@"; }\n'
+    function = "answerable() { " + (stub or 'printf "%s\\n" "$@"') + "; }\n"
     done = subprocess.run(
-        ["bash", "-c", stub + _script()], env=full, capture_output=True, text=True, check=False,
+        ["bash", "-c", function + _script()], env=full, capture_output=True, text=True, check=False,
     )
     return done.returncode, done.stdout.splitlines(), done.stdout + done.stderr
 
@@ -70,6 +74,9 @@ class TestDeclarations:
         "dry-run", "verify-findings", "dedupe-findings", "resolve-fixed-threads",
         "max-diff-chars", "max-files", "max-shards", "gh-timeout",
         "config", "config-path", "job-summary",
+        "model", "fallback-model", "light-model", "effort", "max-turns", "max-cost-usd",
+        "session-timeout-minutes", "provider", "anthropic-base-url", "github-host",
+        "allow-credentials-in-checkout", "working-directory",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -168,3 +175,171 @@ class TestMapping:
         code, _, out = _run(tmp_path, pr="")
         assert code == 1
         assert "pr-number is empty" in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestModelAndProviderInputs:
+    def test_model_controls_pass_through(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, model="main-model", fallback_model="spare-model", light_model="light-model",
+            effort="xhigh", max_turns="30", max_cost_usd="2.5", session_timeout_minutes="20",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--model", "main-model", "--fallback-model", "spare-model", "--light-model", "light-model",
+            "--effort", "xhigh", "--max-turns", "30", "--max-cost-usd", "2.5",
+            "--session-timeout-minutes", "20",
+        ]
+
+    def test_values_stay_one_argument(self, tmp_path: Path) -> None:
+        # answerable validates the value; bash must not split or expand it.
+        _, args, _ = _run(tmp_path, model="a b $(id) `id` --help")
+        assert _flags(args)[4:] == ["--model", "a b $(id) `id` --help"]
+
+    @pytest.mark.parametrize("provider", ["bedrock", "vertex", "foundry"])
+    def test_other_providers_need_no_anthropic_credential(self, tmp_path: Path, provider: str) -> None:
+        code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, provider=provider, model="m")
+        assert code == 0
+        assert _flags(args)[4:] == ["--model", "m", "--provider", provider]
+
+    def test_provider_from_the_environment(self, tmp_path: Path) -> None:
+        code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": "", "ANSWERABLE_PROVIDER": "vertex"})
+        assert code == 0
+        assert "--provider" not in args  # answerable reads the variable itself
+
+    def test_anthropic_still_needs_a_credential(self, tmp_path: Path) -> None:
+        code, _, out = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, provider="anthropic")
+        assert code == 1
+        assert "needs anthropic-api-key or claude-code-oauth-token" in out
+
+    def test_unknown_provider(self, tmp_path: Path) -> None:
+        code, args, out = _run(tmp_path, provider="openai")
+        assert code == 1
+        assert "provider must be anthropic, bedrock, vertex, foundry or empty" in out
+        assert "--repo" not in args
+
+    def test_a_gateway_token_replaces_the_api_key(self, tmp_path: Path) -> None:
+        env = {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "t"}
+        code, args, _ = _run(tmp_path, env=env, anthropic_base_url="https://gw.example.com")
+        assert code == 0
+        assert _flags(args)[4:] == ["--anthropic-base-url", "https://gw.example.com"]
+        code, _, _ = _run(tmp_path, env={**env, "ANSWERABLE_ANTHROPIC_BASE_URL": "https://gw.example.com"})
+        assert code == 0
+
+    def test_a_gateway_token_alone_is_not_enough(self, tmp_path: Path) -> None:
+        code, _, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "t"})
+        assert code == 1
+        code, _, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, anthropic_base_url="https://gw.example.com")
+        assert code == 1
+
+    def test_allow_credentials_in_checkout(self, tmp_path: Path) -> None:
+        assert "--allow-credentials-in-checkout" in _run(tmp_path, allow_credentials_in_checkout="true")[1]
+        assert "--no-allow-credentials-in-checkout" in _run(tmp_path, allow_credentials_in_checkout="false")[1]
+        _, args, _ = _run(tmp_path)
+        assert not {"--allow-credentials-in-checkout", "--no-allow-credentials-in-checkout"} & set(args)
+        code, _, out = _run(tmp_path, allow_credentials_in_checkout="yes")
+        assert code == 1 and "must be true, false or empty" in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestGitHubHost:
+    STUB = 'printf "%s\\n" "GH_HOST=$GH_HOST" "GHE=${GH_ENTERPRISE_TOKEN-unset}" "$@"'
+
+    def _host(self, tmp_path: Path, env: dict[str, str] | None = None, **inputs: str) -> tuple[str, str, list[str]]:
+        code, lines, out = _run(tmp_path, env={"GH_TOKEN": "tok", **(env or {})}, stub=self.STUB, **inputs)
+        assert code == 0, out
+        return lines[0].removeprefix("GH_HOST="), lines[1].removeprefix("GHE="), lines[2:]
+
+    def test_github_com_by_default(self, tmp_path: Path) -> None:
+        assert self._host(tmp_path)[:2] == ("github.com", "unset")
+        assert self._host(tmp_path, {"GITHUB_SERVER_URL": "https://github.com"})[:2] == ("github.com", "unset")
+
+    def test_enterprise_server_from_the_server_url(self, tmp_path: Path) -> None:
+        host, token, args = self._host(tmp_path, {"GITHUB_SERVER_URL": "https://ghe.example.com"})
+        assert (host, token) == ("ghe.example.com", "tok")
+        assert "--github-host" not in args
+
+    def test_ghe_com_uses_gh_token(self, tmp_path: Path) -> None:
+        assert self._host(tmp_path, {"GITHUB_SERVER_URL": "https://octo.ghe.com"})[:2] == ("octo.ghe.com", "unset")
+
+    def test_the_input_wins(self, tmp_path: Path) -> None:
+        host, token, args = self._host(
+            tmp_path, {"GITHUB_SERVER_URL": "https://github.com"}, github_host="ghe.example.com:8443",
+        )
+        assert (host, token) == ("ghe.example.com:8443", "tok")
+        assert _flags(args)[4:] == ["--github-host", "ghe.example.com:8443"]
+
+    def test_an_enterprise_token_already_set_is_kept(self, tmp_path: Path) -> None:
+        env = {"GITHUB_SERVER_URL": "https://ghe.example.com", "GH_ENTERPRISE_TOKEN": "own"}
+        assert self._host(tmp_path, env)[1] == "own"
+
+    def test_no_token_is_not_an_error(self, tmp_path: Path) -> None:
+        code, lines, _ = _run(tmp_path, env={"GITHUB_SERVER_URL": "https://ghe.example.com"}, stub=self.STUB)
+        assert code == 0
+        assert lines[1] == "GHE="
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestWorkingDirectory:
+    STUB = 'printf "%s\\n" "PWD=$PWD"'
+
+    def test_runs_in_it(self, tmp_path: Path) -> None:
+        (tmp_path / "pr").mkdir()
+        code, lines, _ = _run(tmp_path, stub=self.STUB, working_directory=str(tmp_path / "pr"))
+        assert code == 0
+        assert lines == [f"PWD={tmp_path / 'pr'}"]
+
+    def test_a_missing_directory_fails(self, tmp_path: Path) -> None:
+        code, lines, out = _run(tmp_path, stub=self.STUB, working_directory=str(tmp_path / "missing"))
+        assert code == 1
+        assert "working-directory is not a directory" in out
+        assert not lines or not lines[-1].startswith("PWD=")
+
+    def test_it_is_not_a_setting(self, tmp_path: Path) -> None:
+        (tmp_path / "pr").mkdir()
+        _, args, _ = _run(tmp_path, working_directory=str(tmp_path / "pr"))
+        assert not [a for a in args if "working" in a]
+
+    def test_the_run_record_stays_in_the_runner_temp(self, tmp_path: Path) -> None:
+        (tmp_path / "pr").mkdir()
+        _, args, _ = _run(tmp_path, working_directory=str(tmp_path / "pr"))
+        assert args[-1] == f"{tmp_path}/answerable-run-review.json"
+
+
+class TestReproducibleInstall:
+    CONSTRAINTS = ACTION.parent / "constraints.txt"
+
+    def _pins(self) -> dict[str, str]:
+        pins: dict[str, str] = {}
+        for line in self.CONSTRAINTS.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][A-Za-z0-9.+!-]*)", line)
+            assert match, line
+            name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            assert name not in pins, f"{name} pinned twice"
+            pins[name] = match.group(2)
+        return pins
+
+    def test_the_install_step_uses_the_constraints(self) -> None:
+        assert 'python -I -m pip install --quiet --constraint "${{ github.action_path }}/constraints.txt" ' in TEXT
+
+    def test_every_line_is_an_exact_pin(self) -> None:
+        assert len(self._pins()) > 5
+
+    def test_the_sdk_pin_is_in_the_supported_range(self) -> None:
+        from packaging.requirements import Requirement
+
+        pyproject = (ACTION.parent / "pyproject.toml").read_text(encoding="utf-8")
+        spec = re.search(r'"(claude-agent-sdk[^"]*)"', pyproject)
+        assert spec
+        requirement = Requirement(spec.group(1))
+        assert requirement.specifier.contains(self._pins()["claude-agent-sdk"])
+
+    def test_the_constraints_ship_with_the_action(self) -> None:
+        # The action installs from its own directory, so the file must not be ignored.
+        ignored = subprocess.run(
+            ["git", "check-ignore", "-q", str(self.CONSTRAINTS)], cwd=ACTION.parent, check=False,
+        )
+        assert ignored.returncode != 0

@@ -74,6 +74,54 @@ inputs:
     description: "'false' writes no job summary. Empty means the settings file decides, else true."
     required: false
     default: ""
+  model:
+    description: Model ID for every Claude session (empty = the settings file, else the built-in model with provider anthropic). Every other provider needs one of its own IDs.
+    required: false
+    default: ""
+  fallback-model:
+    description: Model ID Claude Code switches to when the model is overloaded or unavailable; must differ from model (empty = the settings file, else none).
+    required: false
+    default: ""
+  light-model:
+    description: Model ID for the dedupe session only; the review, verification and fix check always use model (empty = the settings file, else model).
+    required: false
+    default: ""
+  effort:
+    description: "Reasoning effort for every session: low, medium, high, xhigh or max (empty = the settings file, else high)."
+    required: false
+    default: ""
+  max-turns:
+    description: Most turns per Claude session (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  max-cost-usd:
+    description: Most estimated cost of all the run's Claude sessions, in US dollars (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  session-timeout-minutes:
+    description: Most minutes per Claude session (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  provider:
+    description: "Where Claude sessions are served from: anthropic, bedrock, vertex or foundry (empty = anthropic). Every provider but anthropic needs model, and its credentials in the job's environment instead of anthropic-api-key."
+    required: false
+    default: ""
+  anthropic-base-url:
+    description: Base URL of an LLM gateway in front of the Anthropic API (empty = none). With it, ANTHROPIC_AUTH_TOKEN in the step's env can replace anthropic-api-key.
+    required: false
+    default: ""
+  github-host:
+    description: GitHub host for the gh CLI, such as a GitHub Enterprise Server's (empty = the host of github.server_url).
+    required: false
+    default: ""
+  allow-credentials-in-checkout:
+    description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
+    required: false
+    default: ""
+  working-directory:
+    description: Directory to run in, relative to the workspace, such as the subdirectory the pull request is checked out into. The model can read every file under it (empty = the workspace).
+    required: false
+    default: ""
   python-version:
     description: Python version used to run the reviewer.
     required: false
@@ -124,7 +172,10 @@ runs:
     - name: Install answerable
       shell: bash
       # -I: plain "python -m pip" would run a pip/ package from the PR checkout.
-      run: python -I -m pip install --quiet "${{ github.action_path }}"
+      # constraints.txt pins the Agent SDK (and the Claude Code it bundles) and
+      # every package it needs, so a new release reaches the action only with
+      # a new version of the action.
+      run: python -I -m pip install --quiet --constraint "${{ github.action_path }}/constraints.txt" "${{ github.action_path }}"
 
     - name: Run answerable
       id: answerable
@@ -147,6 +198,18 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CONFIG_PATH: ${{ inputs.config-path }}
         INPUT_JOB_SUMMARY: ${{ inputs.job-summary }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FALLBACK_MODEL: ${{ inputs.fallback-model }}
+        INPUT_LIGHT_MODEL: ${{ inputs.light-model }}
+        INPUT_EFFORT: ${{ inputs.effort }}
+        INPUT_MAX_TURNS: ${{ inputs.max-turns }}
+        INPUT_MAX_COST_USD: ${{ inputs.max-cost-usd }}
+        INPUT_SESSION_TIMEOUT_MINUTES: ${{ inputs.session-timeout-minutes }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
+        INPUT_GITHUB_HOST: ${{ inputs.github-host }}
+        INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         # The PR could otherwise switch its own review off in answerable.toml.
         ANSWERABLE_IGNORE_REPO_CONFIG: "1"
       run: |
@@ -158,6 +221,19 @@ runs:
         # Drop empty credentials so the SDK does not see a blank variable.
         [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
         [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+        # gh talks to this host. A GitHub Enterprise Server's token is read
+        # from GH_ENTERPRISE_TOKEN, not GH_TOKEN.
+        gh_host="$INPUT_GITHUB_HOST"
+        if [ -z "$gh_host" ]; then
+          gh_host="${GITHUB_SERVER_URL:-https://github.com}"
+          gh_host="${gh_host#*://}"
+          gh_host="${gh_host%%/*}"
+        fi
+        export GH_HOST="$gh_host"
+        case "$gh_host" in
+          github.com | *.ghe.com) ;;
+          *) export GH_ENTERPRISE_TOKEN="${GH_ENTERPRISE_TOKEN:-${GH_TOKEN:-}}" ;;
+        esac
         args=(--repo "$INPUT_REPO" --pr "$INPUT_PR")
         # A true/false input: true -> --NAME, false -> --no-NAME, empty -> no
         # flag, so the settings file or the built-in default decides.
@@ -171,10 +247,20 @@ runs:
         }
         case "$INPUT_MODE" in
           review)
-            if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-              echo "::error::mode 'review' needs anthropic-api-key or claude-code-oauth-token"
-              exit 1
-            fi
+            provider="${INPUT_PROVIDER:-${ANSWERABLE_PROVIDER:-anthropic}}"
+            base_url="${INPUT_ANTHROPIC_BASE_URL:-${ANSWERABLE_ANTHROPIC_BASE_URL:-}}"
+            case "$provider" in
+              anthropic)
+                if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] \
+                  && { [ -z "$base_url" ] || [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; }; then
+                  echo "::error::mode 'review' needs anthropic-api-key or claude-code-oauth-token (or, with anthropic-base-url, ANTHROPIC_AUTH_TOKEN in the step's env)"
+                  exit 1
+                fi
+                ;;
+              # answerable checks the provider's own variables before any session.
+              bedrock | vertex | foundry) ;;
+              *) echo "::error::provider must be anthropic, bedrock, vertex, foundry or empty"; exit 1 ;;
+            esac
             args+=(--mode review)
             ;;
           replies) args+=(--mode replies) ;;
@@ -199,5 +285,20 @@ runs:
         [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
         [ -n "$INPUT_CONFIG_PATH" ] && args+=(--config-path "$INPUT_CONFIG_PATH")
+        [ -n "$INPUT_MODEL" ] && args+=(--model "$INPUT_MODEL")
+        [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model "$INPUT_FALLBACK_MODEL")
+        [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model "$INPUT_LIGHT_MODEL")
+        [ -n "$INPUT_EFFORT" ] && args+=(--effort "$INPUT_EFFORT")
+        [ -n "$INPUT_MAX_TURNS" ] && args+=(--max-turns "$INPUT_MAX_TURNS")
+        [ -n "$INPUT_MAX_COST_USD" ] && args+=(--max-cost-usd "$INPUT_MAX_COST_USD")
+        [ -n "$INPUT_SESSION_TIMEOUT_MINUTES" ] && args+=(--session-timeout-minutes "$INPUT_SESSION_TIMEOUT_MINUTES")
+        [ -n "$INPUT_PROVIDER" ] && args+=(--provider "$INPUT_PROVIDER")
+        [ -n "$INPUT_ANTHROPIC_BASE_URL" ] && args+=(--anthropic-base-url "$INPUT_ANTHROPIC_BASE_URL")
+        [ -n "$INPUT_GITHUB_HOST" ] && args+=(--github-host "$INPUT_GITHUB_HOST")
+        bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
         args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
+        # Sessions can read every file under the directory they run in.
+        if [ -n "$INPUT_WORKING_DIRECTORY" ]; then
+          cd -- "$INPUT_WORKING_DIRECTORY" || { echo "::error::working-directory is not a directory"; exit 1; }
+        fi
         answerable "${args[@]}"

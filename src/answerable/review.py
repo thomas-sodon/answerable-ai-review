@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from answerable.caps import RunBudget, SessionCapError
 from answerable.github import GitHubClient, GitHubError
 from answerable.markers import (
     _ALL_COMMENT_TERMINAL_MARKERS,
@@ -23,13 +24,11 @@ from answerable.prompt import (
     VERIFY_FINDINGS_PROMPT,
 )
 from answerable.sdk import (
-    REVIEW_EFFORT,
-    REVIEW_MODEL,
     DisallowedToolError,
-    QueryOptions,
     RunStats,
     query,
 )
+from answerable.sessions import Pass, SessionPlan, plan_sessions
 from answerable.settings import Settings
 from answerable.shard import (
     ShardPlan,
@@ -805,7 +804,10 @@ class ReviewResult:
     bugs it matched to a resolved thread, which posting reopens instead;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
-    answer was unusable twice, which fail the run once the findings are posted.
+    answer was unusable twice, which fail the run once the findings are posted;
+    ``incomplete`` names the passes after the review that stopped at a session
+    cap (:mod:`answerable.caps`), whose findings or threads were kept as they
+    were.
     """
 
     findings: list[ReviewFinding] = field(default_factory=list)
@@ -819,6 +821,7 @@ class ReviewResult:
     persisting: list[PersistingFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -878,17 +881,6 @@ class _Verdict:
     verdict: str  # "confirmed", "refuted", or "revised"
     reason: str
     revision: dict[str, Any] | None = None
-
-
-def _review_query_options(stats: RunStats) -> QueryOptions:
-    """Options for every reviewer query.
-
-    Shared by every session.  :func:`query` itself limits them all to
-    read-only tools.  No resume/continue option exists on
-    :class:`QueryOptions`, so every :func:`query` made with these options
-    starts a fresh session.
-    """
-    return QueryOptions(model=REVIEW_MODEL, effort=REVIEW_EFFORT, stats=stats)
 
 
 def _finding_problem(item: Any) -> str | None:
@@ -976,6 +968,10 @@ class PRReviewer:
         self.settings = base.replace(**overrides) if overrides else base
         self._repo = github_repo
         self.stats = RunStats()
+        self._sessions: SessionPlan | None = None
+        self.budget = RunBudget(
+            self.settings.get_float("max_cost_usd"), lambda: self.stats.cost_usd,
+        )
         self._verify_findings = self.settings.get_bool("verify_findings")
         self._dedupe_findings = self.settings.get_bool("dedupe_findings")
         self._resolve_fixed = self.settings.get_bool("resolve_fixed_threads")
@@ -984,7 +980,20 @@ class PRReviewer:
         self._max_shards = self.settings.get_int("max_shards")
         self._host = code_host or GitHubClient(
             github_repo, timeout=self.settings.get_int("gh_timeout"),
+            host=self.settings.get_str("github_host") or None,
         )
+
+    @property
+    def sessions(self) -> SessionPlan:
+        """How each Claude session is set up; built on first use, so the
+        replies audit, which starts none, never needs a model.
+
+        Raises :class:`~answerable.sessions.SetupError` for settings no
+        session could run with.
+        """
+        if self._sessions is None:
+            self._sessions = plan_sessions(self.settings)
+        return self._sessions
 
     # ------------------------------------------------------------------
     # Data fetching (delegate to CodeHost)
@@ -1346,18 +1355,32 @@ class PRReviewer:
     # Review execution
     # ------------------------------------------------------------------
 
-    async def _ask(self, prompt: str, key: str, result: ReviewResult) -> dict[str, Any]:
+    async def _ask(
+        self,
+        prompt: str,
+        key: str,
+        result: ReviewResult,
+        *,
+        kind: Pass = "review",
+        share: int = 1,
+    ) -> dict[str, Any]:
         """Run *prompt* in a fresh session and return its JSON answer.
 
         An answer that is unreadable or does not fit (:func:`_answer_problem`)
         is asked for once more, in another fresh session; a second one raises
         :class:`AnswerError`, after logging the findings in it that were fit to
         post.  Usage is added to *result*'s totals.
+
+        *kind* picks the session's model (:meth:`SessionPlan.options`); *share*
+        is the number of sessions starting together, which split what is
+        left of the run's budget.  A session cap raises
+        :class:`~answerable.caps.SessionCapError`, which is never retried.
         """
         problem: str | None = None
         data: Any = None
         for attempt in (1, 2):
-            sdk_result = await query(prompt=prompt, options=_review_query_options(self.stats))
+            options = self.sessions.options(kind, stats=self.stats, budget=self.budget, share=share)
+            sdk_result = await query(prompt=prompt, options=options)
             self._absorb(result, ReviewResult(
                 tokens_used=sdk_result.usage.total_tokens,
                 cost_usd=sdk_result.usage.total_cost_usd,
@@ -1455,6 +1478,7 @@ class PRReviewer:
         Cost stays ``None`` if both are.
         """
         target.unusable.extend(u for u in source.unusable if u not in target.unusable)
+        target.incomplete.extend(u for u in source.incomplete if u not in target.incomplete)
         target.tokens_used += source.tokens_used
         if source.cost_usd is not None:
             target.cost_usd = (target.cost_usd or 0.0) + source.cost_usd
@@ -1485,7 +1509,7 @@ class PRReviewer:
                     pr_body=info["body"] or "(no description)",
                     diff=text,
                 ),
-                "findings", result,
+                "findings", result, share=len(texts),
             )
             for text in texts
         ))
@@ -1501,8 +1525,9 @@ class PRReviewer:
 
         if self._verify_findings and result.findings:
             verified = [ReviewResult(findings=f) for f in per_shard]
+            share = sum(1 for part in verified if part.findings)
             await asyncio.gather(*(
-                self._verify(part, info, text)
+                self._verify(part, info, text, share=share)
                 for part, text in zip(verified, texts, strict=True)
                 if part.findings
             ))
@@ -1674,9 +1699,13 @@ class PRReviewer:
             existing=self._format_existing_feedback(existing),
         )
         try:
-            data = await self._ask(prompt, "duplicates", result)
+            data = await self._ask(prompt, "duplicates", result, kind="dedupe")
         except DisallowedToolError:
             raise
+        except SessionCapError as exc:
+            logger.warning("Dedupe stopped (%s); keeping all %d finding(s)", exc, len(result.findings))
+            result.incomplete.append("dedupe")
+            return
         except Exception as exc:
             logger.warning(
                 "Dedupe session failed; keeping all %d finding(s)",
@@ -1944,8 +1973,9 @@ class PRReviewer:
             )
             routed[idx].append(thread)
         parts = [ReviewResult() for _ in shards]
+        share = sum(1 for threads in routed if threads)
         await asyncio.gather(*(
-            self._check_fixed_candidates(part, info, shard_diff, threads)
+            self._check_fixed_candidates(part, info, shard_diff, threads, share=share)
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
         ))
@@ -1959,10 +1989,13 @@ class PRReviewer:
         info: dict[str, str],
         truncated_diff: str,
         candidates: list[ReviewThread],
+        *,
+        share: int = 1,
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
         See :meth:`_check_fixed`; fixed threads and usage go to *result*.
+        A session cap resolves nothing and marks the result incomplete.
         """
         thread_text, shown = self._format_fix_candidates(candidates)
         prompt = FIX_CHECK_PROMPT.format(
@@ -1972,9 +2005,15 @@ class PRReviewer:
             threads=thread_text,
         )
         try:
-            verdicts = self._parse_fix_verdicts(await self._ask(prompt, "verdicts", result))
+            verdicts = self._parse_fix_verdicts(
+                await self._ask(prompt, "verdicts", result, kind="fix-check", share=share),
+            )
         except DisallowedToolError:
             raise
+        except SessionCapError as exc:
+            logger.warning("Fix check stopped (%s); leaving all %d open thread(s) open", exc, len(shown))
+            result.incomplete.append("fix check")
+            return
         except Exception as exc:
             logger.warning(
                 "Fix-check session failed; leaving all %d open thread(s) open",
@@ -2231,6 +2270,8 @@ class PRReviewer:
         result: ReviewResult,
         info: dict[str, str],
         truncated_diff: str,
+        *,
+        share: int = 1,
     ) -> None:
         """Adversarially verify ``result.findings`` in a fresh agent session.
 
@@ -2251,7 +2292,8 @@ class PRReviewer:
         ``revised`` verdict whose revision is missing or changes nothing keeps
         the original finding, so verification can only ever reduce false
         positives or sharpen a finding, never silently lose a real defect.
-        An answer unusable twice is also recorded in ``result.unusable``.
+        An answer unusable twice is also recorded in ``result.unusable``, and
+        a session cap keeps every finding and marks the result incomplete.
         """
         findings = result.findings
         prompt = VERIFY_FINDINGS_PROMPT.format(
@@ -2261,9 +2303,15 @@ class PRReviewer:
             findings=self._format_findings_for_verification(findings),
         )
         try:
-            verdicts = self._parse_verdicts(await self._ask(prompt, "verdicts", result))
+            verdicts = self._parse_verdicts(
+                await self._ask(prompt, "verdicts", result, kind="verify", share=share),
+            )
         except DisallowedToolError:
             raise
+        except SessionCapError as exc:
+            logger.warning("Verification stopped (%s); keeping all %d finding(s)", exc, len(findings))
+            result.incomplete.append("verification")
+            return
         except Exception as exc:
             logger.warning(
                 "Adversarial verification failed; keeping all %d finding(s)",

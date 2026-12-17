@@ -24,6 +24,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 SettingType = Literal["int", "bool", "float", "str", "enum", "list"]
 
@@ -45,6 +46,57 @@ def validate_repo_path(value: str) -> str | None:
         return "not a relative path with forward slashes"
     if any(part in ("", ".", "..") for part in value.split("/")):
         return "has an empty, '.' or '..' part"
+    return None
+
+
+# Reasoning effort levels, as the Agent SDK names them (sdk.Effort).
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Where Claude sessions are served from (provider.py sets the CLI up for each).
+PROVIDERS = ("anthropic", "bedrock", "vertex", "foundry")
+
+# Provider IDs include ARNs (``:``, ``/``), Vertex versions (``@``) and
+# context-window suffixes (``[...]``).
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,255}")
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST_RE = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*(?::[0-9]{{1,5}})?")
+
+
+def validate_non_negative(value: float) -> str | None:
+    """Return why *value* is not 0 or more, or ``None``."""
+    return "below 0" if value < 0 else None
+
+
+def validate_model_id(value: str) -> str | None:
+    """Return why *value* is not empty or a model ID, or ``None``."""
+    if not value or _MODEL_ID_RE.fullmatch(value):
+        return None
+    return "not a model ID (letters, digits and . _ : / @ [ ] + -, up to 256)"
+
+
+def validate_host(value: str) -> str | None:
+    """Return why *value* is not empty or a host name (with an optional port)."""
+    if not value or (len(value) <= 253 and _HOST_RE.fullmatch(value)):
+        return None
+    return "not a host name such as github.example.com"
+
+
+def validate_base_url(value: str) -> str | None:
+    """Return why *value* is not empty or an http(s) URL without credentials."""
+    if not value:
+        return None
+    if len(value) > 2048 or any(ord(ch) <= 32 or ord(ch) == 127 for ch in value):
+        return "not a URL without spaces or control characters"
+    parts = urlsplit(value)
+    try:
+        parts.port  # noqa: B018 - raises on a bad port
+    except ValueError:
+        return "has a bad port"
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        return "not an http or https URL with a host"
+    if parts.username is not None or parts.password is not None:
+        return "holds credentials; pass the token as ANTHROPIC_AUTH_TOKEN instead"
+    if parts.query or parts.fragment:
+        return "has a query or fragment"
     return None
 
 
@@ -155,6 +207,65 @@ SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "job_summary", "bool", True, input="job-summary",
         help="Write a summary of the run to $GITHUB_STEP_SUMMARY when it is set",
+    ),
+    # -- Claude sessions --------------------------------------------------------
+    SettingSpec(
+        "model", "str", "", input="model", validate=validate_model_id, metavar="MODEL",
+        help=(
+            "Model ID for every session (empty = the built-in model with provider "
+            "anthropic; required with any other provider)"
+        ),
+    ),
+    SettingSpec(
+        "fallback_model", "str", "", input="fallback-model", validate=validate_model_id,
+        metavar="MODEL",
+        help="Model Claude Code switches to when the model is overloaded or unavailable (empty = none)",
+    ),
+    SettingSpec(
+        "light_model", "str", "", input="light-model", validate=validate_model_id, metavar="MODEL",
+        help="Model for the dedupe session only (empty = the model)",
+    ),
+    SettingSpec(
+        "effort", "enum", "high", input="effort", choices=EFFORT_LEVELS,
+        help="Reasoning effort for every session",
+    ),
+    SettingSpec(
+        "max_turns", "int", 0, input="max-turns", validate=validate_non_negative, metavar="N",
+        help="Most turns per session (0 = no limit)",
+    ),
+    SettingSpec(
+        "max_cost_usd", "float", 0.0, input="max-cost-usd", validate=validate_non_negative,
+        metavar="USD",
+        help="Most estimated cost of all sessions of the run, in US dollars (0 = no limit)",
+    ),
+    SettingSpec(
+        "session_timeout_minutes", "int", 0, input="session-timeout-minutes",
+        validate=validate_non_negative, metavar="N",
+        help="Most minutes per session (0 = no limit)",
+    ),
+    # -- Provider and hosts (flags and environment only) ------------------------
+    SettingSpec(
+        "provider", "enum", "anthropic", file_ok=False, input="provider", choices=PROVIDERS,
+        help="Where sessions are served from; every provider but anthropic needs --model",
+    ),
+    SettingSpec(
+        "anthropic_base_url", "str", "", file_ok=False, input="anthropic-base-url",
+        validate=validate_base_url, metavar="URL",
+        help="Base URL of an LLM gateway in front of the Anthropic API (provider anthropic)",
+    ),
+    SettingSpec(
+        "github_host", "str", "", file_ok=False, input="github-host", validate=validate_host,
+        metavar="HOST",
+        help="GitHub host for gh, such as a GitHub Enterprise Server (empty = GH_HOST, else github.com)",
+    ),
+    # -- Safety (flags and environment only) ---------------------------------
+    SettingSpec(
+        "allow_credentials_in_checkout", "bool", False, file_ok=False,
+        input="allow-credentials-in-checkout",
+        help=(
+            "Run even when credentials are readable in the working directory, "
+            "where the model can read them (unsafe)"
+        ),
     ),
 )
 

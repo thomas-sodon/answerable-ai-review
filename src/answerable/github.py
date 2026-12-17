@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
+from answerable.provider import gh_env
 from answerable.settings import validate_repo_path
 
 logger = logging.getLogger("answerable")
@@ -161,10 +162,14 @@ class GitHubClient:
         *,
         workspace: Path | None = None,
         timeout: int = 30,
+        host: str | None = None,
     ) -> None:
+        """*host* is the GitHub host for every ``gh`` call (``GH_HOST``);
+        ``None`` leaves the environment as it is (:func:`answerable.provider.gh_env`)."""
         self._repo = repo
         self._cwd = str(workspace) if workspace else None
         self._timeout = timeout
+        self._host = host or None
 
     def _repo_args(self) -> list[str]:
         """Return ``['--repo', repo]`` when a repo is configured, else ``[]``."""
@@ -187,6 +192,7 @@ class GitHubClient:
                 timeout=self._timeout if timeout is None else timeout,
                 cwd=self._cwd,
                 input=input_data,
+                env=gh_env(self._host),
             )
         except subprocess.CalledProcessError as exc:
             parts = [f"gh command failed (exit {exc.returncode}): {exc.cmd}"]

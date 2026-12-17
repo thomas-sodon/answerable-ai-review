@@ -69,15 +69,18 @@ from typing import Any, NoReturn
 
 from answerable import __version__
 from answerable import settings as settings_mod
+from answerable.caps import SessionCapError
 from answerable.config import (
     ConfigLoad,
     changed_trusted_files,
     load_default_branch_config,
     toml_error_line,
 )
+from answerable.credentials import find_exposed_credentials
 from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
 from answerable.github import GitHubClient, GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.provider import base_url_host
 from answerable.report import ReportItem, RunReport, md_code
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
@@ -91,6 +94,7 @@ from answerable.review import (
     _extract_thread_title,
 )
 from answerable.sanitize import safe_log
+from answerable.sessions import setup_problems
 from answerable.settings import Settings
 
 # What the reply-coverage gate says about an overflow finding it still counts
@@ -279,9 +283,22 @@ def _load_review_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
     return result
 
 
-def _config_host(repo: str, timeout: int) -> GitHubClient:
+def _config_host(repo: str, timeout: int, host: str | None = None) -> GitHubClient:
     """The client that reads the settings file from the default branch."""
-    return GitHubClient(repo, timeout=timeout)
+    return GitHubClient(repo, timeout=timeout, host=host)
+
+
+def _session_root() -> Path:
+    """The directory Claude sessions run in and may read: the working directory."""
+    return Path.cwd()
+
+
+# What a pass that stopped at a session cap kept, for the incomplete warning.
+_INCOMPLETE_EFFECTS = {
+    "verification": "findings were posted unverified",
+    "dedupe": "findings were not checked against earlier feedback",
+    "fix check": "no thread was resolved",
+}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -371,7 +388,10 @@ def _resolve_settings(
         report.trusted_paths.append(path)
         try:
             file_layer = load_default_branch_config(
-                _config_host(args.repo, boot.get_int("gh_timeout")), path, load,
+                _config_host(
+                    args.repo, boot.get_int("gh_timeout"), boot.get_str("github_host") or None,
+                ),
+                path, load,
             )
         except GitHubError as exc:
             hint = ""
@@ -449,7 +469,12 @@ def main() -> None:
         mode = args.mode or ("replies" if settings.get_bool("require_comment_replies") else "review")
         report.mode = _record_mode(mode, args.dry_run)
         report.job_summary = settings.get_bool("job_summary")
+        report.provider = settings.get_str("provider")
         _log_ignored_files(log, report)
+        if mode != "replies":
+            # Both before any Claude session; the replies audit starts none.
+            _check_session_setup(settings, log, report)
+            _check_credentials(settings, log, report)
 
         reviewer = PRReviewer(
             github_repo=args.repo,
@@ -479,6 +504,87 @@ def main() -> None:
         report.write_job_summary(log)
 
 
+def _check_session_setup(settings: Settings, log: logging.Logger, report: RunReport) -> None:
+    """End the run (exit 1) if the model or provider settings cannot start a session."""
+    problems = setup_problems(settings)
+    if problems:
+        message = "Claude sessions cannot start: " + "; ".join(problems) + "."
+        log.error("%s", message)
+        report.annotate("error", "setup", message)
+        _fail(report, "setup")
+    gateway = base_url_host(settings)
+    log.info(
+        "Claude sessions: provider %s%s, model %s",
+        settings.get_str("provider"),
+        f" through the gateway at {gateway}" if gateway else "",
+        safe_log(settings.get_str("model")) or "built-in",
+    )
+
+
+def _check_credentials(settings: Settings, log: logging.Logger, report: RunReport) -> None:
+    """End the run (exit 1) if credentials are readable where sessions run.
+
+    ``allow_credentials_in_checkout`` turns the refusal into a warning.
+    """
+    exposures = find_exposed_credentials([_session_root()])
+    if not exposures:
+        return
+    listing = "; ".join(f"{safe_log(e.where)} ({e.what})" for e in exposures[:10])
+    shown = ", ".join(md_code(e.where) for e in exposures[:10])
+    if settings.get_bool("allow_credentials_in_checkout"):
+        message = (
+            f"Credentials are readable in the working directory, where the model can read them: "
+            f"{listing}. allow-credentials-in-checkout is set, so the review runs anyway."
+        )
+        log.warning("%s", message)
+        report.annotate(
+            "warning", "credentials", message,
+            note=f"Credentials readable by the model in {shown}; allow-credentials-in-checkout is set.",
+        )
+        return
+    message = (
+        f"Credentials are readable in the working directory, where the model could read them: "
+        f"{listing}. Check out with persist-credentials: false, and keep credential files out of "
+        "the working directory (or check the pull request out into a subdirectory). To run "
+        "anyway, which is unsafe, set allow-credentials-in-checkout: true."
+    )
+    log.error("%s", message)
+    report.annotate(
+        "error", "credentials", message,
+        note=f"The run stopped: credentials readable by the model in {shown}.",
+    )
+    _fail(report, "credentials_in_checkout")
+
+
+def _note_incomplete(result: Any, log: logging.Logger, report: RunReport) -> None:
+    """Warn once about passes that stopped at a session cap."""
+    raw = getattr(result, "incomplete", None)
+    passes = [name for name in raw if isinstance(name, str)] if isinstance(raw, list) else []
+    if not passes:
+        return
+    report.incomplete = passes
+    effects = "; ".join(
+        f"{name}: {_INCOMPLETE_EFFECTS.get(name, 'stopped early')}" for name in passes
+    )
+    message = (
+        "The review is incomplete: some passes stopped at a session cap "
+        f"(max-turns, max-cost-usd or session-timeout-minutes). {effects}."
+    )
+    log.warning("%s", message)
+    report.annotate("warning", "incomplete", message)
+
+
+def _fail_cap(exc: SessionCapError, log: logging.Logger, report: RunReport) -> NoReturn:
+    """End the run after the review itself stopped at a session cap."""
+    message = (
+        f"The review stopped at the {exc.setting} cap, so the pull request was not "
+        f"reviewed. Raise {exc.setting}, or set it to 0 for no limit."
+    )
+    log.error("%s", message)
+    report.annotate("error", "cap", message)
+    _fail(report, "cap")
+
+
 def _run(
     args: argparse.Namespace,
     reviewer: PRReviewer,
@@ -492,6 +598,8 @@ def _run(
 
     try:
         result = asyncio.run(reviewer.review(args.pr))
+    except SessionCapError as exc:
+        _fail_cap(exc, log, report)
     except Exception as exc:
         log.exception("Review failed")
         _fail(report, type(exc).__name__)
@@ -537,6 +645,7 @@ def _run(
             len(result.fixed),
         )
     _note_trusted_file_edits(result.diff, log, report)
+    _note_incomplete(result, log, report)
 
     if args.dry_run:
         _finish_dry_run(args, reviewer, report, result)

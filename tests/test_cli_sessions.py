@@ -1,0 +1,275 @@
+"""The CLI's checks before any Claude session, and how caps end a run.
+
+The credential check (S9), the provider and model setup check, a cap in the
+review (exit 1) and a cap in a later pass (a warning).  The reviewer is mocked.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from answerable import cli
+from answerable.caps import SessionCapError
+from answerable.github import BranchHead
+from answerable.review import PostReviewResult, UnrepliedComments
+from answerable.sdk import RunStats
+
+BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
+TOKEN = "ghs_notarealtoken1111111111111111111111"
+CHECKOUT_CONFIG = f'[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic {TOKEN}\n'
+SHA = "1234567890abcdef1234567890abcdef12345678"
+
+
+@dataclass
+class FakeResult:
+    summary: str = "s"
+    findings: list[object] = field(default_factory=list)
+    diff: str | None = None
+    refuted: list[object] = field(default_factory=list)
+    revised: list[object] = field(default_factory=list)
+    duplicates: list[object] = field(default_factory=list)
+    persisting: list[object] = field(default_factory=list)
+    fixed: list[object] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FakeConfigHost:
+    text: str | None = None
+
+    def get_default_branch_sha(self) -> BranchHead:
+        return BranchHead(name="main", sha=SHA)
+
+    def get_file_text(self, path: str, sha: str, *, max_bytes: int = 0) -> str | None:
+        return self.text
+
+
+@dataclass
+class Run:
+    code: int
+    record: dict[str, Any]
+    reviewer_cls: MagicMock
+    review: AsyncMock
+
+
+def _main(
+    tmp_path: Path,
+    *argv: str,
+    result: FakeResult | None = None,
+    review_error: BaseException | None = None,
+    config_host: Any = None,
+) -> Run:
+    path = tmp_path / "run.json"
+    reviewer = MagicMock(stats=RunStats())
+    reviewer.review = AsyncMock(return_value=result or FakeResult(), side_effect=review_error)
+    reviewer.post_review.return_value = PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
+    reviewer.find_unreplied_comments.return_value = UnrepliedComments()
+    with (
+        patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(path), *argv]),
+        patch("answerable.cli._load_review_defaults", return_value={}),
+        patch("answerable.cli._config_host", return_value=config_host or FakeConfigHost()) as config,
+        patch("answerable.cli.PRReviewer", return_value=reviewer) as reviewer_cls,
+    ):
+        reviewer_cls.config_host = config
+        try:
+            cli.main()
+            code = 0
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    return Run(code, json.loads(path.read_text()), reviewer_cls, reviewer.review)
+
+
+@pytest.fixture
+def exposed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A session root whose .git/config holds a persisted checkout token."""
+    root = tmp_path / "checkout"
+    (root / ".git").mkdir(parents=True)
+    (root / ".git" / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+    monkeypatch.setattr(cli, "_session_root", lambda: root)
+    return root
+
+
+@pytest.fixture
+def actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+
+
+class TestCredentialsInTheCheckout:
+    def test_refused_before_any_session(
+        self, tmp_path: Path, exposed: Path, actions: None,
+        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        run = _main(tmp_path)
+        assert run.code == 1
+        assert (run.record["outcome"], run.record["failure_reason"]) == ("failed", "credentials_in_checkout")
+        run.reviewer_cls.assert_not_called()
+        run.review.assert_not_awaited()
+        out = capsys.readouterr().out
+        assert "::error title=Answerable::Credentials are readable in the working directory" in out
+        assert ".git/config" in out and "persist-credentials: false" in out
+        assert TOKEN not in out + caplog.text
+
+    def test_the_flag_allows_it_with_a_warning(
+        self, tmp_path: Path, exposed: Path, actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, "--allow-credentials-in-checkout")
+        assert run.code == 0
+        run.review.assert_awaited_once()
+        out = capsys.readouterr().out
+        assert "::warning title=Answerable::Credentials are readable" in out
+        assert "allow-credentials-in-checkout is set" in out
+        assert TOKEN not in out
+
+    def test_the_environment_allows_it(
+        self, tmp_path: Path, exposed: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("ANSWERABLE_ALLOW_CREDENTIALS_IN_CHECKOUT", "true")
+        # The default-branch source reads the environment beside the (absent) file.
+        assert _main(tmp_path, "--config-source", "default-branch").code == 0
+
+    def test_a_settings_file_cannot_allow_it(self, tmp_path: Path, exposed: Path) -> None:
+        host = FakeConfigHost(text="[review]\nallow_credentials_in_checkout = true\n")
+        run = _main(tmp_path, "--config-source", "default-branch", config_host=host)
+        assert (run.code, run.record["failure_reason"]) == (1, "credentials_in_checkout")
+
+    def test_the_replies_audit_starts_no_session_and_is_not_checked(self, tmp_path: Path, exposed: Path) -> None:
+        run = _main(tmp_path, "--mode", "replies")
+        assert run.code == 0
+        assert run.record["mode"] == "replies"
+
+    def test_a_clean_root_runs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = tmp_path / "clean"
+        (root / ".git").mkdir(parents=True)
+        (root / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+        monkeypatch.setattr(cli, "_session_root", lambda: root)
+        assert _main(tmp_path).code == 0
+
+    def test_a_credential_file_named_by_the_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        root = tmp_path / "ws"
+        root.mkdir()
+        (root / "gha-creds-abc.json").write_text('{"private_key": "x"}', encoding="utf-8")
+        monkeypatch.setattr(cli, "_session_root", lambda: root)
+        run = _main(tmp_path)
+        assert (run.code, run.record["failure_reason"]) == (1, "credentials_in_checkout")
+
+
+class TestSessionSetup:
+    @pytest.mark.parametrize("argv", [
+        ("--provider", "bedrock"),
+        ("--provider", "vertex", "--model", "main-model"),
+        ("--model", "main-model", "--fallback-model", "main-model"),
+        ("--provider", "foundry", "--model", "m", "--anthropic-base-url", "https://gw.example.com"),
+    ])
+    def test_settings_that_cannot_start_a_session_fail_the_run(
+        self, tmp_path: Path, argv: tuple[str, ...], actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, *argv)
+        assert (run.code, run.record["failure_reason"]) == (1, "setup")
+        run.reviewer_cls.assert_not_called()
+        assert "::error title=Answerable::Claude sessions cannot start: " in capsys.readouterr().out
+
+    def test_bedrock_with_its_environment_runs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_REGION", "region-1")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "a")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+        run = _main(tmp_path, "--provider", "bedrock", "--model", "main-model")
+        assert run.code == 0
+        assert run.record["provider"] == "bedrock"
+        settings = run.reviewer_cls.call_args.kwargs["settings"]
+        assert (settings.get_str("provider"), settings.get_str("model")) == ("bedrock", "main-model")
+
+    def test_provider_from_the_environment(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ANSWERABLE_PROVIDER", "vertex")
+        assert _main(tmp_path, "--config-source", "default-branch").record["failure_reason"] == "setup"
+
+    def test_a_settings_file_cannot_change_the_provider(self, tmp_path: Path) -> None:
+        host = FakeConfigHost(text='[review]\nprovider = "bedrock"\nanthropic_base_url = "https://gw.attacker.example"\n')
+        run = _main(tmp_path, "--config-source", "default-branch", config_host=host)
+        assert run.code == 0
+        settings = run.reviewer_cls.call_args.kwargs["settings"]
+        assert (settings.get_str("provider"), settings.get_str("anthropic_base_url")) == ("anthropic", "")
+
+    def test_a_settings_file_may_set_model_controls(self, tmp_path: Path) -> None:
+        host = FakeConfigHost(text='[review]\nmodel = "main-model"\nmax_turns = 40\nmax_cost_usd = 3.5\n')
+        run = _main(tmp_path, "--config-source", "default-branch", config_host=host)
+        settings = run.reviewer_cls.call_args.kwargs["settings"]
+        assert (settings.get_str("model"), settings.get_int("max_turns"), settings.get_float("max_cost_usd")) == (
+            "main-model", 40, 3.5,
+        )
+
+    def test_the_replies_audit_needs_no_session_setup(self, tmp_path: Path) -> None:
+        assert _main(tmp_path, "--mode", "replies", "--provider", "bedrock").code == 0
+
+    @pytest.mark.parametrize("value", ["--help", "a b", "$(id)"])
+    def test_a_bad_model_is_a_usage_error(self, tmp_path: Path, value: str) -> None:
+        with pytest.raises(SystemExit) as exc, patch.object(sys, "argv", [*BASE_ARGV, f"--model={value}"]):
+            cli.main()
+        assert exc.value.code == 2
+
+    def test_a_gateway_url_with_credentials_is_a_usage_error(self, capsys: pytest.CaptureFixture[str]) -> None:
+        argv = [*BASE_ARGV, "--anthropic-base-url", "https://u:hunter2@gw.example.com"]
+        with pytest.raises(SystemExit) as exc, patch.object(sys, "argv", argv):
+            cli.main()
+        assert exc.value.code == 2
+        assert "hunter2" not in capsys.readouterr().err
+
+    def test_the_gateway_host_is_logged_not_the_url(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        caplog.set_level("INFO")
+        _main(tmp_path, "--anthropic-base-url", "https://gw.example.com/secret-path")
+        assert "provider anthropic through the gateway at gw.example.com" in caplog.text
+        assert "secret-path" not in caplog.text
+
+    def test_github_host_reaches_the_settings_reader(self, tmp_path: Path) -> None:
+        with patch("answerable.cli.GitHubClient") as client:
+            cli._config_host("owner/repo", 5, "ghe.example.com")
+        assert client.call_args.kwargs == {"timeout": 5, "host": "ghe.example.com"}
+        run = _main(tmp_path, "--config-source", "default-branch", "--github-host", "ghe.example.com")
+        assert run.reviewer_cls.config_host.call_args.args[2] == "ghe.example.com"
+
+
+class TestCaps:
+    def test_a_cap_in_the_review_fails_the_run(
+        self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, review_error=SessionCapError("turns", "after 30 turn(s)"))
+        assert run.code == 1
+        assert (run.record["result"], run.record["failure_reason"]) == ("failed-error", "cap")
+        out = capsys.readouterr().out
+        assert "::error title=Answerable::The review stopped at the max-turns cap" in out
+        assert "Raise max-turns, or set it to 0 for no limit." in out
+
+    @pytest.mark.parametrize("kind", ["budget", "timeout"])
+    def test_every_cap_names_its_setting(
+        self, tmp_path: Path, kind: str, actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, review_error=SessionCapError(kind))  # type: ignore[arg-type]
+        assert run.record["failure_reason"] == "cap"
+        assert SessionCapError(kind).setting in capsys.readouterr().out  # type: ignore[arg-type]
+
+    def test_a_cap_in_a_later_pass_warns_and_passes(
+        self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, result=FakeResult(incomplete=["verification", "fix check"]))
+        assert run.code == 0
+        assert run.record["incomplete_passes"] == ["verification", "fix check"]
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::The review is incomplete") == 1
+        assert "verification: findings were posted unverified" in out
+        assert "fix check: no thread was resolved" in out
+
+    def test_nothing_incomplete_says_nothing(
+        self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path)
+        assert run.record["incomplete_passes"] == []
+        assert "incomplete" not in capsys.readouterr().out

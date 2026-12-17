@@ -228,3 +228,43 @@ class TestAnnotate:
         report.annotate("error", "x", "message", note="custom")
         assert capsys.readouterr().out == ""
         assert report.notes == ["custom"]
+
+
+class TestSessionsInTheReport:
+    def _stats(self) -> RunStats:
+        return RunStats(
+            sessions=4, cost_usd=1.0, caps=Counter(turns=1, budget=1),
+            models=Counter({"main-model": 3, "spare-model": 1}), fallback_sessions=1,
+        )
+
+    def test_record(self) -> None:
+        report = _report(stats=self._stats(), provider="vertex")
+        report.incomplete = ["verification"]
+        report.finish(0)
+        record = report.record()
+        assert record["provider"] == "vertex"
+        assert record["models"] == ["main-model", "spare-model"]
+        assert (record["fallback_sessions"], record["session_caps"]) == (1, {"turns": 1, "budget": 1})
+        assert record["incomplete_passes"] == ["verification"]
+        assert isinstance(record["sdk_version"], str)
+
+    def test_summary(self) -> None:
+        report = _report(stats=self._stats())
+        report.finish(0)
+        text = report.summary_markdown()
+        assert "| Sessions served by another model | 1 |" in text
+        assert "| Sessions stopped at a cap | 2 |" in text
+        assert "Models: `main-model`, `spare-model`." in text
+
+    def test_quiet_without_caps_or_models(self) -> None:
+        report = _report(stats=RunStats(sessions=1))
+        report.finish(0)
+        text = report.summary_markdown()
+        assert "another model" not in text and "at a cap" not in text and "Models:" not in text
+
+    def test_a_hostile_model_name_stays_in_a_code_span(self) -> None:
+        report = _report(stats=RunStats(sessions=1, models=Counter({HOSTILE: 1})))
+        report.finish(0)
+        outside = _strip_code_spans(report.summary_markdown())
+        for bad in ("![", "<img", "@octocat", "](", "http", "::error"):
+            assert bad not in outside, bad

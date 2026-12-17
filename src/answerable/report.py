@@ -35,7 +35,7 @@ from typing import Any, Literal
 from answerable.config import ConfigLoad
 from answerable.gate import Result
 from answerable.sanitize import escape_annotation
-from answerable.sdk import RunStats
+from answerable.sdk import RunStats, sdk_versions
 
 logger = logging.getLogger("answerable")
 
@@ -135,6 +135,7 @@ class RunReport:
     job_summary: bool = True
     stats: RunStats | None = None
     config: ConfigLoad = field(default_factory=ConfigLoad)
+    provider: str = "anthropic"
     # Set as the run goes; None = not reached or not measured.
     result: Result | None = None
     exit_code: int | None = None
@@ -146,6 +147,8 @@ class RunReport:
     omitted_files: int | None = None
     reviewed_sha: str | None = None
     skipped_reason: str | None = None
+    # Passes after the review that stopped at a session cap.
+    incomplete: list[str] = field(default_factory=list)
     finished: float | None = None
     # Labelled counts for the summary table, in insertion order.
     counts: dict[str, int] = field(default_factory=dict)
@@ -206,6 +209,7 @@ class RunReport:
         """The run record: counts, names and fixed words only."""
         stats = self._stats()
         end = self.finished if self.finished is not None else time.time()
+        versions = sdk_versions()
         return {
             "time": datetime.fromtimestamp(self.started, UTC).isoformat(timespec="seconds"),
             "repo": self.repo,
@@ -226,6 +230,13 @@ class RunReport:
             "config_source": self.config.source if self.config.found and not self.config.parse_error else "none",
             "duration_seconds": round(end - self.started, 1),
             "estimated_cost_usd": stats.cost_usd,
+            "provider": self.provider,
+            "models": sorted(stats.models),
+            "fallback_sessions": stats.fallback_sessions,
+            "session_caps": dict(stats.caps),
+            "incomplete_passes": list(self.incomplete),
+            "sdk_version": versions.get("sdk"),
+            "claude_code_version": versions.get("claude_code"),
         }
 
     def write_run_record(self, path: str, log: logging.Logger | None = None) -> None:
@@ -315,6 +326,11 @@ class RunReport:
         stats = self._stats()
         if stats.sessions:
             rows.append(("Claude sessions", str(stats.sessions)))
+        if stats.fallback_sessions:
+            rows.append(("Sessions served by another model", str(stats.fallback_sessions)))
+        caps = sum(stats.caps.values())
+        if caps:
+            rows.append(("Sessions stopped at a cap", str(caps)))
         cost = self._cost()
         if cost is not None:
             rows.append(("Estimated cost (USD)", f"{cost:.2f}"))
@@ -330,7 +346,11 @@ class RunReport:
         if self.notes:
             lines += ["", "### Notes", ""]
             lines += [f"- {note}" for note in self.notes[:limit]]
-        lines += ["", self._config_line(), ""]
+        lines += ["", self._config_line()]
+        if stats.models:
+            models = ", ".join(md_code(name, 80) for name in sorted(stats.models)[:10])
+            lines += ["", f"Models: {models}."]
+        lines.append("")
         return "\n".join(lines)
 
     def _config_line(self) -> str:

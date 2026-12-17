@@ -55,7 +55,12 @@ The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
 inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs).
 Settings can also go in `answerable.toml` on your default branch; see
-[Configuration](docs/REFERENCE.md#configuration).
+[Configuration](docs/REFERENCE.md#configuration). To choose the model or cap
+turns, cost and time per run, see
+[Models, effort and caps](docs/REFERENCE.md#models-effort-and-caps). Amazon
+Bedrock, Google Vertex AI, Microsoft Foundry and LLM gateways are covered in
+[Providers and gateways](docs/REFERENCE.md#providers-and-gateways), and GitHub
+Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-server).
 
 ## How it works
 
@@ -108,12 +113,15 @@ Settings can also go in `answerable.toml` on your default branch; see
   normally your checkout. Reads outside it are refused, including through a
   symlink in the repository, and so is a file path written as `@/path` in the
   PR text or diff. This is Claude Code's own permission check, not an operating
-  system sandbox. It doesn't cover anything inside the checkout, such as a
-  token that `actions/checkout` left in `.git/config` (hence
-  `persist-credentials: false`), or some of Claude Code's own files: its
-  session files for this directory, task, team and agent-memory files from any
-  project, and its temp folder. Those are empty on a fresh GitHub-hosted
-  runner; on a self-hosted one,
+  system sandbox. Everything inside the checkout is readable, so the run
+  refuses to start when it finds credentials there: a token that
+  `actions/checkout` left in `.git/config` (hence `persist-credentials: false`),
+  a `gha-creds-*.json` file, or a file that `GOOGLE_APPLICATION_CREDENTIALS` or
+  `AWS_SHARED_CREDENTIALS_FILE` points at
+  ([details](docs/REFERENCE.md#claude-sessions)). Some of Claude Code's own
+  files are readable too: its session files for this directory, task, team and
+  agent-memory files from any project, and its temp folder. Those are empty on
+  a fresh GitHub-hosted runner; on a self-hosted one,
   [give each job its own](docs/REFERENCE.md#self-hosted-runners).
 - **Files in the pull request don't configure the reviewer.** User, project and
   local Claude Code settings aren't loaded, so hooks and permissions in
@@ -151,7 +159,9 @@ Settings can also go in `answerable.toml` on your default branch; see
 - **Pin what holds your secret.** Because the action receives an Anthropic
   credential, pin it to a full commit SHA
   (`uses: thomas-sodon/answerable-ai-review@<commit-sha>`) so a later change to
-  `main` cannot run with your secret unreviewed.
+  `main` cannot run with your secret unreviewed. The action installs the Claude
+  Agent SDK, the Claude Code CLI it bundles and their dependencies at the exact
+  versions in `constraints.txt`, so a pinned action always runs the same code.
 - **What leaves your runner.** The PR title, description and diff (and any file
   the model reads) are sent to Anthropic for the review. Pull requests from
   forks do not receive repository secrets, so the review step cannot run there.

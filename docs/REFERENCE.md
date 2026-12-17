@@ -5,6 +5,9 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 
 - [Credentials](#credentials)
 - [Claude sessions](#claude-sessions)
+- [Models, effort and caps](#models-effort-and-caps)
+- [Providers and gateways](#providers-and-gateways)
+- [GitHub Enterprise Server](#github-enterprise-server)
 - [CLI usage](#cli-usage)
 - [Exit codes](#exit-codes)
 - [Run record](#run-record)
@@ -18,8 +21,8 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 
 | Variable | Needed for |
 |---|---|
-| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`) |
-| `GH_TOKEN` / `GITHUB_TOKEN` (or a `gh auth login` session) | reading the PR, posting reviews, opening escalation issues |
+| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`). With `anthropic_base_url`, `ANTHROPIC_AUTH_TOKEN` also works. With another `provider`, that provider's credentials instead: see [Providers and gateways](#providers-and-gateways) |
+| `GH_TOKEN` / `GITHUB_TOKEN` (or a `gh auth login` session) | reading the PR, posting reviews, opening escalation issues. On a [GitHub Enterprise Server](#github-enterprise-server), `GH_ENTERPRISE_TOKEN` |
 
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
 unresolve them (GitHub refuses those mutations as FORBIDDEN, "Resource not accessible by integration", without it,
@@ -48,6 +51,31 @@ A call to any other tool, even one Claude Code refused, is logged and fails the
 run. A refused read outside the working directory doesn't fail it: the model
 sees the refusal and carries on.
 
+**Credentials in the working directory.** Before the first session the run
+looks for credentials the model could read there, and stops with exit `1` if it
+finds any:
+
+- a `.git/config` (or a submodule's or worktree's config, or a config file one
+  of them includes) with an `http.<url>.extraheader` holding an `Authorization`
+  header, which `actions/checkout` writes unless `persist-credentials: false`,
+  or a remote URL with a password in it. A config file outside the working
+  directory does not count unless a symlink inside it leads there;
+- a `gha-creds-*.json` file, which `google-github-actions/auth` writes into the
+  workspace by default;
+- a file inside the working directory named by `GOOGLE_APPLICATION_CREDENTIALS`,
+  `GOOGLE_GHA_CREDS_PATH`, `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`,
+  `AWS_SHARED_CREDENTIALS_FILE` or `AWS_WEB_IDENTITY_TOKEN_FILE`.
+
+The error names the file, never its content. Check out with
+`persist-credentials: false`, and keep credential files out of the working
+directory. When a step must write one into the workspace, check the pull
+request out into a subdirectory (`actions/checkout` with `path: pr`) and give
+the action `working-directory: pr`. `allow-credentials-in-checkout: true`
+(`--allow-credentials-in-checkout`, flags and environment only) runs anyway
+with a warning. That is unsafe: the pull request's text can ask the model to
+read the file and quote it. `--mode replies` starts no session and skips the
+check.
+
 **Unusable answers.** An answer that isn't readable JSON of the form the prompt
 asks for is asked for once more, in a fresh session. A review answer, including
 one for a part of a split review, needs a `findings` list whose entries each
@@ -58,6 +86,121 @@ what was wrong. If the second answer is unusable too, the run fails:
   were complete are printed to the log;
 - in verification, dedupe or the fix check, after the findings are posted, with
   nothing dropped or resolved on the strength of that answer.
+
+## Models, effort and caps
+
+| Setting | Default | Effect |
+|---|---|---|
+| `model` | empty: the built-in model (`REVIEW_MODEL` in `src/answerable/sdk.py`) | Model ID for every session. Every provider but `anthropic` needs it |
+| `fallback_model` | empty: none | Model Claude Code switches to when the model is overloaded or unavailable. It must differ from `model`, or the run stops with exit `1` |
+| `light_model` | empty: `model` | Model for the dedupe session only. The review, verification and fix check always use `model`: a wrongly resolved thread hides a real defect |
+| `effort` | `high` | Reasoning effort for every session: `low`, `medium`, `high`, `xhigh` or `max` |
+| `max_turns` | `0`: no limit | Most turns per session |
+| `max_cost_usd` | `0`: no limit | Most estimated cost of all the run's sessions together, in US dollars |
+| `session_timeout_minutes` | `0`: no limit | Most minutes per session |
+
+Write model IDs as your provider names them, for example `model: <model-id>`.
+The run record's `models` lists the models that served the sessions, as Claude
+Code reports them, and `fallback_sessions` counts the sessions the configured
+model didn't serve, such as ones the fallback model took over. The comparison is
+by exact ID, so an alias counts as another model. To fail rather than be served
+by another model, leave `fallback_model` empty and set
+`CLAUDE_CODE_NO_MODEL_FALLBACK=1` in the job's environment.
+
+**Budget.** With `max_cost_usd`, each session gets at most 90% of what is left
+of it, divided by the number of sessions starting together (the parts of a
+split review, and their verification and fix checks). A retry is held to what
+is left then. No session starts with less than $0.05 of its share. The cap is
+Claude Code's own estimate of the cost, which can go past it, hence the
+headroom. Every session counts, retried and failed ones too.
+
+**When a session reaches a cap** (`max_turns`, its share of `max_cost_usd`, or
+`session_timeout_minutes`), it is stopped and not retried, and its cost still
+counts:
+
+| Pass | Effect |
+|---|---|
+| The review, or a part of a split review | The run fails (exit `1`, `failure_reason` `cap`), with nothing posted |
+| Verification | Its findings are kept, unverified |
+| Dedupe | Its findings are kept |
+| Fix check | No thread is resolved |
+
+In the last three the run goes on, warns once that the review is incomplete,
+and lists the passes in the run record's `incomplete_passes`. That doesn't fail
+the run.
+
+## Providers and gateways
+
+`provider` picks where sessions are served from. It is read only from flags and
+the environment, never from a settings file.
+
+| `provider` | Needs in the environment | Notes |
+|---|---|---|
+| `anthropic` (default) | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | The Anthropic API |
+| `bedrock` | `AWS_REGION`, and `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN` | Amazon Bedrock. `aws-actions/configure-aws-credentials` sets the variables. `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` skips the credential check, for a gateway that signs requests |
+| `vertex` | `CLOUD_ML_REGION` and `ANTHROPIC_VERTEX_PROJECT_ID` | Google Vertex AI, with Application Default Credentials |
+| `foundry` | `ANTHROPIC_FOUNDRY_RESOURCE` or `ANTHROPIC_FOUNDRY_BASE_URL` | Microsoft Foundry, with `ANTHROPIC_FOUNDRY_API_KEY` or Microsoft Entra ID |
+
+Every provider but `anthropic` needs `model`, since model IDs differ between
+providers. The run sets `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or
+`CLAUDE_CODE_USE_FOUNDRY` for each session, and checks the variables above
+before the first one. A missing one stops the run with exit `1` and an error
+that names it. In the action, give the credentials as the step's or the job's
+`env`, or with the provider's own auth action, and leave `anthropic-api-key`
+empty:
+
+```yaml
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      - uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          provider: bedrock
+          model: <model-id>
+```
+
+`google-github-actions/auth` writes its credentials file into the workspace,
+where the run [refuses to start](#claude-sessions). Check the pull request out
+into a subdirectory and run the action there:
+
+```yaml
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: pr
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+      - uses: thomas-sodon/answerable-ai-review@v0
+        env:
+          CLOUD_ML_REGION: us-east5
+          ANTHROPIC_VERTEX_PROJECT_ID: my-project
+        with:
+          provider: vertex
+          model: <model-id>
+          working-directory: pr
+```
+
+`anthropic_base_url` sends the sessions of provider `anthropic` to an LLM
+gateway (`ANTHROPIC_BASE_URL`). It must be an `http` or `https` URL without a
+user name, password, query or fragment, and it is read only from flags and the
+environment. With it, the action also accepts `ANTHROPIC_AUTH_TOKEN` in the
+step's `env` instead of `anthropic-api-key`. For a gateway in front of another
+provider, set that provider's own variables, such as
+`ANTHROPIC_BEDROCK_BASE_URL`, in the job's environment.
+
+## GitHub Enterprise Server
+
+`github_host` (`--github-host`, input `github-host`, flags and environment only)
+is the host the `gh` CLI talks to. Empty means `GH_HOST`, else `github.com`. The
+action defaults it to the host of `github.server_url`, so on a GitHub Enterprise
+Server it needs no input. For a host other than `github.com` or a `*.ghe.com`
+one, `gh` reads the token from `GH_ENTERPRISE_TOKEN`; the action sets it from
+`github-token`, and the CLI from `GH_TOKEN` or `GITHUB_TOKEN`, unless it is
+already set.
 
 ### CLAUDE.md and Claude Code settings
 
@@ -121,6 +264,17 @@ answerable --repo owner/repo --pr 42 --config-source default-branch  # read answ
 | `--config-source` | `local` | Where the settings file comes from: `local` or `default-branch`. See [Configuration](#configuration) |
 | `--config-path PATH` | `answerable.toml` | Path of the settings file on the default branch, relative to the repository root |
 | `--job-summary`, `--no-job-summary` | on | Write a [job summary](#job-summary) when `$GITHUB_STEP_SUMMARY` is set |
+| `--model MODEL` | built-in | Model ID for every session. See [Models, effort and caps](#models-effort-and-caps) |
+| `--fallback-model MODEL` | none | Model to switch to when the model is overloaded or unavailable |
+| `--light-model MODEL` | `--model` | Model for the dedupe session only |
+| `--effort` | `high` | `low`, `medium`, `high`, `xhigh` or `max` |
+| `--max-turns N` | `0` (no limit) | Most turns per session |
+| `--max-cost-usd USD` | `0` (no limit) | Most estimated cost of all the run's sessions |
+| `--session-timeout-minutes N` | `0` (no limit) | Most minutes per session |
+| `--provider` | `anthropic` | `anthropic`, `bedrock`, `vertex` or `foundry`. See [Providers and gateways](#providers-and-gateways) |
+| `--anthropic-base-url URL` | none | An LLM gateway in front of the Anthropic API |
+| `--github-host HOST` | `GH_HOST`, else `github.com` | See [GitHub Enterprise Server](#github-enterprise-server) |
+| `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
@@ -290,6 +444,11 @@ single session, so the option costs nothing on small PRs.
 In every mode, a settings file that can't be read from the default branch also exits `1` (see
 [Configuration](#configuration)).
 
+In review mode and dry runs, these also exit `1` before any session starts: model or provider settings that cannot
+work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), and credentials
+readable in the working directory (see [Claude sessions](#claude-sessions)). So does a review session, or a part of a
+split review, that reaches a [session cap](#models-effort-and-caps).
+
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 
 A diff that can't be fetched fails the run; only a diff that was fetched and is
@@ -408,7 +567,7 @@ review:
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode) or `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
@@ -419,6 +578,12 @@ review:
 | `config_source` | Where the settings file came from: `default-branch`, `local`, or `none` (no file, or it did not parse) |
 | `duration_seconds` | Wall-clock time |
 | `estimated_cost_usd` | Sum of the costs the SDK reported; `null` if none did |
+| `provider` | The `provider` setting |
+| `models` | Models that served the sessions, as Claude Code reports them, sorted |
+| `fallback_sessions` | Sessions the configured model didn't serve |
+| `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
+| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check` |
+| `sdk_version`, `claude_code_version` | Versions of the Claude Agent SDK and of the Claude Code CLI it bundles |
 
 It holds no code, prompts, finding text, error messages or credentials. If it
 can't be written, the run logs a warning and its result doesn't change. A run
@@ -489,8 +654,20 @@ Each setting takes its value from the first of these that has one:
 | `job_summary` | boolean | `true` | `--job-summary` | `job-summary` |
 | `config_source` | `local` or `default-branch` | `local` | `--config-source` | `config` |
 | `config_path` | path | `answerable.toml` | `--config-path` | `config-path` |
+| `model` | model ID | empty (built-in) | `--model` | `model` |
+| `fallback_model` | model ID | empty (none) | `--fallback-model` | `fallback-model` |
+| `light_model` | model ID | empty (`model`) | `--light-model` | `light-model` |
+| `effort` | `low`, `medium`, `high`, `xhigh` or `max` | `high` | `--effort` | `effort` |
+| `max_turns` | integer, 0 or more | `0` (no limit) | `--max-turns` | `max-turns` |
+| `max_cost_usd` | number, 0 or more | `0` (no limit) | `--max-cost-usd` | `max-cost-usd` |
+| `session_timeout_minutes` | integer, 0 or more | `0` (no limit) | `--session-timeout-minutes` | `session-timeout-minutes` |
+| `provider` | `anthropic`, `bedrock`, `vertex` or `foundry` | `anthropic` | `--provider` | `provider` |
+| `anthropic_base_url` | URL | empty (none) | `--anthropic-base-url` | `anthropic-base-url` |
+| `github_host` | host | empty (`GH_HOST`, else `github.com`) | `--github-host` | `github-host` |
+| `allow_credentials_in_checkout` | boolean | `false` | `--allow-credentials-in-checkout` | `allow-credentials-in-checkout` |
 
-`config_source` and `config_path` are read only from flags and the environment, never from a settings file.
+`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host` and `allow_credentials_in_checkout`
+are read only from flags and the environment, never from a settings file.
 
 In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
 `true`, `false`, `1` or `0`, and an integer is written in digits. A blank variable is ignored. The run ignores a
@@ -511,6 +688,11 @@ verify_findings = true            # false = skip adversarial verification of fin
 dedupe_findings = true            # false = skip dedupe against existing PR feedback
 resolve_fixed_threads = true      # false = don't resolve threads whose defect is fixed
 job_summary = true                # false = write no job summary
+model = ""                        # empty = the built-in model
+effort = "high"
+max_turns = 0                     # 0 = no limit
+max_cost_usd = 0                  # 0 = no limit
+session_timeout_minutes = 0       # 0 = no limit
 ```
 
 ### Where the settings file comes from
@@ -549,8 +731,8 @@ Under GitHub Actions, a settings file inside the working directory is read only 
 `max_diff_chars` to `resolve_fixed_threads` in the table above. The run ignores any other setting in it, with a
 warning.
 
-The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
-`REVIEW_EFFORT`).
+The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answerable/sdk.py`; see
+[Models, effort and caps](#models-effort-and-caps).
 
 ## GitHub Action inputs
 
@@ -570,6 +752,12 @@ The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
 | `max-diff-chars`, `max-files`, `max-shards`, `gh-timeout` | empty | Passed through to the CLI |
 | `config` | empty | Empty or `default-branch` reads the settings file from the default branch. `off` reads no settings file. See [Configuration](#configuration) |
 | `config-path` | empty | Path of the settings file on the default branch; empty means `answerable.toml` |
+| `model`, `fallback-model`, `light-model`, `effort` | empty | See [Models, effort and caps](#models-effort-and-caps) |
+| `max-turns`, `max-cost-usd`, `session-timeout-minutes` | empty | Session caps; see [Models, effort and caps](#models-effort-and-caps) |
+| `provider`, `anthropic-base-url` | empty | See [Providers and gateways](#providers-and-gateways). With `provider` other than `anthropic`, no Anthropic credential is needed |
+| `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
+| `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
+| `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
 | `python-version` | `3.14` | Python used to run the reviewer |
 
 An empty input passes no flag, so the settings file decides, and without one the built-in default does (see the
@@ -585,6 +773,12 @@ forks do not receive repository secrets, so the review step cannot run there.
 The action runs `actions/setup-python`, which puts the chosen `python-version`
 on the job's `PATH`, so later steps in the same job use that Python too. Run
 the action last, or set up your own Python again after it, if that matters.
+
+The action installs the reviewer with `constraints.txt`, which pins the Claude
+Agent SDK, the Claude Code CLI it bundles, and every package they need to exact
+versions. So each version of the action runs the same code, and a new release
+of any of them reaches your workflow only with a new version of the action. The
+run record names the SDK and CLI versions.
 
 The examples use the moving `@v0` tag for brevity. Since the action
 receives an Anthropic credential, pin it to a full commit SHA in your own

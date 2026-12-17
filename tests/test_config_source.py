@@ -62,6 +62,7 @@ class FakeResult:
     persisting: list[object] = field(default_factory=list)
     fixed: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
 
 
 @dataclass

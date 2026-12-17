@@ -35,6 +35,8 @@ from claude_agent_sdk.types import (
     UserMessage,
 )
 
+from answerable.caps import RunBudget, SessionCapError, cap_of_subtype
+
 logger = logging.getLogger("answerable")
 
 _MAX_RETRIES = 3
@@ -224,11 +226,20 @@ class QueryUsage:
 
 @dataclass
 class RunStats:
-    """Totals over every session of a run, including retried and failed ones."""
+    """Totals over every session of a run, including retried and failed ones.
+
+    ``caps`` counts sessions stopped, or not started, by each cap
+    (:mod:`answerable.caps`).  ``models`` counts sessions per model that
+    served them, as the CLI reports (``ResultMessage.model_usage``), and
+    ``fallback_sessions`` those the configured model did not serve.
+    """
 
     sessions: int = 0
     tool_counts: Counter[str] = field(default_factory=Counter)
     cost_usd: float | None = None
+    caps: Counter[str] = field(default_factory=Counter)
+    models: Counter[str] = field(default_factory=Counter)
+    fallback_sessions: int = 0
 
 
 @dataclass
@@ -241,10 +252,18 @@ class QueryOptions:
     cwd: str | None = None
     max_turns: int | None = None
     model: str | None = None
+    fallback_model: str | None = None
     effort: Effort | None = None
     output_format: dict[str, Any] | None = None
     max_budget_usd: float | None = None
     stats: RunStats | None = None  # Updated in place as sessions run
+    # Set in the CLI's environment, over the inherited one (provider setup).
+    env: dict[str, str] | None = None
+    # Each attempt stops after this long (SessionCapError "timeout").
+    timeout_seconds: float | None = None
+    # The run's cost cap; each attempt reserves its share before it starts.
+    budget: RunBudget | None = None
+    budget_share: int = 1  # Sessions starting together that split the budget
 
 
 @dataclass
@@ -256,6 +275,7 @@ class QueryResult:
     usage: QueryUsage = field(default_factory=QueryUsage)
     rate_limit_events: list[str] = field(default_factory=list)
     structured_output: Any = None
+    models: list[str] = field(default_factory=list)  # Models that served it, sorted
 
     def parse_json(self) -> Any:
         """Extract and parse JSON from the response.
@@ -340,6 +360,64 @@ def _process_content_blocks(
                 matched.is_error = is_error
 
 
+# Model IDs as the run record may hold them; anything else is left out.
+_SAFE_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,255}")
+
+
+def _served_models(result: ResultMessage) -> tuple[list[str], set[str]]:
+    """The models that served *result*'s session, and their canonical IDs.
+
+    From ``model_usage``, keyed by the model as the CLI used it.  The CLI may
+    also list a small model it used for chores, so callers compare against
+    the configured model only.
+    """
+    usage = result.model_usage if isinstance(result.model_usage, dict) else {}
+    keys = sorted(k for k in usage if isinstance(k, str) and _SAFE_MODEL_RE.fullmatch(k))
+    canonical = {
+        entry["canonicalModel"] for entry in usage.values()
+        if isinstance(entry, dict) and isinstance(entry.get("canonicalModel"), str)
+    }
+    return keys, canonical
+
+
+def _record_models(stats: RunStats, result: ResultMessage, configured: str | None) -> list[str]:
+    """Count the models that served *result* in *stats*; flag a substitute."""
+    models, canonical = _served_models(result)
+    stats.models.update(models)
+    if configured and models and configured not in models and configured not in canonical:
+        stats.fallback_sessions += 1
+        logger.warning(
+            "Session served by %s, not the configured model %s",
+            ", ".join(models), _truncate(configured, 100),
+        )
+    return models
+
+
+def _session_cap(stats: RunStats, error: SessionCapError) -> SessionCapError:
+    """Count *error* in *stats* and log it; returns it for ``raise``."""
+    stats.caps[error.kind] += 1
+    logger.warning("Claude session: %s", error)
+    return error
+
+
+def sdk_versions() -> dict[str, str]:
+    """The Agent SDK's version and its bundled Claude Code's, where known."""
+    versions: dict[str, str] = {}
+    try:
+        from claude_agent_sdk import __version__ as sdk_version
+
+        versions["sdk"] = str(sdk_version)
+    except ImportError:  # pragma: no cover - every release has it
+        pass
+    try:
+        from claude_agent_sdk._cli_version import __cli_version__  # type: ignore[import-untyped]
+
+        versions["claude_code"] = str(__cli_version__)
+    except ImportError:
+        pass
+    return versions
+
+
 async def query(
     prompt: str,
     *,
@@ -350,29 +428,34 @@ async def query(
 
     Every session runs under :data:`_SESSION_LIMITS`.  A call to any other
     tool, even one the CLI refused, raises :class:`DisallowedToolError`.
+
+    A session stopped by ``max_turns``, by its share of the run's budget or
+    by ``timeout_seconds`` raises :class:`~answerable.caps.SessionCapError`,
+    and is not retried; so does an attempt the budget has no room for.
+    Every attempt's reported cost is added to the stats either way.
     """
     sdk_kwargs: dict[str, Any] = {"prompt": prompt}
     sdk_opts: dict[str, Any] = dict(_SESSION_LIMITS)
-    stats = RunStats()
+    opts = options if options is not None else QueryOptions()
+    stats = opts.stats if opts.stats is not None else RunStats()
     expected_tools = set(READ_ONLY_TOOLS)
     if system is not None:
         sdk_opts["system_prompt"] = system
-    if options is not None:
-        if options.stats is not None:
-            stats = options.stats
-        if options.cwd is not None:
-            sdk_opts["cwd"] = options.cwd
-        if options.max_turns is not None:
-            sdk_opts["max_turns"] = options.max_turns
-        if options.model is not None:
-            sdk_opts["model"] = options.model
-        if options.effort is not None:
-            sdk_opts["effort"] = options.effort
-        if options.output_format is not None:
-            sdk_opts["output_format"] = options.output_format
-            expected_tools.add(_STRUCTURED_OUTPUT_TOOL)
-        if options.max_budget_usd is not None:
-            sdk_opts["max_budget_usd"] = options.max_budget_usd
+    if opts.cwd is not None:
+        sdk_opts["cwd"] = opts.cwd
+    if opts.max_turns:  # 0 = no limit, as the CLI reads it
+        sdk_opts["max_turns"] = opts.max_turns
+    if opts.model is not None:
+        sdk_opts["model"] = opts.model
+    if opts.fallback_model and opts.fallback_model != opts.model:
+        sdk_opts["fallback_model"] = opts.fallback_model
+    if opts.effort is not None:
+        sdk_opts["effort"] = opts.effort
+    if opts.output_format is not None:
+        sdk_opts["output_format"] = opts.output_format
+        expected_tools.add(_STRUCTURED_OUTPUT_TOOL)
+    if opts.env:
+        sdk_opts["env"] = dict(opts.env)
 
     stderr_lines: list[str] = []
 
@@ -381,8 +464,6 @@ async def query(
         logger.warning("SDK CLI stderr: %s", line)
 
     sdk_opts["stderr"] = _stderr_callback
-
-    sdk_kwargs["options"] = ClaudeAgentOptions(**sdk_opts)
 
     last_exc: Exception | None = None
     attempt = 0
@@ -399,6 +480,17 @@ async def query(
             except asyncio.CancelledError:
                 logger.warning("Retry sleep interrupted by stale cancel scope, continuing")
 
+        # Recomputed per attempt, so a retry is held to what is left.
+        try:
+            reserved = opts.budget.reserve(opts.budget_share) if opts.budget is not None else None
+        except SessionCapError as exc:
+            raise _session_cap(stats, exc) from None
+        attempt_opts = dict(sdk_opts)
+        budgets = [b for b in (opts.max_budget_usd, reserved) if b is not None]
+        if budgets:
+            attempt_opts["max_budget_usd"] = round(min(budgets), 4)
+        sdk_kwargs["options"] = ClaudeAgentOptions(**attempt_opts)
+
         stats.sessions += 1
         last: ResultMessage | None = None
         try:
@@ -408,68 +500,68 @@ async def query(
             rate_limits: list[str] = []
 
             messages: Any = _query(**sdk_kwargs)
-            async for message in messages:
-                if isinstance(message, AssistantMessage):
-                    seen = len(tool_calls)
-                    _process_content_blocks(
-                        message.content, tool_calls, tool_call_by_id,
-                    )
-                    names = [call.name for call in tool_calls[seen:]]
-                    stats.tool_counts.update(names)
-                    unexpected = sorted(set(names) - expected_tools)
-                    if unexpected:
-                        logger.error(
-                            "Session called a tool it was not given: %s",
-                            ", ".join(unexpected),
-                        )
-                        # Stops the CLI now, not when the generator is collected.
-                        with contextlib.suppress(Exception):
-                            await messages.aclose()
-                        raise DisallowedToolError(
-                            f"session called a tool it was not given: {', '.join(unexpected)}",
-                        )
-                elif isinstance(message, UserMessage):
-                    if isinstance(message.content, list):
-                        _process_content_blocks(
-                            message.content, tool_calls, tool_call_by_id,
-                        )
-                elif isinstance(message, TaskStartedMessage):
-                    logger.debug("SDK task started: %s", message.description)
-                elif isinstance(message, TaskProgressMessage):
-                    msg_usage = message.usage or {}
-                    total_tokens = msg_usage.get("total_tokens", 0) if isinstance(msg_usage, dict) else 0
-                    tool_uses = msg_usage.get("tool_uses", 0) if isinstance(msg_usage, dict) else 0
-                    duration_ms = msg_usage.get("duration_ms", 0) if isinstance(msg_usage, dict) else 0
-                    logger.info(
-                        "SDK progress: %d tokens, %d tool uses, %dms%s",
-                        total_tokens,
-                        tool_uses,
-                        duration_ms,
-                        f", last tool: {message.last_tool_name}"
-                        if message.last_tool_name
-                        else "",
-                    )
-                    usage.total_tokens = total_tokens
-                    usage.tool_uses = tool_uses
-                    usage.duration_ms = duration_ms
-                elif isinstance(message, TaskNotificationMessage):
-                    logger.info("SDK task %s: %s", message.status, message.summary)
-                elif isinstance(message, RateLimitEvent):
-                    info = message.rate_limit_info
-                    status = getattr(info, "status", None) if info is not None else None
-                    status_str = status if status is not None else (str(info) if info is not None else "unknown")
-                    logger.warning("SDK rate limit: %s", status_str)
-                    rate_limits.append(status_str)
-                elif isinstance(message, StreamEvent):
-                    logger.debug("SDK stream event")
-                elif isinstance(message, ResultMessage):
-                    last = message
+            deadline = asyncio.timeout(opts.timeout_seconds) if opts.timeout_seconds else None
+            try:
+                async with deadline if deadline is not None else contextlib.nullcontext():
+                    async for message in messages:
+                        if isinstance(message, AssistantMessage):
+                            seen = len(tool_calls)
+                            _process_content_blocks(
+                                message.content, tool_calls, tool_call_by_id,
+                            )
+                            names = [call.name for call in tool_calls[seen:]]
+                            stats.tool_counts.update(names)
+                            unexpected = sorted(set(names) - expected_tools)
+                            if unexpected:
+                                logger.error(
+                                    "Session called a tool it was not given: %s",
+                                    ", ".join(unexpected),
+                                )
+                                # Stops the CLI now, not when the generator is collected.
+                                with contextlib.suppress(Exception):
+                                    await messages.aclose()
+                                raise DisallowedToolError(
+                                    f"session called a tool it was not given: {', '.join(unexpected)}",
+                                )
+                        elif isinstance(message, UserMessage):
+                            if isinstance(message.content, list):
+                                _process_content_blocks(
+                                    message.content, tool_calls, tool_call_by_id,
+                                )
+                        elif isinstance(message, TaskStartedMessage):
+                            logger.debug("SDK task started: %s", message.description)
+                        elif isinstance(message, TaskProgressMessage):
+                            _log_progress(message, usage)
+                        elif isinstance(message, TaskNotificationMessage):
+                            logger.info("SDK task %s: %s", message.status, message.summary)
+                        elif isinstance(message, RateLimitEvent):
+                            info = message.rate_limit_info
+                            status = getattr(info, "status", None) if info is not None else None
+                            status_str = status if status is not None else (str(info) if info is not None else "unknown")
+                            logger.warning("SDK rate limit: %s", status_str)
+                            rate_limits.append(status_str)
+                        elif isinstance(message, StreamEvent):
+                            logger.debug("SDK stream event")
+                        elif isinstance(message, ResultMessage):
+                            last = message
+            except TimeoutError:
+                if deadline is None or not deadline.expired():
+                    raise
+                with contextlib.suppress(Exception):
+                    await messages.aclose()
+                raise _session_cap(stats, SessionCapError(
+                    "timeout", f"no result within {opts.timeout_seconds:g}s",
+                )) from None
 
             if last is None:
                 return QueryResult(
                     response="", tool_calls=tool_calls, usage=usage,
                     rate_limit_events=rate_limits,
                 )
+            cap = cap_of_subtype(last.subtype) if last.is_error else None
+            if cap is not None:
+                # The CLI reported the cap but did not end with an error.
+                raise _session_cap(stats, SessionCapError(cap, f"after {last.num_turns} turn(s)"))
 
             usage.total_cost_usd = last.total_cost_usd
             usage.num_turns = last.num_turns
@@ -496,10 +588,20 @@ async def query(
                 usage=usage,
                 rate_limit_events=rate_limits,
                 structured_output=last.structured_output,
+                models=_served_models(last)[0],
             )
-        except DisallowedToolError:
+        except (DisallowedToolError, SessionCapError):
             raise
         except Exception as exc:
+            # The SDK raises ResultError (with the result's subtype) after a
+            # session the CLI stopped at a cap; older SDKs a plain ProcessError
+            # after the error result.  Neither is worth a retry.
+            cap = cap_of_subtype(getattr(exc, "subtype", None))
+            if cap is None and last is not None and last.is_error:
+                cap = cap_of_subtype(last.subtype)
+            if cap is not None:
+                turns = f"after {last.num_turns} turn(s)" if last is not None else ""
+                raise _session_cap(stats, SessionCapError(cap, turns)) from exc
             last_exc = exc
             if stderr_lines:
                 joined = "\n".join(stderr_lines)
@@ -517,5 +619,29 @@ async def query(
                 raise
             attempt += 1
         finally:
-            if last is not None and last.total_cost_usd is not None:
-                stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd
+            if last is not None:
+                if last.total_cost_usd is not None:
+                    stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd
+                _record_models(stats, last, opts.model)
+            if opts.budget is not None:
+                opts.budget.release(reserved)
+
+
+def _log_progress(message: TaskProgressMessage, usage: QueryUsage) -> None:
+    """Log a progress message and keep its counts in *usage*."""
+    msg_usage = message.usage or {}
+    total_tokens = msg_usage.get("total_tokens", 0) if isinstance(msg_usage, dict) else 0
+    tool_uses = msg_usage.get("tool_uses", 0) if isinstance(msg_usage, dict) else 0
+    duration_ms = msg_usage.get("duration_ms", 0) if isinstance(msg_usage, dict) else 0
+    logger.info(
+        "SDK progress: %d tokens, %d tool uses, %dms%s",
+        total_tokens,
+        tool_uses,
+        duration_ms,
+        f", last tool: {message.last_tool_name}"
+        if message.last_tool_name
+        else "",
+    )
+    usage.total_tokens = total_tokens
+    usage.tool_uses = tool_uses
+    usage.duration_ms = duration_ms
