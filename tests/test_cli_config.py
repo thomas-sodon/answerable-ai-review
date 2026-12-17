@@ -38,6 +38,20 @@ class TestConfigFiles:
             result = _load_review_defaults()
         assert result == {}
 
+    def test_a_missing_explicit_config_is_named_in_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        missing = tmp_path / "absent.toml"
+        monkeypatch.setenv("ANSWERABLE_CONFIG", str(missing))
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        (cwd / "answerable.toml").write_text("[review]\nmax_files = 4\n")
+        with patch("answerable.cli.Path.cwd", return_value=cwd):
+            result = _load_review_defaults()
+        assert result == {"max_files": 4}
+        (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert f"ANSWERABLE_CONFIG names {missing}, which is not a file" in warning.getMessage()
+
     def test_checkout_file_can_be_ignored_but_not_an_explicit_one(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

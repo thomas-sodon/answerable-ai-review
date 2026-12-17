@@ -285,15 +285,23 @@ def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
     """Load the [review] section from the first local config file that has one.
 
     Only the settings present in the file are returned.  A file that does not
-    parse is skipped, as before; with *load*, it and every setting left out
+    parse is skipped, as before, and so, with a warning, is an
+    ``ANSWERABLE_CONFIG`` path that is not a file; with *load*, the file that
+    does not parse and every setting left out
     (unknown, wrong type, not allowed from a file, or, for a file inside the
     checkout under GitHub Actions, anything but the eight legacy keys) are
     listed in ``load.ignored``.
     """
     ignored = load.ignored if load is not None else None
     deprecated = load.deprecated if load is not None else None
+    explicit = os.environ.get(CONFIG_ENV_VAR)
     for candidate in _config_candidates():
         if not candidate.is_file():
+            if explicit and candidate == Path(explicit):
+                logging.getLogger("answerable.cli").warning(
+                    "%s names %s, which is not a file; it is not read",
+                    CONFIG_ENV_VAR, safe_log(str(candidate)),
+                )
             continue
         try:
             data = tomllib.loads(candidate.read_text(encoding="utf-8"))
@@ -2231,6 +2239,13 @@ def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         parser.error("; ".join(problems))
     _configure_logging()
     log = logging.getLogger("answerable.cli")
+    # The run moves to the top of the repository below; a relative settings
+    # file or run record names a path where the command ran, as in every mode.
+    if args.run_record:
+        args.run_record = os.path.abspath(args.run_record)
+    explicit = os.environ.get(CONFIG_ENV_VAR)
+    if explicit:
+        os.environ[CONFIG_ENV_VAR] = os.path.abspath(explicit)
     report = RunReport(
         repo="", pr=None, version=__version__, mode="local", run_record_path=args.run_record,
     )

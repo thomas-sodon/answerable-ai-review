@@ -396,7 +396,9 @@ or a symlink to a directory, or a file that can't be read.
 
 Settings come from the flags, the `ANSWERABLE_*` environment and the local
 settings file (`ANSWERABLE_CONFIG`, else `answerable.toml` at the top of the
-repository); a setting a file may not set stays out of a file here too, and
+repository). A relative `ANSWERABLE_CONFIG` or `--run-record` names a path in
+the directory the command ran in, though the review runs from the top. A
+setting a file may not set stays out of a file here too, and
 `--config-source default-branch` is ignored. `dedupe_findings`,
 `resolve_fixed_threads` and `linked_issues` are off. The instructions,
 learnings and agent guideline files, and the root `.gitattributes`, are read
@@ -2197,7 +2199,9 @@ used:
 1. the path in `ANSWERABLE_CONFIG`;
 2. `./answerable.toml`, unless `ANSWERABLE_IGNORE_REPO_CONFIG` is `1`.
 
-A file that doesn't parse is skipped, and the run warns with its name and line.
+A file that doesn't parse is skipped, and the run warns with its name and line. A path in `ANSWERABLE_CONFIG` that
+isn't a file is skipped too, with a warning that names it. A relative path is read from the directory the command
+runs in.
 
 **`default-branch`** (the action's default). The run reads `config_path` from the repository's default branch
 through the GitHub API. It first resolves the branch to one commit and reads the file at that commit, so the whole

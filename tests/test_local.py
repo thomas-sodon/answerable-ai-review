@@ -9,6 +9,7 @@ stops, as in the action).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -438,6 +439,26 @@ class TestCli:
         with patch("answerable.cli._session_root", side_effect=lambda: seen.append(Path.cwd()) or Path.cwd()):
             _main(repo, cwd=repo / "sub")
         assert seen and all(p.resolve() == repo.resolve() for p in seen)
+
+    def test_relative_paths_are_read_from_where_the_command_ran(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The run moves to the top of the repository; a relative settings
+        # file or run record still names a path in the directory it ran in.
+        caplog.set_level(logging.INFO, logger="answerable.cli")
+        sub = repo / "sub"
+        sub.mkdir()
+        (sub / "my.toml").write_text('[review]\nfail_on = "bug"\n')
+        code, _, reviewer_class, _ = _main(
+            repo, "--run-record", "rec.json", findings=[_finding("nit")],
+            env={"ANSWERABLE_CONFIG": "my.toml"}, cwd=sub,
+        )
+        assert code == 0
+        assert reviewer_class.call_args.kwargs["settings"].get_str("fail_on") == "bug"
+        assert f"Settings file: {sub / 'my.toml'}" in caplog.text
+        assert not (repo / "rec.json").exists()
+        record = json.loads((sub / "rec.json").read_text())
+        assert (record["mode"], record["config_source"]) == ("local", "local")
 
     def test_credentials_in_the_repository_stop_the_run(self, repo: Path) -> None:
         _git(repo, "config", "http.https://github.com/.extraheader", "AUTHORIZATION: basic xyz")
