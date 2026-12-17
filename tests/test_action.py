@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from answerable.report import RunReport
-from answerable.settings import SPECS
+from answerable.settings import SPECS, SettingSpec
 
 ACTION = Path(__file__).resolve().parent.parent / "action.yml"
 TEXT = ACTION.read_text(encoding="utf-8")
@@ -174,7 +174,7 @@ class TestMapping:
 
     def test_config_off_and_path(self, tmp_path: Path) -> None:
         _, args, _ = _run(tmp_path, config="off", config_path="ci/a.toml")
-        assert _flags(args) == ["--mode", "review", "--config-source", "local", "--config-path", "ci/a.toml"]
+        assert _flags(args) == ["--mode", "review", "--config-source", "local", "--config-path=ci/a.toml"]
         _, args, _ = _run(tmp_path, config="default-branch")
         assert _flags(args)[2:] == ["--config-source", "default-branch"]
         code, _, out = _run(tmp_path, config="head")
@@ -253,8 +253,8 @@ class TestOutputSafetyInputs:
         )
         assert code == 0
         assert _flags(args)[4:] == [
-            "--allowed-link-domains", "docs.example.com,wiki.example.com",
-            "--sensitive-paths", "deploy/**", "--sensitive-paths-policy", "off",
+            "--allowed-link-domains=docs.example.com,wiki.example.com",
+            "--sensitive-paths=deploy/**", "--sensitive-paths-policy", "off",
         ]
 
     def test_empty_inputs_pass_nothing(self, tmp_path: Path) -> None:
@@ -295,7 +295,7 @@ class TestModelAndProviderInputs:
         )
         assert code == 0
         assert _flags(args)[4:] == [
-            "--model", "main-model", "--fallback-model", "spare-model", "--light-model", "light-model",
+            "--model=main-model", "--fallback-model=spare-model", "--light-model=light-model",
             "--effort", "xhigh", "--max-turns", "30", "--max-cost-usd", "2.5",
             "--session-timeout-minutes", "20",
         ]
@@ -303,13 +303,13 @@ class TestModelAndProviderInputs:
     def test_values_stay_one_argument(self, tmp_path: Path) -> None:
         # answerable validates the value; bash must not split or expand it.
         _, args, _ = _run(tmp_path, model="a b $(id) `id` --help")
-        assert _flags(args)[4:] == ["--model", "a b $(id) `id` --help"]
+        assert _flags(args)[4:] == ["--model=a b $(id) `id` --help"]
 
     @pytest.mark.parametrize("provider", ["bedrock", "vertex", "foundry"])
     def test_other_providers_need_no_anthropic_credential(self, tmp_path: Path, provider: str) -> None:
         code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, provider=provider, model="m")
         assert code == 0
-        assert _flags(args)[4:] == ["--model", "m", "--provider", provider]
+        assert _flags(args)[4:] == ["--model=m", "--provider", provider]
 
     def test_provider_from_the_environment(self, tmp_path: Path) -> None:
         code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": "", "ANSWERABLE_PROVIDER": "vertex"})
@@ -331,7 +331,7 @@ class TestModelAndProviderInputs:
         env = {"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "t"}
         code, args, _ = _run(tmp_path, env=env, anthropic_base_url="https://gw.example.com")
         assert code == 0
-        assert _flags(args)[4:] == ["--anthropic-base-url", "https://gw.example.com"]
+        assert _flags(args)[4:] == ["--anthropic-base-url=https://gw.example.com"]
         code, _, _ = _run(tmp_path, env={**env, "ANSWERABLE_ANTHROPIC_BASE_URL": "https://gw.example.com"})
         assert code == 0
 
@@ -349,10 +349,10 @@ class TestModelAndProviderInputs:
         )
         assert code == 0
         assert _flags(args)[4:] == [
-            "--include-paths", "src/**", "--exclude-paths", "docs/**,*.md",
+            "--include-paths=src/**", "--exclude-paths=docs/**,*.md",
             "--gitattributes-filter", "generated", "--skip-drafts",
-            "--skip-authors", "dependabot[bot], web-flow", "--skip-labels", "wip",
-            "--require-labels", "review", "--base-branches", "main",
+            "--skip-authors=dependabot[bot], web-flow", "--skip-labels=wip",
+            "--require-labels=review", "--base-branches=main",
         ]
         assert "--no-skip-drafts" in _run(tmp_path, skip_drafts="false")[1]
         code, _, out = _run(tmp_path, skip_drafts="yes")
@@ -405,7 +405,7 @@ class TestGitHubHost:
             tmp_path, {"GITHUB_SERVER_URL": "https://github.com"}, github_host="ghe.example.com:8443",
         )
         assert (host, token) == ("ghe.example.com:8443", "tok")
-        assert _flags(args)[4:] == ["--github-host", "ghe.example.com:8443"]
+        assert _flags(args)[4:] == ["--github-host=ghe.example.com:8443"]
 
     def test_an_enterprise_token_already_set_is_kept(self, tmp_path: Path) -> None:
         env = {"GITHUB_SERVER_URL": "https://ghe.example.com", "GH_ENTERPRISE_TOKEN": "own"}
@@ -520,6 +520,18 @@ class TestTeamInputs:
         assert "--no-context-paths-on-forks" in _run(tmp_path, context_paths_on_forks="false")[1]
         code, _, out = _run(tmp_path, context_paths_on_forks="yes")
         assert code == 1 and "must be true, false or empty" in out
+
+    # argparse reads a separate word that starts with '-' as an option, so
+    # `skip-labels: -skip-ai` passed as two words would exit 2 on every run.
+    FREE_FORM = tuple(s for s in SPECS if s.input and s.type in ("str", "list", "rules") and s.input != "marker-key")
+
+    @pytest.mark.parametrize("spec", FREE_FORM, ids=[s.input for s in FREE_FORM])
+    def test_a_value_with_a_leading_dash_reaches_the_cli_as_the_value(self, tmp_path: Path, spec: SettingSpec) -> None:
+        from answerable.cli import _build_parser
+
+        code, args, out = _run(tmp_path, **{spec.input.replace("-", "_"): "-skip-ai"})
+        assert code == 0, out
+        assert getattr(_build_parser().parse_args(args), spec.name) == "-skip-ai"
 
     def test_empty_team_inputs_pass_nothing(self, tmp_path: Path) -> None:
         _, args, _ = _run(tmp_path)

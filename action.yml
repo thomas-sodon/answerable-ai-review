@@ -516,10 +516,13 @@ runs:
         bool_arg verify-findings "$INPUT_VERIFY_FINDINGS"
         bool_arg dedupe-findings "$INPUT_DEDUPE_FINDINGS"
         bool_arg resolve-fixed-threads "$INPUT_RESOLVE_FIXED_THREADS"
+        # A free-form value (text, a list, a path, a name) goes as --flag=value,
+        # so one that starts with '-' stays a value. No choice starts with '-',
+        # and argparse reads a negative number as a value.
         [ -n "$INPUT_PROFILE" ] && args+=(--profile "$INPUT_PROFILE")
         [ -n "$INPUT_MIN_SEVERITY" ] && args+=(--min-severity "$INPUT_MIN_SEVERITY")
         [ -n "$INPUT_MIN_CONFIDENCE" ] && args+=(--min-confidence "$INPUT_MIN_CONFIDENCE")
-        [ -n "$INPUT_IGNORE_CATEGORIES" ] && args+=(--ignore-categories "$INPUT_IGNORE_CATEGORIES")
+        [ -n "$INPUT_IGNORE_CATEGORIES" ] && args+=(--ignore-categories="$INPUT_IGNORE_CATEGORIES")
         [ -n "$INPUT_PRE_EXISTING" ] && args+=(--pre-existing "$INPUT_PRE_EXISTING")
         [ -n "$INPUT_MAX_FINDINGS" ] && args+=(--max-findings "$INPUT_MAX_FINDINGS")
         bool_arg agent-prompt "$INPUT_AGENT_PROMPT"
@@ -528,28 +531,28 @@ runs:
         [ -n "$INPUT_MAX_FILES" ] && args+=(--max-files "$INPUT_MAX_FILES")
         [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
-        [ -n "$INPUT_CONFIG_PATH" ] && args+=(--config-path "$INPUT_CONFIG_PATH")
-        [ -n "$INPUT_ALLOWED_LINK_DOMAINS" ] && args+=(--allowed-link-domains "$INPUT_ALLOWED_LINK_DOMAINS")
-        [ -n "$INPUT_SENSITIVE_PATHS" ] && args+=(--sensitive-paths "$INPUT_SENSITIVE_PATHS")
+        [ -n "$INPUT_CONFIG_PATH" ] && args+=(--config-path="$INPUT_CONFIG_PATH")
+        [ -n "$INPUT_ALLOWED_LINK_DOMAINS" ] && args+=(--allowed-link-domains="$INPUT_ALLOWED_LINK_DOMAINS")
+        [ -n "$INPUT_SENSITIVE_PATHS" ] && args+=(--sensitive-paths="$INPUT_SENSITIVE_PATHS")
         [ -n "$INPUT_SENSITIVE_PATHS_POLICY" ] && args+=(--sensitive-paths-policy "$INPUT_SENSITIVE_PATHS_POLICY")
-        [ -n "$INPUT_INCLUDE_PATHS" ] && args+=(--include-paths "$INPUT_INCLUDE_PATHS")
-        [ -n "$INPUT_EXCLUDE_PATHS" ] && args+=(--exclude-paths "$INPUT_EXCLUDE_PATHS")
+        [ -n "$INPUT_INCLUDE_PATHS" ] && args+=(--include-paths="$INPUT_INCLUDE_PATHS")
+        [ -n "$INPUT_EXCLUDE_PATHS" ] && args+=(--exclude-paths="$INPUT_EXCLUDE_PATHS")
         [ -n "$INPUT_GITATTRIBUTES_FILTER" ] && args+=(--gitattributes-filter "$INPUT_GITATTRIBUTES_FILTER")
         bool_arg skip-drafts "$INPUT_SKIP_DRAFTS"
-        [ -n "$INPUT_SKIP_AUTHORS" ] && args+=(--skip-authors "$INPUT_SKIP_AUTHORS")
-        [ -n "$INPUT_SKIP_LABELS" ] && args+=(--skip-labels "$INPUT_SKIP_LABELS")
-        [ -n "$INPUT_REQUIRE_LABELS" ] && args+=(--require-labels "$INPUT_REQUIRE_LABELS")
-        [ -n "$INPUT_BASE_BRANCHES" ] && args+=(--base-branches "$INPUT_BASE_BRANCHES")
-        [ -n "$INPUT_MODEL" ] && args+=(--model "$INPUT_MODEL")
-        [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model "$INPUT_FALLBACK_MODEL")
-        [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model "$INPUT_LIGHT_MODEL")
+        [ -n "$INPUT_SKIP_AUTHORS" ] && args+=(--skip-authors="$INPUT_SKIP_AUTHORS")
+        [ -n "$INPUT_SKIP_LABELS" ] && args+=(--skip-labels="$INPUT_SKIP_LABELS")
+        [ -n "$INPUT_REQUIRE_LABELS" ] && args+=(--require-labels="$INPUT_REQUIRE_LABELS")
+        [ -n "$INPUT_BASE_BRANCHES" ] && args+=(--base-branches="$INPUT_BASE_BRANCHES")
+        [ -n "$INPUT_MODEL" ] && args+=(--model="$INPUT_MODEL")
+        [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model="$INPUT_FALLBACK_MODEL")
+        [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model="$INPUT_LIGHT_MODEL")
         [ -n "$INPUT_EFFORT" ] && args+=(--effort "$INPUT_EFFORT")
         [ -n "$INPUT_MAX_TURNS" ] && args+=(--max-turns "$INPUT_MAX_TURNS")
         [ -n "$INPUT_MAX_COST_USD" ] && args+=(--max-cost-usd "$INPUT_MAX_COST_USD")
         [ -n "$INPUT_SESSION_TIMEOUT_MINUTES" ] && args+=(--session-timeout-minutes "$INPUT_SESSION_TIMEOUT_MINUTES")
         [ -n "$INPUT_PROVIDER" ] && args+=(--provider "$INPUT_PROVIDER")
-        [ -n "$INPUT_ANTHROPIC_BASE_URL" ] && args+=(--anthropic-base-url "$INPUT_ANTHROPIC_BASE_URL")
-        [ -n "$INPUT_GITHUB_HOST" ] && args+=(--github-host "$INPUT_GITHUB_HOST")
+        [ -n "$INPUT_ANTHROPIC_BASE_URL" ] && args+=(--anthropic-base-url="$INPUT_ANTHROPIC_BASE_URL")
+        [ -n "$INPUT_GITHUB_HOST" ] && args+=(--github-host="$INPUT_GITHUB_HOST")
         # A secret: passed in the environment, never on the command line.
         [ -n "$INPUT_MARKER_KEY" ] && export ANSWERABLE_MARKER_KEY="$INPUT_MARKER_KEY"
         [ -n "$INPUT_TAMPER_CHECK" ] && args+=(--tamper-check "$INPUT_TAMPER_CHECK")
@@ -560,8 +563,7 @@ runs:
         bool_arg fail-on-incomplete "$INPUT_FAIL_ON_INCOMPLETE"
         [ -n "$INPUT_RESOLVERS" ] && args+=(--resolvers "$INPUT_RESOLVERS")
         [ -n "$INPUT_ANSWER_AUTHORS" ] && args+=(--answer-authors "$INPUT_ANSWER_AUTHORS")
-        [ -n "$INPUT_BOT_LOGIN" ] && args+=(--bot-login "$INPUT_BOT_LOGIN")
-        # Free text: --flag=value keeps a value that starts with '-' a value.
+        [ -n "$INPUT_BOT_LOGIN" ] && args+=(--bot-login="$INPUT_BOT_LOGIN")
         [ -n "$INPUT_REVIEW_INSTRUCTIONS" ] && args+=(--review-instructions="$INPUT_REVIEW_INSTRUCTIONS")
         [ -n "$INPUT_INSTRUCTIONS_FILE" ] && args+=(--instructions-file="$INPUT_INSTRUCTIONS_FILE")
         [ -n "$INPUT_LEARNINGS_FILE" ] && args+=(--learnings-file="$INPUT_LEARNINGS_FILE")
