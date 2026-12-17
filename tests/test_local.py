@@ -30,6 +30,7 @@ from answerable.local import (
     repo_root,
 )
 from answerable.review import PRReviewer, ReviewFinding, ReviewResult
+from answerable.scope import Coverage
 from answerable.sdk import RunStats
 from answerable.settings import Settings
 
@@ -106,6 +107,24 @@ class TestDiff:
         (repo / "big.txt").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
         assert "big.txt" not in local_diff(repo, uncommitted=True).text
 
+    @pytest.mark.parametrize("base", [None, "main"])
+    def test_untracked_files_left_out_are_in_the_coverage(self, repo: Path, base: str | None) -> None:
+        (repo / "big.txt").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
+        for name in ("u1.py", "u2.py", "u3.py"):
+            (repo / name).write_text("x = 1\n")
+        with patch("answerable.local.MAX_UNTRACKED_FILES", 3):
+            diff = local_diff(repo, base=base, uncommitted=True)
+        assert "+++ b/u1.py" in diff.text and "+++ b/u2.py" in diff.text
+        assert "u3.py" not in diff.text
+        assert diff.omitted == (("big.txt", "size"), ("u3.py", "max-files"))
+        assert diff.coverage == Coverage(files=2, omitted=list(diff.omitted))
+        assert not diff.coverage.complete
+
+    def test_a_committed_diff_leaves_nothing_out(self, repo: Path) -> None:
+        (repo / "big.txt").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
+        diff = local_diff(repo)
+        assert diff.omitted == () and diff.coverage.complete
+
     def test_repository_configuration_runs_no_program(self, repo: Path, tmp_path: Path) -> None:
         marker = tmp_path / "ran"
         script = tmp_path / "evil.sh"
@@ -174,7 +193,23 @@ class TestReviewLocal:
         with patch.object(PRReviewer, "_review_diff", full):
             result = await reviewer.review_local("diff --git a/x b/x\n+1\n")
         assert result.summary == "ok"
-        full.assert_awaited_once_with(0, "diff --git a/x b/x\n+1\n", fix_check=False)
+        full.assert_awaited_once_with(0, "diff --git a/x b/x\n+1\n", fix_check=False, listed=None)
+
+    async def test_what_reading_left_out_is_in_the_coverage(self) -> None:
+        reviewer = PRReviewer("local/repository", code_host=LocalHost("t"))  # type: ignore[arg-type]
+        listed = Coverage(files=1, omitted=[("big.py", "size")])
+        full = AsyncMock(return_value=ReviewResult(summary="ok", whole_diff=False))
+        with patch.object(PRReviewer, "_review_diff", full):
+            await reviewer.review_local("diff --git a/x b/x\n+1\n", listed=listed)
+        full.assert_awaited_once_with(0, "diff --git a/x b/x\n+1\n", fix_check=False, listed=listed)
+
+    async def test_only_files_left_out_is_incomplete_and_starts_no_session(self) -> None:
+        reviewer = PRReviewer("local/repository", code_host=LocalHost("t"))  # type: ignore[arg-type]
+        listed = Coverage(files=1, omitted=[("big.py", "size")])
+        with patch("answerable.review.query", side_effect=AssertionError("no session")):
+            result = await reviewer.review_local("", listed=listed)
+        assert result.summary.startswith("Nothing to review")
+        assert result.coverage is listed and not result.complete
 
     async def test_an_empty_diff_starts_no_session(self) -> None:
         reviewer = PRReviewer("local/repository", code_host=LocalHost("t"))  # type: ignore[arg-type]
@@ -203,9 +238,12 @@ def _main(
     if record.exists():
         record.unlink()
     reviewer = MagicMock(stats=RunStats())
-    # As the real one does, the result carries the diff it reviewed.
-    reviewer.review_local = AsyncMock(side_effect=lambda diff: ReviewResult(
-        summary="Looked at it", findings=findings or [], whole_diff=True, diff=diff,
+    # As the real one does, the result carries the diff it reviewed and what
+    # reading it left out.
+    reviewer.review_local = AsyncMock(side_effect=lambda diff, listed=None: ReviewResult(
+        summary="Looked at it", findings=findings or [], diff=diff,
+        coverage=listed if listed is not None else Coverage(),
+        whole_diff=listed is None or listed.complete,
     ))
     reviewer_class = MagicMock(return_value=reviewer)
     old = Path.cwd()
@@ -256,6 +294,18 @@ class TestCli:
         assert [f["blocking"] for f in data["findings"]] == [True, True]
         assert data["findings"][0]["title"] == "Division by zero"
         assert (data["result"], data["exit_code"]) == ("failed-findings", 1)
+
+    def test_a_large_untracked_file_makes_the_review_incomplete(self, repo: Path) -> None:
+        (repo / "big.py").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
+        code, out, reviewer_class, _ = _main(repo, "--uncommitted", "--json")
+        assert code == 0
+        assert json.loads(out)["complete"] is False
+        listed = reviewer_class.return_value.review_local.await_args.kwargs["listed"]
+        assert listed.omitted == [("big.py", "size")]
+        code, out, _, record = _main(repo, "--uncommitted", "--json", "--fail-on-incomplete")
+        assert code == 1
+        assert json.loads(out)["result"] == "failed-incomplete"
+        assert record is not None and record["result"] == "failed-incomplete"
 
     def test_json_output_cannot_issue_workflow_commands(self, repo: Path) -> None:
         # The runner reads "##[cmd]" anywhere in a stdout line; entities decode to it.

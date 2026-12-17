@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from answerable.github import BranchHead
+from answerable.scope import Coverage
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +108,8 @@ def _commit(root: Path, ref: str) -> str | None:
 @dataclass(frozen=True)
 class LocalDiff:
     """A local diff: its text, what it compares (for the log and the JSON
-    output), the commit ``HEAD`` points at, and the commit subjects since
-    the merge base."""
+    output), the commit ``HEAD`` points at, the commit subjects since the
+    merge base, and the untracked files it could not hold."""
 
     text: str
     base: str
@@ -116,6 +117,13 @@ class LocalDiff:
     head: str
     uncommitted: bool
     subjects: tuple[str, ...] = ()
+    # Untracked files left out of ``text``: ``(path, "size" | "max-files")``.
+    omitted: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def coverage(self) -> Coverage:
+        """What reading the diff left out, for the review's coverage."""
+        return Coverage(files=len(self.omitted), omitted=list(self.omitted))
 
     @property
     def title(self) -> str:
@@ -140,27 +148,34 @@ def _merge_base(root: Path, base: str | None) -> tuple[str, str]:
     )
 
 
-def _untracked(root: Path) -> str:
+def _untracked(root: Path) -> tuple[str, list[tuple[str, str]]]:
     """Diffs that add each untracked, not ignored file (at most
-    :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`)."""
-    names = [n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n]
+    :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`),
+    and the files left out: ``(path, "size")`` for one too large,
+    ``(path, "max-files")`` for those past the first files."""
+    names = sorted(
+        n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n
+    )
     if len(names) > MAX_UNTRACKED_FILES:
         logger.warning(
             "%d untracked files; only the first %d are reviewed", len(names), MAX_UNTRACKED_FILES,
         )
+    omitted: list[tuple[str, str]] = []
     parts: list[str] = []
-    for name in sorted(names)[:MAX_UNTRACKED_FILES]:
+    for name in names[:MAX_UNTRACKED_FILES]:
         path = root / name
         try:
             if not path.is_symlink() and path.stat().st_size > MAX_UNTRACKED_BYTES:
                 logger.warning("Untracked file %s is larger than 1 MB; not reviewed", name)
+                omitted.append((name, "size"))
                 continue
         except OSError:
             continue
         parts.append(_git(
             ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root, ok=(0, 1),
         ))
-    return "".join(parts)
+    omitted += [(name, "max-files") for name in names[MAX_UNTRACKED_FILES:]]
+    return "".join(parts), omitted
 
 
 def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False) -> LocalDiff:
@@ -168,12 +183,20 @@ def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False
     head = _commit(root, "HEAD")
     if head is None:
         raise LocalError("HEAD names no commit yet")
+    omitted: list[tuple[str, str]] = []
     if uncommitted and base is None:
-        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root) + _untracked(root)
-        return LocalDiff(text=text, base="HEAD", merge_base=None, head=head, uncommitted=True)
+        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root)
+        untracked, omitted = _untracked(root)
+        text += untracked
+        return LocalDiff(
+            text=text, base="HEAD", merge_base=None, head=head, uncommitted=True,
+            omitted=tuple(omitted),
+        )
     name, merge_base = _merge_base(root, base)
     if uncommitted:
-        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root) + _untracked(root)
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root)
+        untracked, omitted = _untracked(root)
+        text += untracked
     else:
         text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root)
     subjects = _git(
@@ -181,7 +204,7 @@ def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False
     ).splitlines()
     return LocalDiff(
         text=text, base=name, merge_base=merge_base, head=head, uncommitted=uncommitted,
-        subjects=tuple(s for s in subjects if s.strip()),
+        subjects=tuple(s for s in subjects if s.strip()), omitted=tuple(omitted),
     )
 
 

@@ -2244,17 +2244,23 @@ class PRReviewer:
         result.checkout = checkout
         return result
 
-    async def review_local(self, diff: str) -> ReviewResult:
+    async def review_local(self, diff: str, *, listed: Coverage | None = None) -> ReviewResult:
         """Review a local *diff* (:mod:`answerable.local`): the review and
         verification sessions only.
 
         No dedupe, fix check or posting follows, and the host is asked for
         nothing but the change's title and description
-        (:class:`~answerable.local.LocalHost`).
+        (:class:`~answerable.local.LocalHost`).  *listed* is what reading
+        the diff left out (:attr:`~answerable.local.LocalDiff.coverage`).
         """
         self.stage = "fetch"
         if diff.strip():
-            result = await self._review_diff(0, diff, fix_check=False)
+            result = await self._review_diff(0, diff, fix_check=False, listed=listed)
+        elif listed is not None and listed.not_reviewed:
+            result = ReviewResult(
+                summary="Nothing to review: every changed file was over the size or file limits.",
+                coverage=listed, whole_diff=listed.complete,
+            )
         else:
             result = ReviewResult(summary="No changes to review.", whole_diff=True)
         self.stage = "done"

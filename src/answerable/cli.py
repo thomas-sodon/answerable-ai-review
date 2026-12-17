@@ -2051,7 +2051,7 @@ def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         report.stats = reviewer.stats
         log.info("Reviewing %s", safe_log(diff.title))
         try:
-            result = asyncio.run(reviewer.review_local(diff.text))
+            result = asyncio.run(reviewer.review_local(diff.text, listed=diff.coverage))
         except SessionCapError as exc:
             _fail_cap(exc, log, report)
         except Exception as exc:

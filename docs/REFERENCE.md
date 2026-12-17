@@ -380,6 +380,10 @@ a Claude credential like any review.
 | `answerable --local --uncommitted` | The working tree and index against `HEAD`, with untracked files that are not ignored (at most 1,000, each at most 1 MB) |
 | `answerable --local --base REF --uncommitted` | The working tree against the merge base of `REF` and `HEAD` |
 
+An untracked file over 1 MB, or past the first 1,000 by name, is *not reviewed*
+([What the review covered](#what-the-review-covered)): the review is incomplete, and with `fail-on-incomplete` the run
+fails.
+
 Settings come from the flags, the `ANSWERABLE_*` environment and the local
 settings file (`ANSWERABLE_CONFIG`, else `answerable.toml` at the top of the
 repository); a setting a file may not set stays out of a file here too, and
@@ -862,7 +866,8 @@ files in subdirectories are not read. A file that can't be read leaves no file o
 The run tracks every file the review didn't read in full:
 
 - *left out*: by the rules above. These don't make the review incomplete.
-- *not reviewed*: past `max_files` or the size limits, or with no diff from GitHub (see below).
+- *not reviewed*: past `max_files` or the size limits, or with no diff from GitHub (see below); with
+  `--local --uncommitted`, an untracked file over 1 MB or past the first 1,000.
 - *reviewed in part*: cut short at the size limits, marked `[truncated]` where its text stops.
 
 A posted review ends with a line such as `**Not reviewed:** 3 files (lockfiles: 1, over the size limits: 2): …`,
