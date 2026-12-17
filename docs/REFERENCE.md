@@ -413,7 +413,7 @@ jobs:
       actions: write        # re-run the check's job
       checks: read
       contents: read
-      pull-requests: write  # reactions and the help comment
+      pull-requests: write  # reactions, the help comment and the note on forks
     # The wait for a running check is bounded at 40 minutes, inside this limit.
     timeout-minutes: 45
     steps:
@@ -433,8 +433,12 @@ What happens, in order:
    `confused` reaction and nothing else, and the run passes. If that cannot be
    read, the run fails (exit 1) with a `confused` reaction.
 3. The comment gets an `eyes` reaction.
-4. A pull request from a fork is refused (exit 0, a notice, `confused`):
-   re-running its jobs would run the fork's code on a maintainer's comment.
+4. A pull request from a fork is refused, as the replies workflow's
+   overflow-ack job refuses it: re-running its jobs would run the fork's code
+   on a maintainer's comment. Nothing is re-run and the run passes (exit 0).
+   The pull request gets one comment saying that commands do not run on forks
+   (a comment that fails to post is only a warning), the log and a notice say
+   so too, and the command gets `confused`. `help` is refused the same way.
 5. `help` posts its comment. `review` and `recheck` take the newest check of
    that name from GitHub Actions on the pull request's head commit, and wait
    until it and its whole workflow run have finished (a job can only be re-run

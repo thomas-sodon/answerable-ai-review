@@ -3,7 +3,8 @@
 Attack cases: a bot, the reviewer identity, someone without push access,
 an account that cannot be told, a fork, an edited comment, and a push
 during the wait.  None of them may make Answerable write anything but a
-``confused`` reaction.
+``confused`` reaction, and on a fork, once the commenter passed the checks,
+the ``eyes`` reaction and one note saying commands do not run there.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from hosts import MAINTAINER, REVIEWER
 
 from answerable import cli, commands
 from answerable.commands import (
+    FORK_NOTE,
     HELP_TEXT,
     CommandError,
     CommandEvent,
@@ -228,16 +230,41 @@ class TestAuthorization:
         assert _run(host).code == 1
         assert host.writes() == [("add_reaction", 77, "confused")]
 
-    def test_a_fork_is_refused(self) -> None:
+    @pytest.mark.parametrize("command", ["review", "recheck"])
+    def test_a_fork_is_refused_with_a_note(self, command: str) -> None:
         host = FakeHost(head=PRHead(SHA, True))
-        assert _run(host) == Outcome(0, "fork")
-        assert host.reactions() == ["eyes", "confused"]
-        assert not any(c[0] in ("rerun_job", "create_issue_comment", "list_check_runs") for c in host.calls)
+        assert _run(host, command) == Outcome(0, "fork")
+        assert host.writes() == [
+            ("add_reaction", 77, "eyes"),
+            ("create_issue_comment", 5, FORK_NOTE),
+            ("add_reaction", 77, "confused"),
+        ]
+        assert not any(c[0] == "list_check_runs" for c in host.calls)
 
     def test_a_fork_cannot_get_help_either(self) -> None:
         host = FakeHost(head=PRHead(SHA, True))
         assert _run(host, "help").result == "fork"
-        assert not any(c[0] == "create_issue_comment" for c in host.calls)
+        assert [c for c in host.calls if c[0] == "create_issue_comment"] == [
+            ("create_issue_comment", 5, FORK_NOTE),
+        ]
+
+    def test_the_fork_note_is_written_after_the_checks(self) -> None:
+        host = FakeHost(head=PRHead(SHA, True))
+        _run(host)
+        names = [c[0] for c in host.calls]
+        assert names.index("get_push_permission") < names.index("create_issue_comment")
+
+    def test_an_unauthorized_command_on_a_fork_gets_no_note(self) -> None:
+        host = FakeHost(head=PRHead(SHA, True), push=False)
+        assert _run(host) == Outcome(0, "unauthorized")
+        assert host.writes() == [("add_reaction", 77, "confused")]
+
+    def test_a_failed_fork_note_is_only_a_warning(self, caplog: pytest.LogCaptureFixture) -> None:
+        host = FakeHost(head=PRHead(SHA, True))
+        host.fail["create_issue_comment"] = GitHubError("no")
+        assert _run(host) == Outcome(0, "fork")
+        assert host.reactions() == ["eyes", "confused"]
+        assert "Could not post the note" in caplog.text
 
     def test_a_head_that_cannot_be_told_fails(self) -> None:
         host = FakeHost(head=MagicMock())
@@ -530,6 +557,15 @@ class TestCli:
         code, record, host, _ = _main(tmp_path, host=FakeHost(push=False))
         assert code == 0 and record["command_result"] == "unauthorized"
         assert host.writes() == [("add_reaction", 77, "confused")]
+
+    def test_a_fork_passes_with_a_note(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        code, record, host, _ = _main(tmp_path, host=FakeHost(head=PRHead(SHA, True)))
+        assert code == 0 and record["command_result"] == "fork"
+        assert ("create_issue_comment", 5, FORK_NOTE) in host.calls
+        assert not any(c[0] == "rerun_job" for c in host.calls)
+        assert "::notice" in capsys.readouterr().out
 
     def test_a_failure_fails_the_run(self, tmp_path: Path) -> None:
         host = FakeHost()

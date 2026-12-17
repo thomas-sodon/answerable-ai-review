@@ -16,10 +16,13 @@ on a pull request; the action, run with ``mode: command`` on the
 Before anything is written, the commenter must be a person (not a bot),
 not the reviewer identity, and have push access to the repository;
 otherwise the command gets a ``confused`` reaction and nothing else, and
-the run passes.  A pull request from a fork is refused the same way, as the
-overflow-ack job does: re-running its jobs would run the fork's code on a
-maintainer's comment.  An accepted command gets ``eyes`` at once, and
-``+1`` once done (``confused`` when nothing was done).
+the run passes.  An accepted command gets ``eyes`` at once, and ``+1`` once
+done (``confused`` when nothing was done).  On a pull request from a fork,
+nothing is re-run and the run passes, as the overflow-ack job does:
+re-running its jobs would run the fork's code on a maintainer's comment.
+The pull request gets one comment saying so (:data:`FORK_NOTE`), posted
+only once the commenter passed the checks above; the log and a notice say
+it too, and the command gets ``confused``.
 
 A re-run mirrors the overflow-ack job of the replies workflow: the newest
 check of that name from GitHub Actions on the head commit; a job can be
@@ -72,6 +75,14 @@ with push access can use them.
 
 A re-run waits for the check's workflow run to finish first. Pull requests \
 from forks are not re-run.
+"""
+
+# The note a command on a pull request from a fork gets, in place of what it
+# asked for.
+FORK_NOTE = """\
+**Answerable:** comment commands do not run on pull requests from forks, so \
+nothing was done. Re-running a fork's checks on a maintainer's comment would \
+run the fork's code.
 """
 
 # What a command run ended as (the run record's command_result).
@@ -215,6 +226,14 @@ def _react(host: CommandHost, comment_id: int, content: str) -> None:
         logger.warning("Could not add the %s reaction to the command", content, exc_info=True)
 
 
+def _note(host: CommandHost, number: int, body: str) -> None:
+    """Post a note on the pull request; a failure is only a warning."""
+    try:
+        host.create_issue_comment(number, body)
+    except Exception:
+        logger.warning("Could not post the note on PR #%d", number, exc_info=True)
+
+
 def _head(host: CommandHost, number: int) -> PRHead:
     head = host.get_pr_head(number)
     if not isinstance(head, PRHead):
@@ -314,6 +333,7 @@ def run_command(
         head = _head(host, event.number)
         if head.cross_repository:
             logger.info("PR #%d is from a fork; comment commands do not run on it", event.number)
+            _note(host, event.number, FORK_NOTE)
             _react(host, event.comment_id, "confused")
             return Outcome(0, "fork")
         if command == "help":
