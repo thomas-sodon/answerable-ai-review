@@ -742,6 +742,14 @@ def _states_dispute(body: str) -> bool:
     )
 
 
+def _states_change(body: str) -> bool:
+    """Whether a line of *body* says that the finding is fixed or tracked."""
+    return any(
+        _line_fixes(line) or _tracks(line) or (_tool_phrase(line) or "").startswith(("Fixed", "Tracked"))
+        for line in _prose_lines(body)
+    )
+
+
 # Printed under the overflow list.  These findings have no thread to reply on,
 # and nothing else on the PR says that an answer has a set form.  Outside the
 # sentinel pair, so it is not part of the block consumers parse.  It must never
@@ -1740,23 +1748,27 @@ class PRReviewer:
         Either the reviewer accepted the dispute, or it didn't and someone who may
         answer overruled it by resolving the thread.  A later "fixed", "tracked"
         or "reopened" by someone who may answer ends that: a bug found again is
-        then news.  A copy of the reviewer's reply by a bot that may not answer
-        doesn't count, as it would hide the bug.
+        then news.  The reviewer's reply has to follow a dispute by someone who
+        may answer, and be by a bot or someone who may answer: a copy on a thread
+        made to look like a finding would hide the bug.
         """
         replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
-        for body, author in reversed(replies):
+        own = self._reviewer_login(thread)
+        for idx, (body, author) in reversed(list(enumerate(replies))):
             if body.startswith(_REVIEWER_NOTE_MARKERS):
-                if author not in (self._reviewer_login(thread), _REVIEWER_LOGIN) and not self._can_answer(
-                    author, unread=False,
+                if not (
+                    author == _REVIEWER_LOGIN or (author == own and own.endswith("[bot]"))
+                    or self._can_answer(author, unread=False)
                 ):
                     continue
-                if body.startswith(_DISPUTE_REJECTED_MARKER):
-                    return self._can_answer(thread.resolved_by, unread=False)
-                return body.startswith(_DISPUTE_ACCEPTED_MARKER)
-            said = _read_reply(body)
-            if said == REPLY_ANSWERS and _states_dispute(body):
-                continue
-            if said in (REPLY_ANSWERS, REPLY_REOPENS) and self._can_answer(author, unread=True):
+                return self._dispute_in(replies[:idx]) is not None and (
+                    body.startswith(_DISPUTE_ACCEPTED_MARKER)
+                    or (
+                        body.startswith(_DISPUTE_REJECTED_MARKER)
+                        and self._can_answer(thread.resolved_by, unread=False)
+                    )
+                )
+            if (_read_reply(body) == REPLY_REOPENS or _states_change(body)) and self._can_answer(author, unread=True):
                 return False
         return False
 
@@ -2398,12 +2410,13 @@ class PRReviewer:
     def _last_reviewer_marker(self, thread: ReviewThread) -> str | None:
         """Return the marker opening the reviewer's latest reply on *thread*.
 
-        Only the reviewer's own replies (:data:`_REVIEWER_NOTE_MARKERS`) count.
+        Only the reviewer's own replies (:data:`_REVIEWER_NOTE_MARKERS`) count, but
+        not "dispute not accepted": it leaves the thread as the one before it did.
         ``None`` when *thread* carries none.
         """
         replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
         for body, author in reversed(replies):
-            if self._is_reviewer_note(body, author, unread=False):
+            if not body.startswith(_DISPUTE_REJECTED_MARKER) and self._is_reviewer_note(body, author, unread=False):
                 return next(m for m in _REVIEWER_NOTE_MARKERS if body.startswith(m))
         return None
 
@@ -2416,9 +2429,12 @@ class PRReviewer:
         own reply comes after it.  ``None`` too if it can't be read whether that
         person may answer: an older dispute may not stand any more.
         """
-        replies = list(zip(thread.reply_bodies, thread.reply_authors, strict=True))
+        return self._dispute_in(list(zip(thread.reply_bodies, thread.reply_authors, strict=True)))
+
+    def _dispute_in(self, replies: list[tuple[str, str]]) -> str | None:
+        """:meth:`_standing_dispute` after *replies*, as ``(body, author)``."""
         for body, author in reversed(replies):
-            if self._is_reviewer_note(body, author, unread=False):
+            if self._is_reviewer_note(body, author, unread=True):
                 return None
             said = REPLY_NO_ANSWER if body.startswith(_REVIEWER_NOTE_MARKERS) else _read_reply(body)
             if said in (REPLY_ANSWERS, REPLY_REOPENS) and self._can_answer(author, unread=True):
@@ -2454,8 +2470,10 @@ class PRReviewer:
           reviewer reply is the "resolved automatically" or "dispute accepted"
           one, someone unresolved it since, and that decision stands; or
         * its root is someone else's, but the reviewer's latest reply on it is
-          the "defect persists" or "dispute not accepted" one: the reviewer
-          reopened it, so it may resolve it again once the defect is gone.
+          the "defect persists" one: the reviewer reopened it, so it may
+          resolve it again once the defect is gone.
+
+        "Dispute not accepted" changes neither (:meth:`_last_reviewer_marker`).
         """
         if (
             thread.is_resolved or not thread.thread_id
@@ -2465,7 +2483,7 @@ class PRReviewer:
         last = self._last_reviewer_marker(thread)
         if _AI_FINDING_RE.match(thread.body or ""):
             return last not in (_AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER)
-        return last in (_DEFECT_PERSISTS_MARKER, _DISPUTE_REJECTED_MARKER)
+        return last == _DEFECT_PERSISTS_MARKER
 
     def _claimed_thread_ids(
         self,

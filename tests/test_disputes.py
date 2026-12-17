@@ -288,6 +288,7 @@ def _resolve(node: dict[str, Any], login: str) -> None:
     ([], "dev", False),
     ([("dev", "Disputed: it is checked by the type.")], "dev", False),
     ([("dev", "Thanks")], "dev", False),
+    ([("dev", "Declined with implementation-plan context.\n\nBy design.")], "dev", False),
     ([], "stranger", True),
     ([("dev", "Fixed in abc1234")], "dev", True),
 ])
@@ -382,3 +383,41 @@ def test_the_rejection_says_how_to_answer() -> None:
     node = _node(("dev", DISPUTE))
     _run(_host(node), WRONG)
     assert "`disputed:`" in _last(node)
+
+
+@pytest.mark.parametrize("note", [ACCEPTED, REJECTED])
+@pytest.mark.parametrize(("by", "disputer"), [
+    ("stranger", None), ("evil[bot]", None), ("stranger", "stranger"), ("evil[bot]", "evil[bot]"), ("evil[bot]", "stranger"),
+])
+def test_a_planted_finding_with_a_copied_note_hides_no_bug(note: str, by: str, disputer: str | None) -> None:
+    node = _node(*([(disputer, DISPUTE)] if disputer else []), (by, note), by=by)
+    _resolve(node, "dev")
+    _, posted, _ = _run(_host(node), finding=BUG)
+    assert len(posted.reopened) == 1
+
+
+@pytest.mark.parametrize("note", [ACCEPTED, f"{_AUTO_RESOLVED_MARKER} in the current PR"])
+def test_a_rejected_dispute_does_not_let_the_reviewer_resolve_over_a_person(note: str) -> None:
+    """Someone unresolved the thread after *note*, and that stands."""
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", note), ("dev", "Disputed: for another reason."))
+    host = _host(node)
+    _run(host, WRONG)
+    _run(host, {"id": 0, "verdict": "fixed", "reason": "r"})
+    assert not node["isResolved"]
+
+
+@pytest.mark.parametrize("verdict", [RIGHT, WRONG])
+def test_a_reviewer_whose_own_permission_is_unreadable_judges_once(verdict: dict[str, Any]) -> None:
+    """It may post from a person's account."""
+    node = _node(("dev", DISPUTE), ("owner", REJECTED), by="owner")
+    host = _host(node)
+    known = host.get_permission.side_effect
+
+    def permission(login: str) -> str:
+        if login == "owner":
+            raise GitHubError("HTTP 502")
+        return str(known(login))
+
+    host.get_permission.side_effect = permission
+    _run(host, verdict)
+    host.reply_to_review_comment.assert_not_called()

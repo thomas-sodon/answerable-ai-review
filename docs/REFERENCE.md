@@ -225,8 +225,8 @@ A thread is a candidate when it is unresolved, has no
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title), open or outdated, with or without replies; or
 - its root is someone else's, but the reviewer's latest reply on it is the
-  *"This finding was previously resolved, but the defect persists"* or
-  *"Dispute not accepted"* one; or
+  *"This finding was previously resolved, but the defect persists"* one (a later
+  *"Dispute not accepted"* changes nothing); or
 - its answer is [a dispute to check](#disputed-threads).
 
 Otherwise, threads that a finding from this run may match are never sent, because the
@@ -276,8 +276,8 @@ defect`) and the thread is open, the same session checks the reason against the 
 | Can't be settled | Nothing. The dispute stands as an answer |
 
 Someone who [can answer](#who-can-answer) has the last word: if they resolve the
-thread after *"Dispute not accepted"*, the reviewer doesn't reopen it. A new dispute
-is checked again. A reply that also says `fixed` or `tracked`, or is longer than
+thread after *"Dispute not accepted"*, the reviewer doesn't reopen it, unless they
+also replied that it is fixed, tracked or reopened. A new dispute is checked again. A reply that also says `fixed` or `tracked`, or is longer than
 6,000 characters, isn't checked, and its dispute stands.
 
 This happens when the review runs, on a push or a re-run, not when the reply is
