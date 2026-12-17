@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import re
 import tomllib
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -123,13 +124,18 @@ def diff_paths(diff: str) -> set[str]:
     return {path for chunk in split_file_chunks(diff) for path in chunk_paths(chunk)}
 
 
-def changed_trusted_files(diff: str | None, trusted: list[str]) -> list[str]:
-    """The *trusted* paths that *diff* touches, in *trusted* order.
+def changed_trusted_files(
+    diff: str | None, trusted: list[str], *, listed: Collection[str] = (),
+) -> list[str]:
+    """The *trusted* paths that *diff* touches or *listed* names, in *trusted* order.
 
     A trusted file is read from the default branch, so a pull request that
-    changes it changes nothing until it is merged.
+    changes it changes nothing until it is merged.  *listed* is every path
+    the list of changed files named when GitHub refused the diff
+    (:attr:`~answerable.diffsource.FilesDiff.paths`): a file that list gives
+    no patch for is not in *diff*, but still changed.
     """
-    if not diff or not trusted:
+    if not trusted or not (diff or listed):
         return []
-    touched = diff_paths(diff)
+    touched = diff_paths(diff or "") | set(listed)
     return [path for path in trusted if path in touched]

@@ -63,6 +63,7 @@ class FakeResult:
     fixed: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    listed_paths: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -307,6 +308,18 @@ class TestDefaultBranchSource:
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
         diff = "diff --git a/answerable.toml b/answerable.toml\nnew file mode 100644\nindex 0000000..e69de29\n"
         _main(DEFAULT_BRANCH, FakeConfigHost(), result=FakeResult(diff=diff))
+        assert "::notice title=Answerable::Changes to answerable.toml apply after merge" in (
+            capsys.readouterr().out
+        )
+
+    @pytest.mark.parametrize("diff", ["", "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"])
+    def test_a_file_the_built_diff_left_out_gets_a_notice(
+        self, diff: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # GitHub refused the diff (HTTP 406) and gave no patch for the file.
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        result = FakeResult(diff=diff, listed_paths=frozenset({"a.py", "answerable.toml"}))
+        _main(DEFAULT_BRANCH, FakeConfigHost(), result=result)
         assert "::notice title=Answerable::Changes to answerable.toml apply after merge" in (
             capsys.readouterr().out
         )

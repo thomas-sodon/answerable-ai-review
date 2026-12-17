@@ -1257,8 +1257,8 @@ def _run(
             "Fix check found %d open thread(s) fixed in the current code",
             len(result.fixed),
         )
-    _note_trusted_file_edits(result.diff, log, report)
-    _note_sensitive_paths(result.diff, settings, log, report)
+    _note_trusted_file_edits(result, log, report)
+    _note_sensitive_paths(result, settings, log, report)
     _note_coverage(result, log, report)
     _note_incomplete(result, log, report)
     _note_rewritten(reviewer, report)
@@ -1406,8 +1406,8 @@ def _finish_carried_forward(
     report.posted = 0
     report.blocking = 0
     report.carried_forward_from = carried.review_id
-    _note_trusted_file_edits(result.diff, log, report)
-    _note_sensitive_paths(result.diff, settings, log, report)
+    _note_trusted_file_edits(result, log, report)
+    _note_sensitive_paths(result, settings, log, report)
     message = (
         f"No Claude session ran: review {carried.review_id} reviewed this same diff in full, "
         "with the same settings and merge base, so its verdict was carried forward and "
@@ -1526,9 +1526,22 @@ def _note_linked_issues(result: Any, log: logging.Logger, report: RunReport) -> 
         log.info("%d linked issue(s) in other repositories were not read", elsewhere)
 
 
-def _note_trusted_file_edits(diff: object, log: logging.Logger, report: RunReport) -> None:
+def _listed_paths(result: Any) -> frozenset[str]:
+    """Every path the list of changed files named, when GitHub refused the
+    diff and it was built from that list (``result.listed_paths``): the files
+    the list gave no patch for are not in ``result.diff``."""
+    listed = getattr(result, "listed_paths", None)
+    if not isinstance(listed, set | frozenset):
+        return frozenset()
+    return frozenset(path for path in listed if isinstance(path, str))
+
+
+def _note_trusted_file_edits(result: Any, log: logging.Logger, report: RunReport) -> None:
     """Say once that the PR's edits to files read from the default branch wait for the merge."""
-    changed = changed_trusted_files(diff if isinstance(diff, str) else None, report.trusted_paths)
+    diff = getattr(result, "diff", None)
+    changed = changed_trusted_files(
+        diff if isinstance(diff, str) else None, report.trusted_paths, listed=_listed_paths(result),
+    )
     if not changed:
         return
     names = ", ".join(changed)
@@ -1565,15 +1578,19 @@ _SENSITIVE_SHOWN = 20
 
 
 def _note_sensitive_paths(
-    diff: object, settings: Settings, log: logging.Logger, report: RunReport,
+    result: Any, settings: Settings, log: logging.Logger, report: RunReport,
 ) -> None:
     """Warn once that the pull request changes sensitive paths (``sensitive_paths_policy`` flag).
 
-    Every path the diff touches is checked, before any filtering.
+    Every path the diff touches is checked, before any filtering, and every
+    path the list of changed files named when the diff was built from it
+    (:func:`_listed_paths`), so a file it gave no patch for counts too.
     """
-    if not isinstance(diff, str) or settings.get_str("sensitive_paths_policy") != "flag":
+    if settings.get_str("sensitive_paths_policy") != "flag":
         return
-    changed = OutputPolicy.from_settings(settings).sensitive.select(sorted(diff_paths(diff)))
+    diff = getattr(result, "diff", None)
+    paths = (diff_paths(diff) if isinstance(diff, str) else set()) | _listed_paths(result)
+    changed = OutputPolicy.from_settings(settings).sensitive.select(sorted(paths))
     if not changed:
         return
     shown = changed[:_SENSITIVE_SHOWN]

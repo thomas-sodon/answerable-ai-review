@@ -5,7 +5,9 @@ or 20,000 lines.  :class:`DiffReader` then builds the diff from the patches
 ``pulls/{n}/files`` lists (:func:`diff_from_files`).  A file GitHub gives no
 patch for, a file whose name could not be written into a diff, and the files
 past the 3,000 GitHub lists are *omitted*: the review is incomplete, but the
-run does not fail for them.
+run does not fail for them.  Every file the list names, omitted or not, is
+still kept by name (:attr:`FilesDiff.paths`), for the checks that look at
+every changed file.
 """
 
 from __future__ import annotations
@@ -52,11 +54,14 @@ class FilesDiff:
     """A diff built from a file list, and what it could not hold.
 
     ``coverage.files`` counts only the files left out of ``text``; the ones
-    in it are counted when the diff is scoped.
+    in it are counted when the diff is scoped.  ``paths`` is every path the
+    list names, new and previous, the files left out of ``text`` included:
+    ``coverage.omitted`` gives only a file's new path.
     """
 
     text: str
     coverage: Coverage
+    paths: frozenset[str] = frozenset()
 
 
 def diff_from_files(listing: PRFileList) -> FilesDiff:
@@ -70,7 +75,9 @@ def diff_from_files(listing: PRFileList) -> FilesDiff:
     """
     parts: list[str] = []
     coverage = Coverage()
+    paths: set[str] = set()
     for file in listing.files:
+        paths.update(name for name in (file.path, file.previous_path) if name)
         if any(_UNSAFE_NAME_RE.search(name) for name in (file.path, file.previous_path) if name):
             coverage.omitted.append((file.path, "file-name"))
             continue
@@ -87,23 +94,25 @@ def diff_from_files(listing: PRFileList) -> FilesDiff:
     if listing.total is not None and listing.total > len(listing.files):
         coverage.unlisted = listing.total - len(listing.files)
     coverage.files = len(coverage.omitted) + coverage.unlisted
-    return FilesDiff("".join(parts), coverage)
+    return FilesDiff("".join(parts), coverage, frozenset(paths))
 
 
 @dataclass
 class DiffReader:
     """Reads a pull request's diff for :func:`~answerable.pinning.fetch_pinned_diff`.
 
-    ``listed`` is what the last :meth:`read` could not include; it is empty
-    unless the diff was built from the file list (``from_files``).
+    ``listed`` is what the last :meth:`read` could not include, and
+    ``paths`` every path the file list named (:attr:`FilesDiff.paths`); both
+    are empty unless the diff was built from the file list (``from_files``).
     """
 
     host: Any
     listed: Coverage = field(default_factory=Coverage)
     from_files: bool = False
+    paths: frozenset[str] = frozenset()
 
     def read(self, pr_number: int) -> str:
-        self.listed, self.from_files = Coverage(), False
+        self.listed, self.from_files, self.paths = Coverage(), False, frozenset()
         try:
             diff: str = self.host.get_pr_diff(pr_number)
         except Exception as exc:
@@ -116,5 +125,5 @@ class DiffReader:
             "of changed files instead", pr_number,
         )
         built = diff_from_files(self.host.get_pr_files(pr_number))
-        self.listed, self.from_files = built.coverage, True
+        self.listed, self.from_files, self.paths = built.coverage, True, built.paths
         return built.text

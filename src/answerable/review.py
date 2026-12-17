@@ -1311,6 +1311,10 @@ class ReviewResult:
     whole_diff: bool = False
     # What the review read of the diff, file by file (:mod:`answerable.scope`).
     coverage: Coverage = field(default_factory=Coverage)
+    # When GitHub refused the diff and it was built from the list of changed
+    # files, every path that list names, the files it left out of ``diff``
+    # included (:attr:`~answerable.diffsource.FilesDiff.paths`); else empty.
+    listed_paths: frozenset[str] = frozenset()
     # Linked issues (``linked_issues = "on"``) shown to the sessions, and those
     # in other repositories, which were not read.
     linked_issues: int = 0
@@ -2378,7 +2382,8 @@ class PRReviewer:
         sessions read is not that commit (``result.checkout``).  When GitHub
         refuses the diff as too large, it is built from the list of changed
         files (:class:`~answerable.diffsource.DiffReader`); ``result.coverage``
-        records the files that left out, and those the scope rules left out.
+        records the files that left out, and those the scope rules left out,
+        and ``result.listed_paths`` every path that list names.
 
         With :attr:`carry_forward` set, a diff the last trusted, complete
         review covered is not reviewed again (:meth:`_carry`):
@@ -2412,6 +2417,7 @@ class PRReviewer:
         self.stage = "done"
         result.head_sha = head_sha
         result.checkout = checkout
+        result.listed_paths = reader.paths
         return result
 
     async def review_local(self, diff: str, *, listed: Coverage | None = None) -> ReviewResult:

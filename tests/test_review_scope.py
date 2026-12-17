@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from hosts import trusted
 
+from answerable import cli
 from answerable.gitattributes import GitAttributes
 from answerable.github import DiffTooLargeError, PRFile, PRFileList
 from answerable.markers import REVIEW_MARKER, parse_marker
+from answerable.report import RunReport
 from answerable.review import PRReviewer, ReviewFinding, ReviewResult
 from answerable.scope import Coverage
 from answerable.sdk import QueryResult, QueryUsage
@@ -152,6 +155,49 @@ class TestTooLarge:
         query.assert_not_awaited()
         assert result.summary == "Nothing to review: GitHub gave no diff text for any changed file."
         assert not result.complete
+
+    @pytest.mark.asyncio
+    async def test_files_left_out_of_the_built_diff_still_count_as_changed(self) -> None:
+        host = _host(DiffTooLargeError("HTTP 406: Sorry, the diff exceeded", status=406))
+        host.get_pr_files.return_value = PRFileList(files=(
+            PRFile("src/a.py", patch=PATCH, changes=1),
+            PRFile("package-lock.json", patch=None, changes=40000),
+            PRFile(".github/workflows/deploy.yml", patch=None, changes=5000),
+            PRFile("answerable.toml", patch="not a hunk", changes=3),
+        ), total=4)
+        result, _ = await _review(_reviewer(host))
+        assert result.listed_paths == {
+            "src/a.py", "package-lock.json", ".github/workflows/deploy.yml", "answerable.toml",
+        }
+        report = RunReport()
+        report.trusted_paths = ["answerable.toml"]
+        log = logging.getLogger("test")
+        cli._note_trusted_file_edits(result, log, report)
+        cli._note_sensitive_paths(result, Settings(), log, report)
+        assert report.counts["Sensitive paths changed"] == 3
+        trusted_note, sensitive_note = report.notes
+        assert trusted_note.startswith("Changes to `answerable.toml` apply after merge")
+        for path in ("package-lock.json", ".github/workflows/deploy.yml", "answerable.toml"):
+            assert f"`{path}`" in sensitive_note
+
+    @pytest.mark.asyncio
+    async def test_files_with_no_patch_at_all_still_count_as_changed(self) -> None:
+        host = _host(DiffTooLargeError("HTTP 406", status=406))
+        host.get_pr_files.return_value = PRFileList(files=(
+            PRFile(".github/workflows/deploy.yml", patch=None, changes=5000),
+        ), total=1)
+        result, query = await _review(_reviewer(host))
+        query.assert_not_awaited()
+        assert result.diff == ""
+        assert result.listed_paths == {".github/workflows/deploy.yml"}
+        report = RunReport()
+        cli._note_sensitive_paths(result, Settings(), logging.getLogger("test"), report)
+        assert report.counts["Sensitive paths changed"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_diff_from_github_lists_no_paths(self) -> None:
+        result, _ = await _review(_reviewer(_host()))
+        assert result.listed_paths == frozenset()
 
 
 class TestReviewBody:

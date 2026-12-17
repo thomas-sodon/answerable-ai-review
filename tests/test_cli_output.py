@@ -55,6 +55,7 @@ class Result:
     incomplete: list[str] = field(default_factory=list)
     head_sha: object = None
     checkout: str = "unchecked"
+    listed_paths: frozenset[str] = frozenset()
 
 
 def _run(result: Result, argv: list[str] | None = None) -> MagicMock:
@@ -211,6 +212,45 @@ def test_sensitive_files_without_hunks_are_flagged(
     for path in (".github/actions/run/entry.sh", ".github/actions/run/tool", "bun.lockb"):
         assert path in warning
         assert f"`{path}`" in summary.read_text()
+
+
+# The diff the 406 fallback builds names only the file that had a patch.
+BUILT_DIFF = """\
+diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@ -1 +1,2 @@
+ a
++b
+"""
+LISTED = frozenset({
+    "src/a.py", "package-lock.json", ".github/workflows/deploy.yml", "answerable.toml",
+})
+
+
+@pytest.mark.parametrize("diff", [BUILT_DIFF, ""])
+def test_sensitive_files_the_built_diff_left_out_are_flagged(
+    diff: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], summary: Path,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    _run(Result(diff=diff, listed_paths=LISTED))
+    (warning,) = [line for line in capsys.readouterr().out.splitlines() if "sensitive path" in line]
+    assert "3 sensitive path(s)" in warning
+    for path in ("package-lock.json", ".github/workflows/deploy.yml", "answerable.toml"):
+        assert path in warning
+        assert f"`{path}`" in summary.read_text()
+    assert "src/a.py" not in warning
+
+
+def test_listed_sensitive_path_names_cannot_forge_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The 406 fallback leaves a file with such a name out of the diff (file-name).
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    _run(Result(diff="", listed_paths=frozenset({"x\n::error::forged/CODEOWNERS"})))
+    lines = capsys.readouterr().out.splitlines()
+    assert any("sensitive path" in line for line in lines)
+    assert not any(line.startswith("::error::forged") for line in lines)
 
 
 def test_quoted_sensitive_path_names_cannot_forge_commands(

@@ -99,6 +99,24 @@ class TestDiffFromFiles:
         assert len(split_file_chunks(built.text)) == 1
         assert built.coverage.complete
 
+    def test_every_listed_path_is_kept_with_the_files_left_out(self) -> None:
+        listing = PRFileList(files=(
+            PRFile("a.py", patch=PATCH, changes=2),
+            PRFile("package-lock.json", patch=None, changes=40000),
+            PRFile("CODEOWNERS", patch="not a hunk\n+x", changes=2),
+            PRFile("ci.yml", "renamed", previous_path=".github/workflows/ci.yml", patch=None, changes=900),
+            PRFile('quote".toml', patch=PATCH, changes=2),
+            PRFile("image.png", "added", patch=None, changes=0),
+        ), total=6)
+        built = diff_from_files(listing)
+        assert [path for path, _ in built.coverage.omitted] == [
+            "package-lock.json", "CODEOWNERS", "ci.yml", 'quote".toml',
+        ]
+        assert built.paths == {
+            "a.py", "package-lock.json", "CODEOWNERS", "ci.yml", ".github/workflows/ci.yml",
+            'quote".toml', "image.png",
+        }
+
 
 class FakeHost:
     def __init__(self, diff: object, listing: PRFileList | None = None) -> None:
@@ -129,9 +147,11 @@ class TestDiffReader:
         text = reader.read(1)
         assert text.startswith("diff --git a/a.py b/a.py\n")
         assert reader.from_files and reader.listed.unlisted == 399
+        assert reader.paths == {"a.py"}
         # A later read starts clean.
         host.diff = "small"
         assert reader.read(1) == "small" and reader.listed.unlisted == 0
+        assert reader.paths == frozenset()
 
     @pytest.mark.parametrize("error", [GitHubError("HTTP 500", status=500), RuntimeError("boom")])
     def test_other_errors_propagate(self, error: BaseException) -> None:
