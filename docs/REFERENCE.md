@@ -755,7 +755,19 @@ different severity, folded into a broader comment, or already resolved.
   shaped like a finding (severity icon, bold title), and nobody else edited.
   A thread an [issue link](#who-can-keep-a-finding-from-being-posted) tracks,
   or one another finding of the run is reopening, still holds a bug back.
-  Nits and suggestions that repeat any of them are dropped.
+- **A nit or suggestion that fails the check** ([`fail-on`](#gate-policy),
+  `pre-existing`; under the defaults every finding does) is posted for the
+  same reason when the item it repeats is not by the reviewer or by a person
+  (not a bot) with push access, and is none of the threads that hold a bug
+  back: anyone else can leave a comment that repeats it, and delete it once
+  the run has passed. A person whose access can't be read counts as without
+  it; a run reads the access of at most 20 people, shared with
+  [issue links](#who-can-keep-a-finding-from-being-posted). A nit or
+  suggestion that doesn't fail the check is dropped as a duplicate of any
+  item.
+- A bug or a nit or suggestion posted this way still counts as repeating
+  the item, so the [fix check](#resolve-fixed-threads) leaves the thread it
+  repeats open.
 - A bug here, and when posting reopens a thread, is one by the severity the
   gate judges ([Gate policy](#gate-policy)): a finding the verifier revised
   down from a bug still counts as one.
@@ -1163,14 +1175,18 @@ Nor does it when either identity can't be read.
   only its *Tracked in #N* escalation reply links one: its *defect persists*
   and *resolved automatically* replies hold the model's words, so they never
   do, and neither does anyone's reply that starts like one of them. A run
-  asks about the push access of at most 20 reply authors, and only of those
-  whose reply names an issue.
+  asks about the push access of at most 20 people: the authors of replies
+  that name an issue, and of feedback a blocking nit or suggestion repeats
+  (see Dedupe below).
 - **Dedupe.** Items by the pull request's author, or edited by someone else,
   are shown to the dedupe session as context only, and a finding is never a
   duplicate of one. A bug is dropped as a duplicate only of one of the
   reviewer's own finding threads, or a thread an issue link tracks: a bug
   that repeats anyone else's open thread, a review summary or a conversation
-  comment is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+  comment is posted. A nit or suggestion that fails the check is dropped
+  only as a duplicate of one of those threads, of the reviewer's own items,
+  or of an item by a person with push access, as for an issue link; one
+  that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
 
 Every read that decides one of these, or what the reply-coverage gate counts,
 reads every page of reviews, review threads and their replies, and comments.
@@ -2062,7 +2078,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   thread gets the same, and so does anyone's resolved thread that the
   [dedupe session](#dedupe-against-existing-feedback) matches a bug to. A
   finding matching someone else's open thread is posted, and so is a bug the
-  dedupe session matches to one, unless an issue link tracks it;
+  dedupe session matches to one, unless an issue link tracks it, and a nit
+  or suggestion that fails the check, unless the thread's author is a person
+  with push access;
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so. The thread then counts as

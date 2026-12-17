@@ -392,8 +392,8 @@ class TestDedupe:
     def _feedback(self, host: MagicMock) -> tuple[list[Any], set[str]]:
         reviewer = _reviewer(host)
         threads = reviewer._parse_review_threads(host.get_pr_review_threads(1))
-        items, targets, _ = reviewer._existing_feedback(1, threads)
-        return items, targets
+        feedback = reviewer._existing_feedback(1, threads)
+        return feedback.items, feedback.targets
 
     def test_pr_author_items_are_context_only(self) -> None:
         host = _host([_node(_root(by=PR_AUTHOR))])
@@ -433,9 +433,9 @@ class TestDedupe:
         assert result.duplicates == []
 
     async def _dedupe_against(
-        self, host: MagicMock, answer: QueryResult = REVIEW_ANSWER, **kw: Any,
+        self, host: MagicMock, answer: QueryResult = REVIEW_ANSWER, existing: str = "T0", **kw: Any,
     ) -> tuple[PRReviewer, Any]:
-        dedupe = _answer({"duplicates": [{"id": 0, "existing": "T0", "reason": "already flagged"}]})
+        dedupe = _answer({"duplicates": [{"id": 0, "existing": existing, "reason": "already flagged"}]})
         reviewer = _reviewer(host, dedupe_findings=True, **kw)
         with patch("answerable.review.query", new_callable=AsyncMock, side_effect=[answer, dedupe]):
             result = await reviewer.review(1)
@@ -488,6 +488,104 @@ class TestDedupe:
         _, result = await self._dedupe_against(_host([_node(root)]), nit)
         assert result.findings == []
         assert len(result.duplicates) == 1
+
+    @staticmethod
+    def _non_bug(severity: str) -> QueryResult:
+        return _answer({"summary": "s", "findings": [{
+            "file": "a.py", "line": 2, "severity": severity, "title": "Totally new title words",
+            "description": "name it better", "fix_plan": "rename",
+        }]})
+
+    @staticmethod
+    def _feedback_by(host: MagicMock, kind: str, by: Actor) -> str:
+        """Put one item of *kind* written *by* on the PR; return its dedupe id."""
+        if kind == "thread":
+            root = comment_node("Rename y, it reads badly.", by=by, databaseId=100, path="a.py", line=2)
+            host.get_pr_review_threads.return_value = [_node(root)]
+            return "T0"
+        if kind == "review":
+            host.get_pr_reviews.side_effect = None
+            host.get_pr_reviews.return_value = [ReviewRecord(body="Rename y, it reads badly.", by=written(by))]
+            return "R0"
+        host.get_pr_issue_comments.side_effect = None
+        host.get_pr_issue_comments.return_value = [
+            CommentRecord(body="Rename y, it reads badly.", by=written(by)),
+        ]
+        return "C0"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("severity", ["nit", "suggestion"])
+    @pytest.mark.parametrize("kind", ["thread", "review", "comment"])
+    async def test_a_blocking_finding_repeating_feedback_by_someone_without_push_access_is_posted(
+        self, severity: str, kind: str,
+    ) -> None:
+        """Under the default fail-on nit, nits and suggestions fail the check
+        as bugs do.  Nothing gates on an outsider's thread, review or
+        comment, and they can delete it once the run has passed, so it does
+        not hold back a finding that repeats it."""
+        host = _host()
+        existing = self._feedback_by(host, kind, OUTSIDER)
+        host.get_push_permission.side_effect = lambda login: login != OUTSIDER.login
+        reviewer, result = await self._dedupe_against(host, self._non_bug(severity), existing)
+        assert [f.title for f in result.findings] == ["Totally new title words"]
+        assert result.duplicates == []
+        (reposted,) = result.reposted
+        assert reposted.existing.startswith(existing)
+        assert (reposted.thread is not None) == (kind == "thread")
+        host.get_push_permission.assert_called_with(OUTSIDER.login)
+        posted = reviewer.post_review(
+            1, result.findings, result.summary, diff=result.diff, head_sha=SHA,
+            persisting=result.persisting,
+        )
+        assert [f.title for f in posted.posted] == ["Totally new title words"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["thread", "review", "comment"])
+    async def test_a_blocking_nit_repeating_feedback_by_a_person_with_push_access_is_a_duplicate(
+        self, kind: str,
+    ) -> None:
+        host = _host()
+        existing = self._feedback_by(host, kind, MAINTAINER)
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        _, result = await self._dedupe_against(host, self._non_bug("nit"), existing)
+        assert result.findings == []
+        assert result.reposted == []
+        assert [d.existing.split(" ")[0] for d in result.duplicates] == [existing]
+
+    @pytest.mark.asyncio
+    async def test_a_bots_feedback_does_not_hold_back_a_blocking_nit(self) -> None:
+        """Another bot's thread is no person's with push access, as for issue links."""
+        host = _host()
+        existing = self._feedback_by(host, "thread", Actor("other-reviewer[bot]", True))
+        _, result = await self._dedupe_against(host, self._non_bug("nit"), existing)
+        assert len(result.findings) == 1
+        assert len(result.reposted) == 1
+        host.get_push_permission.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_feedback_by_someone_whose_access_cannot_be_read_does_not_hold_back_a_blocking_nit(
+        self,
+    ) -> None:
+        host = _host()
+        existing = self._feedback_by(host, "thread", MAINTAINER)
+        host.get_push_permission.side_effect = GitHubError("HTTP 502")
+        _, result = await self._dedupe_against(host, self._non_bug("nit"), existing)
+        assert len(result.findings) == 1
+        assert len(result.reposted) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_nit_that_does_not_block_stays_a_plain_duplicate_of_anyones_feedback(self) -> None:
+        """At fail-on bug a nit does not fail the check, so dropping it lets
+        nothing pass: it is a duplicate, and nobody's access is read."""
+        host = _host()
+        existing = self._feedback_by(host, "thread", OUTSIDER)
+        host.get_push_permission.side_effect = lambda login: login != OUTSIDER.login
+        _, result = await self._dedupe_against(
+            host, self._non_bug("nit"), existing, settings=Settings().replace(fail_on="bug"),
+        )
+        assert result.findings == []
+        assert len(result.duplicates) == 1
+        host.get_push_permission.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_only_pr_author_items_means_no_dedupe_session(self) -> None:

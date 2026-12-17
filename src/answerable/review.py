@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from answerable import carry
 from answerable.answers import AnswerAuthors, is_tracked_reply
@@ -1233,6 +1233,20 @@ class DuplicateFinding:
     thread: ReviewThread | None = None
 
 
+class ExistingFeedback(NamedTuple):
+    """The feedback on a pull request, as the dedupe session sees it
+    (:meth:`PRReviewer._existing_feedback`)."""
+
+    # ``(id, label, text)`` of every item shown to the session.
+    items: list[tuple[str, str, str]]
+    # The ids that may be a duplicate target.
+    targets: set[str]
+    # The review thread each ``T`` id names.
+    threads: dict[str, ReviewThread]
+    # Who wrote each target: a thread's root, a review body, a comment.
+    authors: dict[str, Authorship]
+
+
 @dataclass
 class PersistingFinding:
     """A bug the dedupe session matched to a thread it still affects: a
@@ -1273,9 +1287,10 @@ class ReviewResult:
     already on the PR, which are never posted either; ``persisting`` holds
     bugs it matched to a resolved thread, or to one of the reviewer's own
     open, outdated threads, which posting reopens instead; ``reposted``
-    holds the bugs it matched to feedback that cannot gate the merge, which
-    stay in ``findings`` and are posted, and still keep the thread they
-    match open;
+    holds the bugs, and the other findings the gate blocks, it matched to
+    feedback that cannot hold them back
+    (:meth:`PRReviewer._holds_finding`), which stay in ``findings`` and are
+    posted, and still keep the thread they match open;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
     answer was unusable twice, which fail the run once the findings are posted;
@@ -1607,10 +1622,11 @@ class PRReviewer:
         self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
         self._authors: AnswerAuthors | None = None
-        # Push access of the people whose replies name an issue
-        # (_may_link_person), read at most MAX_PERMISSION_LOOKUPS times a run.
-        self._link_people: dict[str, bool] = {}
-        self._said_link_cap = False
+        # Push access of the people whose replies name an issue, or whose
+        # feedback a blocking finding repeats (_person_with_push), read at
+        # most MAX_PERMISSION_LOOKUPS times a run.
+        self._push_people: dict[str, bool] = {}
+        self._said_push_cap = False
         self._said_unsigned = False
         # Whether review() may carry the last review's verdict forward
         # (answerable.carry); the caller decides from the event and settings.
@@ -1994,45 +2010,53 @@ class PRReviewer:
         reviewer's own replies only its Python-written "Tracked in #N"
         escalation reply (:func:`~answerable.answers.is_tracked_reply`) links:
         the others hold the model's words, which may name any number.
-        Anyone else's links only when :meth:`_may_link_person`: the same
+        Anyone else's links only when :meth:`_person_with_push`: the same
         people who may open an issue that tracks a finding.
         """
         if body.startswith(_REVIEWER_REPLY_MARKERS) or not ctx.can_suppress(by):
             return False
         if ctx.is_reviewer(by.author):
             return is_tracked_reply(body)
-        return self._may_link_person(by.author)
+        return self._person_with_push(by.author)
 
-    def _may_link_person(self, actor: Actor | None) -> bool:
-        """Whether *actor*, who is not the reviewer, may link a thread to an
-        issue: a person, not a bot, with push access to the repository.
+    def _person_with_push(self, actor: Actor | None) -> bool:
+        """Whether *actor*, who is not the reviewer, is a person, not a bot,
+        with push access to the repository.
 
-        At most :data:`~answerable.tracking.MAX_PERMISSION_LOOKUPS` people's
-        access is read in a run; anyone past that, or whose access cannot be
-        read, does not link a thread.
+        Only such a person's reply links a thread to an issue
+        (:meth:`_reply_may_link`), and only such a person's feedback holds
+        back a nit or suggestion the gate blocks as its duplicate
+        (:meth:`_holds_finding`).  At most
+        :data:`~answerable.tracking.MAX_PERMISSION_LOOKUPS` people's access is
+        read in a run; anyone past that, or whose access cannot be read,
+        counts as without it.
         """
         if actor is None or actor.is_bot:
             return False
-        known = self._link_people.get(actor.login)
+        known = self._push_people.get(actor.login)
         if known is not None:
             return known
-        if len(self._link_people) >= MAX_PERMISSION_LOOKUPS:
-            if not self._said_link_cap:
-                self._said_link_cap = True
+        if len(self._push_people) >= MAX_PERMISSION_LOOKUPS:
+            if not self._said_push_cap:
+                self._said_push_cap = True
                 logger.info(
-                    "Asked about %d reply authors' access already; replies by others "
-                    "do not link a thread to an issue", MAX_PERMISSION_LOOKUPS,
+                    "Asked about %d people's access already; anyone else counts as "
+                    "without push access: their replies do not link a thread to an "
+                    "issue, and their feedback holds back no blocking finding",
+                    MAX_PERMISSION_LOOKUPS,
                 )
             return False
         try:
             allowed = self._host.get_push_permission(actor.login) is True
         except Exception:
             logger.warning(
-                "Could not read a reply author's access to the repository; their "
-                "replies do not link a thread to an issue", exc_info=True,
+                "Could not read someone's access to the repository; they count as "
+                "without push access: their replies do not link a thread to an "
+                "issue, and their feedback holds back no blocking finding",
+                exc_info=True,
             )
             allowed = False
-        self._link_people[actor.login] = allowed
+        self._push_people[actor.login] = allowed
         return allowed
 
     def _last_reviewer_marker(
@@ -2726,16 +2750,15 @@ class PRReviewer:
         See :meth:`_existing_feedback`, which also says which ids may be a
         duplicate target.
         """
-        items, _targets, _threads = self._existing_feedback(pr_number, threads)
-        return items
+        return self._existing_feedback(pr_number, threads).items
 
     def _existing_feedback(
         self,
         pr_number: int,
         threads: list[ReviewThread],
-    ) -> tuple[list[tuple[str, str, str]], set[str], dict[str, ReviewThread]]:
-        """The feedback on the PR, the ids that may be a duplicate target, and
-        the thread each ``T`` id names.
+    ) -> ExistingFeedback:
+        """The feedback on the PR, the ids that may be a duplicate target,
+        the thread each ``T`` id names, and who wrote each target.
 
         Covers inline review threads (any author, any state — root plus
         replies), submitted review bodies (earlier runs' summaries and overflow
@@ -2754,18 +2777,20 @@ class PRReviewer:
         items: list[tuple[str, str, str]] = []
         targets: set[str] = set()
         by_id: dict[str, ReviewThread] = {}
+        authors: dict[str, Authorship] = {}
         context = 0
 
-        def add(item_id: str, label: str, text: str, *, target: bool) -> None:
+        def add(item_id: str, label: str, text: str, by: Authorship) -> None:
             nonlocal context
             if not text.strip():
                 return
-            if not target:
+            if not ctx.can_suppress(by):
                 item_id = f"X{context}"
                 context += 1
                 label += " (context only, not a duplicate target)"
             else:
                 targets.add(item_id)
+                authors[item_id] = by
             items.append((item_id, label, self._clip(text, _DEDUPE_ITEM_CHARS)))
 
         for idx, thread in enumerate(threads):
@@ -2784,22 +2809,22 @@ class PRReviewer:
                 else:
                     parts.append(f"Reply: {reply}")
             body = "\n\n".join(p for p in parts if p.strip())
-            add(f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "", target=target)
+            add(f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "", thread.root_by)
             if target and any(p.strip() for p in parts):
                 by_id[f"T{idx}"] = thread
             for reply, reply_by in aside:
                 who = f" by @{reply_by.author}" if reply_by.author is not None else ""
                 add(
                     "", f"reply on review thread T{idx}",
-                    f"On {where}{who}\n\n{reply}", target=False,
+                    f"On {where}{who}\n\n{reply}", reply_by,
                 )
         for idx, review in enumerate(self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)):
-            add(f"R{idx}", "review summary", review.body, target=ctx.can_suppress(review.by))
+            add(f"R{idx}", "review summary", review.body, review.by)
         for idx, comment in enumerate(
             self._feedback_records(self._host.get_pr_issue_comments, pr_number, CommentRecord),
         ):
-            add(f"C{idx}", "conversation comment", comment.body, target=ctx.can_suppress(comment.by))
-        return items, targets, by_id
+            add(f"C{idx}", "conversation comment", comment.body, comment.by)
+        return ExistingFeedback(items, targets, by_id, authors)
 
     @staticmethod
     def _thread_place(thread: ReviewThread) -> tuple[str, str, str]:
@@ -2904,25 +2929,42 @@ class PRReviewer:
             and _AI_FINDING_RE.match(thread.body or "") is not None
         )
 
-    def _holds_bug(
-        self, thread: ReviewThread | None, ctx: TrustContext, reopening: set[str],
+    def _holds_finding(
+        self,
+        finding: ReviewFinding,
+        existing_id: str,
+        feedback: ExistingFeedback,
+        ctx: TrustContext,
+        reopening: set[str],
     ) -> bool:
-        """Whether a bug the dedupe session matched to *thread* may be dropped
-        as a duplicate of it.
+        """Whether *finding*, a bug or one the gate blocks, may be dropped as a
+        duplicate of the item *existing_id* names.
 
-        Only when the thread still carries the defect: one of the reviewer's
-        own finding threads (:meth:`_is_own_finding_thread`), a thread an
-        issue link tracks (:meth:`_thread_has_issue_link`), or one another
-        finding of this run is reopening (in *reopening*).  Never a review
-        summary or conversation comment (*thread* ``None``).
+        A thread holds it while the thread still carries the defect: one of
+        the reviewer's own finding threads (:meth:`_is_own_finding_thread`),
+        a thread an issue link tracks (:meth:`_thread_has_issue_link`), or
+        one another finding of this run is reopening (in *reopening*).
+        Nothing else holds a bug: not a review summary, a conversation
+        comment, nor anyone else's open thread.
+
+        A nit or suggestion is also held by an item the reviewer wrote, or
+        one by a person with push access (:meth:`_person_with_push`).  Nobody
+        else's: anyone can write an item that repeats it, and edit or delete
+        it once the run has passed, and nothing gates on it meanwhile.
         """
-        if thread is None:
-            return False
-        return (
+        thread = feedback.threads.get(existing_id)
+        if thread is not None and (
             thread.thread_id in reopening
             or self._is_own_finding_thread(thread, ctx)
             or self._thread_has_issue_link(thread, ctx)
-        )
+        ):
+            return True
+        if gate_severity(finding) == "bug":
+            return False
+        by = feedback.authors.get(existing_id)
+        if by is None:
+            return False
+        return ctx.is_reviewer_item(by) or self._person_with_push(by.author)
 
     async def _dedupe(self, pr_number: int, result: ReviewResult) -> None:
         """Drop findings that repeat feedback already on the PR.
@@ -2958,13 +3000,16 @@ class PRReviewer:
         match is a plain duplicate.
 
         A ``bug`` is dropped only when the item it repeats still carries the
-        defect (:meth:`_holds_bug`): one of the reviewer's own finding
+        defect (:meth:`_holds_finding`): one of the reviewer's own finding
         threads, an issue-linked thread, or one being reopened.  A bug
         repeating a review summary, a conversation comment or anyone else's
         open thread — none of which gates the merge — stays in
         ``result.findings`` and is posted, so a verified, still-present bug
         always fails the run; it is also recorded in ``result.reposted``, so
-        the thread it repeats is not resolved as fixed.
+        the thread it repeats is not resolved as fixed.  So is a nit or
+        suggestion the gate blocks
+        (:meth:`~answerable.policy.GatePolicy.blocks_finding`) that repeats
+        an item neither the reviewer nor a person with push access wrote.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -2980,7 +3025,8 @@ class PRReviewer:
             ]
             if not candidates:
                 return
-            existing, targets, thread_by_item = self._existing_feedback(pr_number, threads)
+            feedback = self._existing_feedback(pr_number, threads)
+            existing, targets, thread_by_item = feedback.items, feedback.targets, feedback.threads
             ctx = self._trust_context(pr_number)
         except Exception:
             logger.warning(
@@ -3060,18 +3106,22 @@ class PRReviewer:
                     existing=labels[existing_id], reason=reason,
                 ))
                 continue
-            if gate_severity(finding) == "bug" and not self._holds_bug(thread, ctx, reopening):
+            if (
+                gate_severity(finding) == "bug" or self.gate.blocks_finding(finding)
+            ) and not self._holds_finding(finding, existing_id, feedback, ctx, reopening):
                 # Nothing gates on a review summary or conversation comment,
                 # nor on an open thread that is not one of the reviewer's own
                 # findings: its author can edit or delete it.  Dropping a
                 # verified bug that repeats one would let a still-present
-                # defect pass the run.
-                # Post it instead.  A bug the verifier revised down still
-                # blocks as one (gate_severity), so it is kept too.
+                # defect pass the run, and so would dropping a nit or
+                # suggestion the gate blocks for an item by anyone without
+                # push access.  Post it instead.  A bug the verifier revised
+                # down still blocks as one (gate_severity), so it is kept too.
                 logger.info(
-                    "Dedupe matched bug '%s' in %s:%d to %s, which does not "
-                    "gate the merge — posting it anyway: %s",
-                    finding.title, finding.file, finding.line,
+                    "Dedupe matched %s '%s' in %s:%d to %s, which does not "
+                    "hold it back — posting it anyway: %s",
+                    gate_severity(finding) or finding.severity, finding.title,
+                    finding.file, finding.line,
                     labels[existing_id], reason or "(no reason given)",
                 )
                 kept.append(finding)
