@@ -521,3 +521,42 @@ def test_a_name_with_a_space_is_read_without_gits_tab() -> None:
 ])
 def test_a_diff_with_a_spaced_name_confirms_only_what_it_shows(file: str, line: int, confirmed: bool) -> None:
     assert DiffFacts.of(SPACED).confirms_pre_existing(file, line) is confirmed
+
+
+# New files with no hunks in a directory whose name ends in " b": the
+# "diff --git" line is all that names them.
+HUNKLESS = (
+    "diff --git a/tools b/vendor/blob.bin b/tools b/vendor/blob.bin\n"
+    "new file mode 100644\n"
+    "index 0000000..207d0f5\n"
+    "Binary files /dev/null and b/tools b/vendor/blob.bin differ\n"
+    "diff --git a/tools b/vendor/empty.py b/tools b/vendor/empty.py\n"
+    "new file mode 100644\n"
+    "index 0000000..e69de29\n"
+    "diff --git a/x b/run.sh b/x b/run.sh\n"
+    "old mode 100644\n"
+    "new mode 100755\n"
+)
+
+
+def test_a_new_file_with_no_hunks_is_read_by_its_whole_name() -> None:
+    facts = DiffFacts.of(HUNKLESS)
+    assert facts.paths == {"tools b/vendor/blob.bin", "tools b/vendor/empty.py", "x b/run.sh"}
+    assert facts.fresh == {"tools b/vendor/blob.bin", "tools b/vendor/empty.py"}
+    assert not facts.unsure
+
+
+@pytest.mark.parametrize(("file", "line", "confirmed"), [
+    ("tools b/vendor/blob.bin", 1, False),  # a new file
+    ("tools b/vendor/empty.py", 1, False),  # a new file
+    ("x b/run.sh", 3, True),                # only its mode changed
+])
+def test_a_new_file_with_no_hunks_confirms_nothing(file: str, line: int, confirmed: bool) -> None:
+    assert DiffFacts.of(HUNKLESS).confirms_pre_existing(file, line) is confirmed
+
+
+def test_unquoted_names_that_differ_confirm_nothing_outside_the_diff() -> None:
+    facts = DiffFacts.of("diff --git a/x b/y.py b/z b/y.py\nold mode 100644\nnew mode 100755\n" + DIFF)
+    assert facts.unsure
+    assert not facts.confirms_pre_existing("x b/y.py", 1)
+    assert not facts.confirms_pre_existing("untouched.py", 5)

@@ -30,11 +30,12 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from answerable.policy import gate_severity
 from answerable.settings import CATEGORIES, CONFIDENCES, PRE_EXISTING_POLICIES, SEVERITIES
-from answerable.shard import git_name
+from answerable.shard import file_paths, git_name
 
 if TYPE_CHECKING:
     from answerable.settings import Settings
@@ -59,7 +60,6 @@ REASON_TEXT: dict[str, str] = {
 
 _CATEGORY_ALIASES = {"error handling": "error-handling", "errors": "error-handling"}
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-_GIT_PATH_RE = re.compile(r" b/(.+)$")
 # Header lines that make a file new to the pull request.
 _FRESH_HEADERS = ("new file mode", "rename from", "rename to", "copy from", "copy to")
 
@@ -208,7 +208,7 @@ def _cap_key(finding: object) -> tuple[int, int, str, int]:
 class DiffFacts:
     """What the reviewed diff shows of each file, for checking ``pre_existing``.
 
-    ``added`` maps a file (its ``+++ b/`` path) to the new-file line numbers
+    ``added`` maps a file (its new path) to the new-file line numbers
     of its added lines; ``fresh`` holds the files the diff creates, renames,
     copies or deletes; ``paths`` every file it names.  ``unknown`` holds changed
     files whose lines the run could not read, and ``unlisted`` says GitHub
@@ -277,23 +277,15 @@ def _file_blocks(diff: str) -> list[list[str]]:
     return blocks
 
 
-def _git_line_path(line: str) -> str | None:
-    """The ``b/`` path of a ``diff --git`` line, quoted or not."""
-    if line.endswith('"'):
-        start = line.rfind(' "b/')
-        name = git_name(line[start + 1:]) if start != -1 else ""
-        return (name[2:] or None) if name.startswith("b/") else None
-    match = _GIT_PATH_RE.search(line)
-    return match.group(1) if match else None
-
-
 def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
     """One file's ``(path, fresh, added line numbers)``.
 
-    The path is the ``+++ b/`` one, else the ``diff --git`` line's ``b/``
-    path for a file with no hunks.  A deleted file has its ``--- a/`` path
-    and counts as fresh: none of its lines are in the new code.  Names git
-    quoted are decoded (:func:`git_name`).
+    The path of a ``diff --git`` block is read from its header lines as the
+    review's scope reads it (:func:`~answerable.shard.file_paths`), so a file
+    with no hunks, or a name that holds ``" b/"``, has its whole path; a
+    block without that line has its ``+++ b/`` path.  A deleted file has its
+    old path and counts as fresh: none of its lines are in the new code.
+    Names git quoted are decoded (:func:`git_name`).
     """
     path: str | None = None
     old_path: str | None = None
@@ -331,8 +323,12 @@ def _read_block(lines: list[str]) -> tuple[str | None, bool, set[int]]:
             source = git_name(line[4:])
             if source.startswith("a/"):
                 old_path = source[2:]
+    if lines and lines[0].startswith("diff --git "):
+        new, old = file_paths("\n".join(takewhile(lambda line: not line.startswith("@@"), lines)))
+        if new is None:
+            # Deleted, or no name could be read.
+            return old, old is not None, set()
+        return new, fresh, added
     if deleted:
         return old_path or None, True, set()
-    if path is None and lines and lines[0].startswith("diff --git "):
-        path = _git_line_path(lines[0])
     return path or None, fresh, added
