@@ -124,6 +124,22 @@ class TestLog:
         assert "No space left on device" in caplog.text
         assert log.start("verify") is None
 
+    def test_a_lone_surrogate_breaks_nothing(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        # json.loads makes one of a "\\ud83d" escape, as in a tool result cut
+        # inside an emoji; it is valid input, not a write error.
+        log = TranscriptLog(tmp_path)
+        transcript = log.start("review")
+        assert transcript is not None
+        transcript.message(json.loads('{"content": "cut: \\ud83d", "k\\udc80": "v"}'))
+        transcript.close()
+        assert "Could not write a session transcript" not in caplog.text
+        lines = _lines(transcript.path)
+        assert [line["type"] for line in lines] == ["message", "end"]
+        assert lines[0]["message"] == {"content": "cut: \ufffd", "k\ufffd": "v"}
+        later = log.start("verify")
+        assert later is not None
+        later.close()
+
     def test_a_file_stops_at_its_size_limit(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(transcripts_mod, "MAX_FILE_BYTES", 200)
         transcript = TranscriptLog(tmp_path).start("review")

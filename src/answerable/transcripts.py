@@ -46,13 +46,22 @@ _MAX_DEPTH = 24
 _MAX_ITEMS = 5_000
 
 _LABEL_RE = re.compile(r"[a-z][a-z-]{0,19}")
+# A UTF-16 half on its own, as json.loads makes of an escape like "\ud83d"
+# (a tool result cut inside an emoji): it cannot be written as UTF-8.
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _clean(text: str) -> str:
+    """*text* scrubbed of credentials, each lone surrogate as U+FFFD."""
+    return _SURROGATE_RE.sub("\ufffd", scrub_secrets(text))
 
 
 def scrubbed(value: object, depth: int = 0) -> Any:
     """*value* as JSON data, every string scrubbed of credentials.
 
     Dataclasses (the SDK's messages and blocks) become objects with a
-    ``_type``; anything else unknown becomes its scrubbed ``repr``.
+    ``_type``; anything else unknown becomes its scrubbed ``repr``.  A
+    lone surrogate in a string becomes U+FFFD, so every value can be written.
     """
     if depth > _MAX_DEPTH:
         return "[too deep]"
@@ -61,7 +70,7 @@ def scrubbed(value: object, depth: int = 0) -> Any:
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, str):
-        text = scrub_secrets(value)
+        text = _clean(value)
         if len(text) > MAX_STRING_CHARS:
             text = text[:MAX_STRING_CHARS] + f"... [{len(text)} chars]"
         return text
@@ -74,7 +83,7 @@ def scrubbed(value: object, depth: int = 0) -> Any:
         return out
     if isinstance(value, Mapping):
         return {
-            scrub_secrets(str(key))[:200]: scrubbed(item, depth + 1)
+            _clean(str(key))[:200]: scrubbed(item, depth + 1)
             for key, item in list(value.items())[:_MAX_ITEMS]
         }
     if isinstance(value, list | tuple | set | frozenset):
@@ -117,7 +126,7 @@ class SessionTranscript:
         if self._handle is None:
             return
         end = {"type": "end", "outcome": "done" if error is None else "error",
-               "error": scrub_secrets(error)[:100] if error is not None else None}
+               "error": _clean(error)[:100] if error is not None else None}
         try:
             self._handle.write(json.dumps(end) + "\n")
         except Exception as exc:
