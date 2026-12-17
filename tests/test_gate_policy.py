@@ -71,12 +71,13 @@ from answerable.review import (
     PostReviewResult,
     PRReviewer,
     ReviewFinding,
+    ReviewResult,
     ReviewThread,
     UnrepliedComments,
     _overflow_fingerprint,
     _parse_overflow_findings,
 )
-from answerable.sdk import DisallowedToolError, RunStats
+from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage, RunStats
 from answerable.settings import Settings, validate_login, values_from_env, values_from_file
 
 TITLE = "Division by zero in parser"
@@ -1263,6 +1264,127 @@ class TestPosting:
         _reviewer(host).post_review(1, [_finding(line=50)], "Summary", diff=DIFF, head_sha=SHA)
         marker = parse_marker(_posted_bodies(host)[0]["body"], REVIEW_MARKER)
         assert marker is not None and marker.get("pre") is None
+
+
+class TestFoundAgainOnANonBlockingThread:
+    """A finding found again on the reviewer's own open thread, where the
+    finding blocks and the thread (by the facts its root recorded) does not,
+    is raised again: skipping it would pass both checks."""
+
+    def _post(
+        self, root: dict[str, Any], finding: ReviewFinding, *replies: dict[str, Any], **values: Any,
+    ) -> tuple[MagicMock, PostReviewResult]:
+        host = _post_host()
+        host.get_pr_review_threads.return_value = [_thread(root, *replies)]
+        trusted(host)
+        return host, _reviewer(host, **values).post_review(1, [finding], "Summary", diff=DIFF, head_sha=SHA)
+
+    @staticmethod
+    def _replied(root: dict[str, Any], host: MagicMock) -> list[dict[str, Any]]:
+        """The thread as the replies check then reads it, with the reply posted."""
+        body = host.reply_to_review_comment.call_args.args[2]
+        return [_thread(root, comment_node(body, databaseId=102))]
+
+    def test_a_bug_on_a_suggestion_thread_at_fail_on_bug(self) -> None:
+        root = _root("suggestion")
+        host, result = self._post(root, _finding(severity="bug"), fail_on="bug")
+        assert result.reopened and not result.skipped
+        assert _posted_bodies(host) == []
+        pr, comment_id, body = host.reply_to_review_comment.call_args.args
+        assert (pr, comment_id) == (1, 100)
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_not_called()
+        assert cli._blocking(Settings().replace(fail_on="bug"), result.posted, result.reopened)
+        # Before the reply the replies check passed the thread; now it blocks.
+        assert _counts(_audit(_host([_thread(root)]), fail_on="bug")) == (0, 1, 0, 0)
+        assert _counts(_audit(_host(self._replied(root, host)), fail_on="bug")) == (1, 0, 0, 0)
+
+    def test_a_new_bug_on_a_pre_existing_thread_under_non_blocking(self) -> None:
+        root = _root(marker=finding_marker("bug", pre_existing=True))
+        host, result = self._post(root, _finding(pre_existing=False), pre_existing="non-blocking")
+        assert result.reopened and not result.skipped
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+        settings = Settings().replace(pre_existing="non-blocking")
+        assert cli._blocking(settings, result.posted, result.reopened)
+        assert _counts(_audit(_host(self._replied(root, host)), pre_existing="non-blocking")) == (1, 0, 0, 0)
+
+    def test_a_suggestion_on_a_nit_thread_at_fail_on_suggestion(self) -> None:
+        _, result = self._post(_root("nit"), _finding(severity="suggestion"), fail_on="suggestion")
+        assert result.reopened and not result.skipped
+
+    @pytest.mark.parametrize(("root", "finding", "values"), [
+        # The thread blocks already: the replies check gates it.
+        (_root("bug"), _finding(), {"fail_on": "bug"}),
+        (_root("suggestion"), _finding(), {}),
+        # The finding does not block either.
+        (_root("nit"), _finding(severity="suggestion"), {"fail_on": "bug"}),
+        (_root(marker=finding_marker("bug", pre_existing=True)), _finding(pre_existing=True),
+         {"pre_existing": "non-blocking"}),
+        # Not the reviewer's own thread to judge: someone else edited the root.
+        (_root("suggestion", edited_by=MAINTAINER), _finding(), {"fail_on": "bug"}),
+    ])
+    def test_otherwise_it_is_skipped(
+        self, root: dict[str, Any], finding: ReviewFinding, values: dict[str, Any],
+    ) -> None:
+        host, result = self._post(root, finding, **values)
+        assert result.reopened == []
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_not_when_an_issue_link_tracks_the_thread(self) -> None:
+        host, result = self._post(
+            _root("suggestion"), _finding(), _reply("Tracked in #12", by=MAINTAINER), fail_on="bug",
+        )
+        assert result.reopened == [] and result.skipped
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_once_raised_again_it_is_not_raised_again(self) -> None:
+        root = _root("suggestion")
+        persists = comment_node(_DEFECT_PERSISTS_MARKER + " in the current PR:\n\nsame", databaseId=102)
+        host, result = self._post(root, _finding(), persists, fail_on="bug")
+        assert result.reopened == [] and result.skipped
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_dry_run_counts_it(self) -> None:
+        host = _post_host()
+        host.get_pr_review_threads.return_value = [_thread(_root("suggestion"))]
+        trusted(host)
+        new, skip, reopen = _reviewer(host, fail_on="bug")._categorize_by_thread_state(1, [_finding()])
+        assert (new, skip, [f for f, _ in reopen]) == ([], [], [_finding()])
+
+    @pytest.mark.asyncio
+    async def test_a_dedupe_match_is_persisting(self) -> None:
+        # The title matcher misses the thread (other words); the dedupe session ties them.
+        root = _root("suggestion", title="Unchecked divide when computing y")
+        host = _post_host()
+        host.get_pr_review_threads.return_value = [_thread(root)]
+        trusted(host)
+        reviewer = _reviewer(host, fail_on="bug")
+        result = ReviewResult(findings=[_finding()])
+        answer = QueryResult(
+            response=json.dumps({"duplicates": [{"id": 0, "existing": "T0", "reason": "same"}]}),
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+            await reviewer._dedupe(1, result)
+        assert result.duplicates == [] and result.findings == []
+        (persisting,) = result.persisting
+        posted = reviewer.post_review(1, [], "Summary", diff=DIFF, persisting=[persisting], head_sha=SHA)
+        assert posted.reopened == [persisting.finding]
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+
+    @pytest.mark.asyncio
+    async def test_a_dedupe_match_on_a_blocking_thread_is_a_duplicate(self) -> None:
+        root = _root("bug", title="Unchecked divide when computing y")
+        host = _post_host()
+        host.get_pr_review_threads.return_value = [_thread(root)]
+        trusted(host)
+        result = ReviewResult(findings=[_finding()])
+        answer = QueryResult(
+            response=json.dumps({"duplicates": [{"id": 0, "existing": "T0"}]}), usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+            await _reviewer(host, fail_on="bug")._dedupe(1, result)
+        assert result.persisting == [] and len(result.duplicates) == 1
 
 
 class TestDisputes:

@@ -1407,7 +1407,8 @@ def _note_failure(report: RunReport, decision: ExitDecision, blocking: int) -> N
 def _blocking(settings: Settings | None, posted: list[Any], reopened: list[Any]) -> list[Any]:
     """The *posted* findings that block (:class:`GatePolicy`), and every *reopened* one.
 
-    Only a bug reopens a thread, and a bug blocks at every ``fail_on``.
+    A thread is reopened only for a bug, which blocks at every ``fail_on``,
+    or for a finding that blocks where the open thread it repeats does not.
     """
     gate = GatePolicy.from_settings(settings)
     noise = NoisePolicy.from_settings(settings if isinstance(settings, Settings) else Settings())

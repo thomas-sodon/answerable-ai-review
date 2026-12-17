@@ -734,6 +734,10 @@ different severity, folded into a broader comment, or already resolved.
   gates, so the thread gets the *defect persists* reply at posting time,
   after the same re-check, and stays open. It fails the run like a newly
   posted finding, and the replies check then needs an answer to it.
+- **A finding that repeats one of the reviewer's own open threads the gate
+  judges non-blocking** (not outdated, no issue link), while the finding
+  itself fails the check, gets the same *defect persists* reply after the
+  same re-check (see [De-duplication rules](#de-duplication-rules)).
 - **A bug that repeats a review summary or conversation comment** is still
   posted: neither can be reopened or gates the merge, so dropping it would let
   a verified, still-present bug pass the run. Nits and suggestions that repeat
@@ -1242,7 +1246,9 @@ error.
 
 - `fail_on` (`fail-on`): the lowest severity that fails the check, `nit`
   (the default), `suggestion` or `bug`. In review mode it applies to the
-  findings newly posted; a reopened thread is a bug, so it always fails. A
+  findings newly posted; a reopened thread always fails: it is a bug, or a
+  finding that fails the check found again on one of the reviewer's open
+  threads that does not ([De-duplication rules](#de-duplication-rules)). A
   finding the verifier revised is judged by the higher of its two
   severities, so a revision never makes it pass; its *Additional findings*
   line shows that severity. In replies mode it applies
@@ -1346,7 +1352,7 @@ This is always on.
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
+| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open and gates no less strictly (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
 | `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding. With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
@@ -1595,7 +1601,7 @@ duplicate repeats, or the thread a persisting bug was found on):
 | `status` | Meaning | `reason` |
 |---|---|---|
 | `posted` | Posted as a new comment, or an *Additional findings* line | `null` |
-| `reopened` | A bug replied to on its resolved or outdated thread, which was reopened | dedupe's, for a persisting bug |
+| `reopened` | A bug replied to on its resolved or outdated thread, which was reopened, or a blocking finding replied to on an open thread the gate judged non-blocking | dedupe's, for a persisting finding |
 | `existing-thread` | Not posted: one of Answerable's open threads already raises it | `null` |
 | `tracked` | Not posted: an open issue tracks it | `null` |
 | `escalated` | Not posted: disputed on its thread, so escalated to an issue | `null` |
@@ -2025,6 +2031,13 @@ Before posting, the reviewer filters findings against the PR's current state:
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so. The thread then counts as
   unanswered until someone replies;
+- a finding that fails the check ([`fail-on`](#gate-policy), `pre-existing`)
+  and matches the reviewer's own open thread that is not outdated, but that
+  the replies check judges non-blocking (its root recorded a lower severity,
+  or pre-existing under `pre-existing: non-blocking`), gets the same reply,
+  unless an issue link tracks the thread. The replies check reads that reply
+  as a bug, so the thread blocks and counts as unanswered until someone
+  replies, and the review fails as for a newly posted finding;
 - findings on one of the reviewer's own threads where someone replied
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
   `ai-review` and the severity) instead of being re-posted;
