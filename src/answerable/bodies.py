@@ -10,7 +10,11 @@ then titles.  Markers, sentinels, handles and the footer never are.  A cut is
 cleaned again, so it cannot leave a code span or fence open.  Overflow
 findings that still do not fit go into continuation review bodies, each with
 its own sentinel pair; findings that share a handle stay in one body, because
-the reply-coverage gate merges bodies by handle.
+the reply-coverage gate merges bodies by handle.  No body holds more
+pre-existing lines than its review marker's ``pre`` list can name
+(:data:`~answerable.markers.MAX_PRE_HANDLES`): the rest go into
+continuations too, so the replies check reads each as pre-existing, as the
+review check does.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from answerable.github import GitHubError, refusal_detail
+from answerable.markers import MAX_PRE_HANDLES
 
 MAX_BODY_BYTES = 65_536
 
@@ -64,13 +69,16 @@ def clip_bytes(text: str, max_bytes: int, clean: Clean, *, one_line: bool = Fals
 class OverflowItem:
     """One overflow line: Python-built *head*, then model-written title and description.
 
-    *key* is the handle that merges it with other bodies' lines.
+    *key* is the handle that merges it with other bodies' lines.  *pre* is
+    its own handle when the review marker's ``pre`` list is to name it (its
+    findings are all pre-existing), else ``""``.
     """
 
     key: str
     head: str
     title: str
     description: str
+    pre: str = ""
 
     def render(self, title_chars: int | None, desc_chars: int | None, clean: Clean) -> str:
         title = clip_chars(self.title, title_chars, clean, one_line=True)
@@ -172,8 +180,12 @@ def fit_review_bodies(
     """The review body within *max_bytes*, and continuations for what it cannot hold.
 
     Model text is clipped step by step until one body fits.  If even the
-    last step does not fit, the overflow lines are split across bodies.
+    last step does not fit, or the overflow lines name more pre-existing
+    handles than one marker's ``pre`` list holds (:data:`MAX_PRE_HANDLES`),
+    they are split across bodies.
     """
+    if len({item.pre for item in parts.overflow if item.pre}) > MAX_PRE_HANDLES:
+        return _split(parts, clean, max_bytes)
     for summary_bytes, desc_chars, title_chars, filtered_limit in _LEVELS:
         if _surely_too_big(parts, title_chars, desc_chars, max_bytes):
             continue
@@ -205,11 +217,11 @@ def _surely_too_big(
     return total * 0.9 > max_bytes
 
 
-def _groups(parts: ReviewBodyParts, title_chars: int | None, desc_chars: int | None,
-            clean: Clean) -> list[list[str]]:
-    by_key: dict[str, list[str]] = {}
+def _groups(parts: ReviewBodyParts) -> list[list[OverflowItem]]:
+    """The overflow items by merge key, in the order the keys first appear."""
+    by_key: dict[str, list[OverflowItem]] = {}
     for item in parts.overflow:
-        by_key.setdefault(item.key, []).append(item.render(title_chars, desc_chars, clean))
+        by_key.setdefault(item.key, []).append(item)
     return list(by_key.values())
 
 
@@ -228,40 +240,64 @@ def _split(parts: ReviewBodyParts, clean: Clean, max_bytes: int) -> FittedReview
     part_budget = max_bytes - utf8_len(continuation_body(parts, []))
     bodies: list[list[str]] = [[]]
     used = [0]
-    for group in _groups(parts, title_chars, desc_chars, clean):
-        for piece in pack_lines(group, part_budget):
+    pres: list[set[str]] = [set()]
+    for group in _groups(parts):
+        lines = [item.render(title_chars, desc_chars, clean) for item in group]
+        for piece, piece_pre in _pieces(lines, [item.pre for item in group], part_budget):
             size = sum(utf8_len(line) + 1 for line in piece)
-            if used[-1] + size <= budgets[-1] or (not bodies[-1] and len(bodies) > 1):
+            fits = (
+                used[-1] + size <= budgets[-1]
+                and len(pres[-1] | piece_pre) <= MAX_PRE_HANDLES
+            )
+            if fits or (not bodies[-1] and len(bodies) > 1):
                 bodies[-1].extend(piece)
                 used[-1] += size
+                pres[-1] |= piece_pre
             else:
                 bodies.append(list(piece))
                 used.append(size)
                 budgets.append(part_budget)
+                pres.append(set(piece_pre))
     first, rest = bodies[0], bodies[1:]
     main = _main_body(parts, summary, first, filtered_limit, _CONTINUED_NOTE if rest else "")
     return FittedReview(main, tuple(tuple(lines) for lines in rest))
 
 
+def _pieces(lines: list[str], pre: list[str], budget: int) -> list[tuple[list[str], set[str]]]:
+    """*lines* in order, in pieces of at most *budget* UTF-8 bytes (a newline
+    counted per line) and :data:`MAX_PRE_HANDLES` distinct *pre* handles
+    (``pre[i]`` is ``lines[i]``'s, or ``""``), each with the handles it holds."""
+    pieces: list[tuple[list[str], set[str]]] = [([], set())]
+    used = 0
+    for line, handle in zip(lines, pre, strict=True):
+        size = utf8_len(line) + 1
+        piece, handles = pieces[-1]
+        more_pre = bool(handle) and handle not in handles and len(handles) >= MAX_PRE_HANDLES
+        if piece and (used + size > budget or more_pre):
+            pieces.append(([], set()))
+            used = 0
+            piece, handles = pieces[-1]
+        piece.append(line)
+        if handle:
+            handles.add(handle)
+        used += size
+    return pieces
+
+
 def pack_lines(lines: list[str], budget: int) -> list[list[str]]:
     """*lines* in order, in pieces of at most *budget* UTF-8 bytes (a newline
     counted per line); one piece unless they are too many for one."""
-    pieces: list[list[str]] = [[]]
-    used = 0
-    for line in lines:
-        size = utf8_len(line) + 1
-        if pieces[-1] and used + size > budget:
-            pieces.append([])
-            used = 0
-        pieces[-1].append(line)
-        used += size
-    return pieces
+    return [piece for piece, _ in _pieces(lines, [""] * len(lines), budget)]
 
 
 def continuation_bodies(
     parts: ReviewBodyParts, lines: list[str], *, max_bytes: int = MAX_BODY_BYTES,
 ) -> list[str]:
-    """Continuation bodies for *lines*, each within *max_bytes*."""
+    """Continuation bodies for *lines*, each within *max_bytes*.
+
+    Each holds some of *lines*, so none names more pre-existing handles than
+    the body *lines* came from.
+    """
     budget = max_bytes - utf8_len(continuation_body(parts, []))
     return [continuation_body(parts, piece) for piece in pack_lines(lines, budget) if piece]
 

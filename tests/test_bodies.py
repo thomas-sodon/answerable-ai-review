@@ -16,6 +16,7 @@ from answerable.bodies import (
     utf8_len,
 )
 from answerable.github import GitHubError
+from answerable.markers import MAX_PRE_HANDLES
 from answerable.sanitize import clean_model_text
 
 OPEN = "<!-- answerable:overflow -->"
@@ -125,6 +126,52 @@ def test_lines_that_share_a_key_stay_in_one_body() -> None:
             if line.startswith("- of-"):
                 key = f"k{int(line.split()[1][3:], 16) // 4}"
                 assert owner.setdefault(key, index) == index
+
+
+def _pre_of(body: str, items: tuple[OverflowItem, ...]) -> set[str]:
+    pre = {item.pre for item in items if item.pre}
+    return {line.split()[1] for line in body.splitlines() if line.startswith("- of-")} & pre
+
+
+def test_no_body_holds_more_pre_existing_lines_than_a_pre_list_names() -> None:
+    # Small enough for one body by size; too many pre-existing handles for one marker.
+    items = tuple(
+        OverflowItem(
+            key=f"of-{n:08x}", head=f"- of-{n:08x} **a.py:{n}** [bug] — ", title=f"T{n}",
+            description="d", pre=f"of-{n:08x}" if n % 5 else "",
+        )
+        for n in range(3 * MAX_PRE_HANDLES)
+    )
+    parts = _parts(items=items)
+    fitted = fit_review_bodies(parts, clean)
+    bodies = [fitted.main, *(continuation_body(parts, list(c)) for c in fitted.continuations)]
+    assert len(bodies) > 1
+    assert all(len(_pre_of(body, items)) <= MAX_PRE_HANDLES for body in bodies)
+    assert all(utf8_len(body) <= MAX_BODY_BYTES for body in bodies)
+    handles = [line.split()[1] for body in bodies for line in body.splitlines() if line.startswith("- of-")]
+    assert sorted(handles) == sorted(item.key for item in items)
+    # Within the cap, one body holds them all, as before.
+    few = items[: MAX_PRE_HANDLES + MAX_PRE_HANDLES // 4]
+    assert fit_review_bodies(_parts(items=few), clean).continuations == ()
+
+
+def test_pre_existing_lines_that_share_a_key_stay_in_one_body() -> None:
+    items = tuple(
+        OverflowItem(
+            key=f"k{n // 3}", head=f"- of-{n:08x} **a.py:{n}** [bug] — ", title=f"T{n}",
+            description="d", pre=f"of-{n:08x}",
+        )
+        for n in range(150)
+    )
+    parts = _parts(items=items)
+    fitted = fit_review_bodies(parts, clean)
+    bodies = [fitted.main, *(continuation_body(parts, list(c)) for c in fitted.continuations)]
+    owner: dict[str, int] = {}
+    for index, body in enumerate(bodies):
+        assert len(_pre_of(body, items)) <= MAX_PRE_HANDLES
+        for line in body.splitlines():
+            if line.startswith("- of-"):
+                assert owner.setdefault(f"k{int(line.split()[1][3:], 16) // 3}", index) == index
 
 
 def test_continuation_bodies_split_lines_within_the_limit() -> None:

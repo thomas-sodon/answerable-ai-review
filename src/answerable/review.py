@@ -4152,19 +4152,24 @@ class PRReviewer:
             finding, policy=self.output_policy, max_bytes=max_bytes, noise=self.noise,
         )
 
-    def _overflow_item(self, finding: ReviewFinding) -> OverflowItem:
+    def _overflow_item(
+        self, finding: ReviewFinding, pre: frozenset[str] = frozenset(),
+    ) -> OverflowItem:
         """*finding* as an overflow line: handle, place and severity, then its text.
 
         The severity is the one the gate judges it by (:func:`_as_gated`).
 
         Its key is the one the reply-coverage gate merges the rendered line
         under (:func:`_overflow_merge_key`), so continuation bodies keep the
-        lines that share one together.
+        lines that share one together.  Its handle is marked pre-existing
+        when *pre* (:meth:`_pre_existing_handles`) holds it, so no body holds
+        more such lines than its marker's ``pre`` list names.
         """
         policy = self.output_policy
         finding = _as_gated(finding)
+        handle = _overflow_fingerprint(finding)
         head = (
-            f"- {_overflow_fingerprint(finding)} "
+            f"- {handle} "
             f"**{_shown_path(finding.file)}:{finding.line}** [{finding.severity}] — "
         )
         parsed = _parse_overflow_findings(
@@ -4176,6 +4181,7 @@ class PRReviewer:
             head=head,
             title=policy.reclean(finding.title, True),
             description=policy.reclean(finding.description, True),
+            pre=handle if handle in pre else "",
         )
 
     def _review_parts(
@@ -4195,6 +4201,7 @@ class PRReviewer:
         policy = self.output_policy
         comments: list[dict[str, Any]] = []
         overflow: list[OverflowItem] = []
+        pre = self._pre_existing_handles(findings, valid_lines)
         for finding in findings:
             file_lines = valid_lines.get(finding.file, set())
             if finding.line > 0 and finding.line in file_lines:
@@ -4204,7 +4211,7 @@ class PRReviewer:
                     "body": self._finding_body(finding, max_bytes=max_bytes),
                 })
             else:
-                overflow.append(self._overflow_item(finding))
+                overflow.append(self._overflow_item(finding, pre))
         filtered = filtered or []
         filtered_lines = tuple(
             f"- **{_shown_path(f.file)}:{f.line}** — "

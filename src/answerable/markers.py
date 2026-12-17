@@ -246,7 +246,8 @@ _MAX_COUNT = 999_999_999
 # An overflow line's handle, as the review marker's ``pre`` list holds it.
 _HANDLE_RE = re.compile(r"of-[0-9a-f]{8}")
 # Most handles one ``pre`` list holds (a value is at most 512 characters); a
-# pre-existing finding past it is read as blocking, the strict side.
+# pre-existing finding past it is read as blocking, the strict side.  The
+# review never puts more such lines in one body (answerable.bodies).
 MAX_PRE_HANDLES = 42
 
 

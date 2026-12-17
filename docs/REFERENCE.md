@@ -1117,7 +1117,8 @@ GitHub refuses a body over 65,536 characters. Every comment, reply, review body 
 the summary, then descriptions, then titles. Markers, sentinels, `of-<hash>` handles and the footer are never cut. If
 the overflow findings still do not fit, the rest go into more reviews posted right after the first, each with its own
 `<!-- answerable:overflow -->` sentinel pair; findings that share a handle stay in one of them. The reply-coverage
-gate reads all of them.
+gate reads all of them. A body also holds at most 42 lines whose findings are all pre-existing, as many as its review
+marker's [`pre` list](#markers) names; the rest go into those later reviews too.
 
 If GitHub still refuses a review as too long, the run builds it again within half the size and posts it once more.
 
@@ -1269,7 +1270,7 @@ Each review body has one just above its footer:
 | `capped` | `1` when the run left new findings out past `max_findings`. Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): a full review of the same diff would post them |
 | `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0`. The lines are those between the `<!-- answerable:overflow -->` sentinels: in a body with a review marker, an *Additional findings* header outside them (say, one the summary repeats, which is posted with its asterisks escaped) lists no finding. Only an older body with no review marker is read under its header alone |
 | `end` | `1` on the last body a run posted: the review itself, or its last continuation. A run that stopped part-way leaves none, so its verdict is never [carried forward](#carrying-a-verdict-forward) |
-| `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42 (past that, the gate takes them as new), and written only when there is one |
+| `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42, and written only when there is one. A body never holds more than 42 such lines (the rest go into continuation reviews), so the list names every one |
 | `mac` | Only with `marker-key`: HMAC-SHA256 with that key over the repository, pull request, the other keys and the body above the line |
 
 A value that is not known is `-`. Only the last marker line of a body is

@@ -1336,6 +1336,33 @@ class TestPosting:
         assert [f.line for f in audit.non_blocking_overflow] == [50]
         assert sorted(f.line for f in audit.overflow) == [60, 70, 70]
 
+    def test_past_the_pre_cap_every_pre_existing_line_stays_non_blocking(self) -> None:
+        # More pre-existing overflow findings than one marker's pre list can
+        # name: the review check calls them non-blocking, and so must the
+        # replies check, so no body holds more of them than its list names.
+        host = _post_host()
+        old = [
+            _finding(file=f"m{n:03d}.py", line=10, title=f"Old problem {n}", pre_existing=True)
+            for n in range(MAX_PRE_HANDLES + 18)
+        ]
+        new = [_finding(file=f"n{n:03d}.py", line=10, title=f"New problem {n}") for n in range(3)]
+        result = _reviewer(host, pre_existing="non-blocking").post_review(
+            1, [*old[:30], *new, *old[30:]], "Summary", diff=DIFF, head_sha=SHA,
+        )
+        settings = Settings().replace(pre_existing="non-blocking")
+        assert len(cli._blocking(settings, result.posted, result.reopened)) == len(new)
+        bodies = [payload["body"] for payload in _posted_bodies(host)]
+        reviews = [_review(body, database_id=n) for n, body in enumerate(bodies, 1)]
+        audit = _audit(_host(reviews=reviews), pre_existing="non-blocking")
+        assert _counts(audit) == (0, 0, len(new), len(old))
+        assert sorted(f.file for f in audit.overflow) == [f.file for f in new]
+        # Each body's pre list names every pre-existing line it holds.
+        assert len(bodies) > 1
+        pre_lines = {_overflow_fingerprint(f) for f in old}
+        for body in bodies:
+            listed = pre_handles(parse_marker(body, REVIEW_MARKER))
+            assert listed == {f.fingerprint for f in _parse_overflow_findings(body)} & pre_lines
+
     def test_no_pre_list_without_pre_existing_overflow_findings(self) -> None:
         host = _post_host()
         _reviewer(host).post_review(1, [_finding(line=50)], "Summary", diff=DIFF, head_sha=SHA)
