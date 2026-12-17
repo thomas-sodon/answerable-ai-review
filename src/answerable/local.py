@@ -53,6 +53,18 @@ class LocalError(Exception):
     """The local diff cannot be read: not a git repository, an unknown base, or git failed."""
 
 
+class LocalFileContentError(LocalError):
+    """A file :meth:`GitFiles.get_file_text` found is not usable text.
+
+    ``reason`` says why in fixed words: ``too large`` or ``not UTF-8 text``
+    (as :class:`~answerable.github.FileContentError`).
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def _git(args: Sequence[str], cwd: Path, *, ok: tuple[int, ...] = (0,)) -> str:
     """Run git with *args* in *cwd* and return its output (UTF-8, errors replaced)."""
     env = {
@@ -189,7 +201,7 @@ class GitFiles:
 
     def get_file_text(self, path: str, sha: str, *, max_bytes: int = 64 * 1024) -> str | None:
         """*path* at commit *sha*; ``None`` when it is not there.  Larger than
-        *max_bytes*, or not text, raises :class:`LocalError`."""
+        *max_bytes*, or not text, raises :class:`LocalFileContentError`."""
         if not _SHA_RE.fullmatch(sha) or path.startswith(("-", "/")) or "\0" in path:
             raise LocalError("not a commit and path")
         spec = f"{sha}:{path}"
@@ -200,11 +212,13 @@ class GitFiles:
         if kind != "blob":
             return None
         size = _git(["cat-file", "-s", spec], self._root).strip()
-        if not size.isdigit() or int(size) > max_bytes:
-            raise LocalError(f"{path} is larger than {max_bytes} bytes")
+        if not size.isdigit():
+            raise LocalError(f"git gave no size for {path}")
+        if int(size) > max_bytes:
+            raise LocalFileContentError(f"{path} is larger than {max_bytes} bytes", reason="too large")
         text = _git(["cat-file", "blob", spec], self._root)
         if "\ufffd" in text or "\0" in text:
-            raise LocalError(f"{path} is not UTF-8 text")
+            raise LocalFileContentError(f"{path} is not UTF-8 text", reason="not UTF-8 text")
         return text
 
 

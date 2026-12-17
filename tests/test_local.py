@@ -24,6 +24,7 @@ from answerable.local import (
     MAX_UNTRACKED_BYTES,
     GitFiles,
     LocalError,
+    LocalFileContentError,
     LocalHost,
     local_diff,
     repo_root,
@@ -146,8 +147,9 @@ class TestGitFiles:
     def test_a_large_file_or_a_bad_path_raises(self, repo: Path) -> None:
         head = _git(repo, "rev-parse", "HEAD").strip()
         files = GitFiles(repo, head)
-        with pytest.raises(LocalError):
+        with pytest.raises(LocalFileContentError) as exc:
             files.get_file_text("app.py", head, max_bytes=3)
+        assert exc.value.reason == "too large"
         for path in ("-p", "/etc/passwd"):
             with pytest.raises(LocalError):
                 files.get_file_text(path, head)
@@ -297,6 +299,22 @@ class TestCli:
         context = reviewer_class.call_args.kwargs["context"]
         assert "instructions_file" in context.sources()
         assert record is not None and "instructions_file" in record["instructions"]
+
+    def test_a_default_review_md_that_is_too_big_is_left_out(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        (repo / "REVIEW.md").write_text("Human review checklist line.\n" * 1200)
+        _git(repo, "add", "REVIEW.md")
+        _git(repo, "commit", "-qm", "checklist")
+        code, _, reviewer_class, record = _main(repo)
+        assert record is not None and (code, record["failure_reason"]) == (0, None)
+        reviewer_class.assert_called_once()
+        assert "instructions_file" not in record["instructions"]
+        assert "REVIEW.md (too large)" in caplog.text
+
+        code, _, reviewer_class, record = _main(repo, "--instructions-file", "REVIEW.md")
+        assert record is not None and (code, record["failure_reason"]) == (1, "trusted_files")
+        reviewer_class.assert_not_called()
 
     def test_uncommitted(self, repo: Path) -> None:
         (repo / "app.py").write_text("def f():\n    return 2\n")

@@ -924,7 +924,9 @@ def _load_review_context(
     at (or the default branch's commit when no settings file was read from
     it).  With the settings from the default branch, the default file names
     are read; otherwise only files a setting names.  An instructions or
-    learnings file that cannot be read ends the run (exit 1).
+    learnings file that cannot be read ends the run (exit 1), except that one
+    with the default name that is too large or not text is left out with a
+    warning.
     """
     default_branch = report.config.source == "default-branch"
     files = None
@@ -956,6 +958,14 @@ def _load_review_context(
             )
             _fail(report, "trusted_files")
         report.trusted_paths.extend(files.asked)
+        if files.unused:
+            message = (
+                "Some instruction files on the default branch were not used, as they are "
+                "over 20 KB or not text: " + ", ".join(files.unused) + ". To require a file, "
+                "name it in instructions-file or learnings-file; off reads none."
+            )
+            log.warning("%s", message)
+            report.annotate("warning", "instructions-unused", message)
         if files.skipped:
             message = "Some agent guideline files were not used: " + ", ".join(files.skipped)
             log.warning("%s", message)
@@ -2098,7 +2108,9 @@ def _local_context(
     report: RunReport, dirs: list[Path],
 ) -> ReviewContext:
     """The trusted instructions of a local review, read from ``HEAD`` with the
-    default file names; one that cannot be read ends the run (exit 1)."""
+    default file names; one that cannot be read ends the run (exit 1), except
+    that one with the default name that is too large or not text is left out
+    with a warning."""
     context_files = None
     if files_wanted(settings, default_branch=True):
         try:
@@ -2106,6 +2118,11 @@ def _local_context(
         except TrustedFileError as exc:
             log.error("Could not read %s at HEAD: %s", safe_log(exc.path), safe_log(str(exc.cause)))
             _fail(report, "trusted_files")
+        if context_files.unused:
+            log.warning(
+                "Some instruction files at HEAD were not used, as they are over 20 KB "
+                "or not text: %s", ", ".join(context_files.unused),
+            )
     context = ReviewContext.from_settings(settings, context_files, [str(d) for d in dirs])
     report.instructions = context.sources()
     return context

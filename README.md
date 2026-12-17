@@ -55,6 +55,11 @@ Every run also does these, with no setting:
 
 - It reads `answerable.toml` from your default branch, never from the pull
   request, so the job needs `contents: read`. `config: off` reads none.
+- It reads `REVIEW.md` (else `.github/answerable/REVIEW.md`) and
+  `.github/answerable/learnings.md` from the default branch as the team's
+  [instructions](docs/REFERENCE.md#team-instructions-and-context). One over
+  20 KB or not text is left out with a warning. `instructions-file: off` and
+  `learnings-file: off` read none, as does `config: off`.
 - It stops before any Claude session when credentials are readable in the
   checkout, such as the token `actions/checkout` leaves in `.git/config`.
   Hence `persist-credentials: false`.

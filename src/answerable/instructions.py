@@ -33,7 +33,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from answerable.github import BranchHead
+from answerable.github import BranchHead, FileContentError
+from answerable.local import LocalFileContentError
 from answerable.paths import PathMatcher
 from answerable.rules import split_given_id
 from answerable.sanitize import strip_hidden
@@ -41,7 +42,9 @@ from answerable.settings import FILE_OFF, Settings
 
 logger = logging.getLogger("answerable")
 
-# The largest instructions or learnings file read.  A bigger one ends the run.
+# The largest instructions or learnings file read.  A bigger one ends the run
+# when a setting names it, and is left out with a warning when it has the
+# default name (:func:`fetch_context_files`).
 MAX_INSTRUCTIONS_BYTES = 20 * 1024
 # The largest agent guideline file read; a bigger one is skipped with a warning.
 MAX_GUIDELINE_BYTES = 64 * 1024
@@ -55,6 +58,10 @@ GUIDELINE_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")
 MAX_LEARNINGS = 200
 
 RuleKind = Literal["exclusion", "learning"]
+
+# A file the host read that is not usable text (too large, not a file, not
+# UTF-8); ``reason`` says which.  Any other error is a failed read.
+_CONTENT_ERRORS = (FileContentError, LocalFileContentError)
 
 
 class FileHost(Protocol):
@@ -120,7 +127,9 @@ class ContextFiles:
 
     ``asked`` lists every path it tried, for the notice that a pull request's
     edits to them apply after merge.  ``skipped`` lists ``"path (reason)"``
-    for agent guideline files it could not use.
+    for agent guideline files it could not use, and ``unused`` the same for
+    instructions and learnings files with the default names that are not
+    usable text.
     """
 
     instructions: TrustedFile | None = None
@@ -128,6 +137,7 @@ class ContextFiles:
     guidelines: list[TrustedFile] = field(default_factory=list)
     asked: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    unused: list[str] = field(default_factory=list)
 
 
 def _file_setting(settings: Settings, name: str, *, default_branch: bool) -> str | None:
@@ -153,9 +163,24 @@ def files_wanted(settings: Settings, *, default_branch: bool) -> bool:
     )
 
 
-def _required(host: FileHost, path: str, sha: str) -> TrustedFile | None:
+def _required(
+    host: FileHost, path: str, sha: str, files: ContextFiles, *, explicit: bool,
+) -> TrustedFile | None:
+    """*path*'s text, or ``None`` when it is absent.
+
+    A file a setting names (*explicit*) that cannot be read raises
+    :class:`TrustedFileError`.  A file with the default name that is not
+    usable text is left out and noted in ``files.unused``: a repository may
+    keep a ``REVIEW.md`` for people.  A failed read raises either way.
+    """
     try:
         text = host.get_file_text(path, sha, max_bytes=MAX_INSTRUCTIONS_BYTES)
+    except _CONTENT_ERRORS as exc:
+        if explicit:
+            raise TrustedFileError(path, exc) from exc
+        logger.warning("%s is not used: %s", path, exc.reason)
+        files.unused.append(f"{path} ({exc.reason})")
+        return None
     except Exception as exc:
         raise TrustedFileError(path, exc) from exc
     if text is None:
@@ -173,24 +198,29 @@ def fetch_context_files(
     *default_branch* says the settings came from the default branch (the
     action's default), so the default file names are read; otherwise only
     files the settings name explicitly.  An absent file means none.  An
-    instructions or learnings file that cannot be read (over
+    instructions or learnings file a setting names that cannot be read (over
     :data:`MAX_INSTRUCTIONS_BYTES`, not a plain UTF-8 file, an API failure)
     raises :class:`TrustedFileError`: the run then stops rather than review
-    without the team's rules.  An agent guideline file that cannot be read
-    is skipped (it is background only).
+    without the team's rules.  With the default name, a file that is too
+    large or not text counts as absent and is listed in ``unused`` (the
+    instructions file's fallback is tried next); a failed read still raises.
+    An agent guideline file that cannot be read is skipped (it is background
+    only).
     """
     files = ContextFiles()
     path = _file_setting(settings, "instructions_file", default_branch=default_branch)
     if path is not None:
+        explicit = settings.source("instructions_file") != "default"
         files.asked.append(path)
-        files.instructions = _required(host, path, sha)
-        if files.instructions is None and settings.source("instructions_file") == "default":
+        files.instructions = _required(host, path, sha, files, explicit=explicit)
+        if files.instructions is None and not explicit:
             files.asked.append(FALLBACK_INSTRUCTIONS_FILE)
-            files.instructions = _required(host, FALLBACK_INSTRUCTIONS_FILE, sha)
+            files.instructions = _required(host, FALLBACK_INSTRUCTIONS_FILE, sha, files, explicit=False)
     path = _file_setting(settings, "learnings_file", default_branch=default_branch)
     if path is not None:
+        explicit = settings.source("learnings_file") != "default"
         files.asked.append(path)
-        files.learnings = _required(host, path, sha)
+        files.learnings = _required(host, path, sha, files, explicit=explicit)
     if settings.get_str("agent_guidelines") == "default-branch":
         for name in GUIDELINE_FILES:
             files.asked.append(name)

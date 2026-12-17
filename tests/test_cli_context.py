@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from answerable import cli
-from answerable.github import BranchHead, GitHubError, PRMeta
+from answerable.github import BranchHead, FileContentError, GitHubClient, GitHubError, PRMeta
 from answerable.instructions import ReviewContext
 from answerable.review import PostReviewResult, UnrepliedComments
 from answerable.sdk import RunStats
@@ -168,6 +169,44 @@ class TestInstructionFiles:
         assert (run.code, run.record["failure_reason"]) == (1, "trusted_files")
         run.reviewer_cls.assert_not_called()
         assert "Could not read REVIEW.md from the default branch" in run.out
+
+    def test_a_default_file_that_is_too_big_is_left_out_with_a_warning(
+        self, places: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # A v0.2.0 workflow on a repository whose REVIEW.md, written for people,
+        # is over 20 KB: the review runs without it, with one warning.
+        text = "Human review checklist line.\n" * 1200
+        assert len(text.encode()) > 20 * 1024
+
+        def api(endpoint: str, *args: object, **kwargs: object) -> object:
+            if endpoint == "repos/owner/repo":
+                return {"default_branch": "main"}
+            if endpoint.startswith("repos/owner/repo/contents/REVIEW.md?"):
+                data = base64.b64encode(text.encode()).decode()
+                return {"type": "file", "size": len(text.encode()), "encoding": "base64", "content": data}
+            raise GitHubError("Not Found", status=404)
+
+        client = GitHubClient(repo="owner/repo")
+        with (
+            patch.object(client, "_api_json", side_effect=api),
+            patch.object(client, "_branch_sha", return_value=SHA),
+        ):
+            run = _main(places, capsys, *DEFAULT_BRANCH, "--mode", "review", branch=client)  # type: ignore[arg-type]
+        assert run.code == 0 and run.record["failure_reason"] is None
+        run.reviewer_cls.assert_called_once()
+        assert run.context.instructions is None
+        assert "REVIEW.md (too large)" in run.out
+        assert run.out.count("::warning title=Answerable::Some instruction files") == 1
+
+    def test_a_named_file_that_is_too_big_stops_the_run(
+        self, places: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        branch = Branch(errors={"REVIEW.md": FileContentError("REVIEW.md is big", reason="too large")})
+        run = _main(places, capsys, *DEFAULT_BRANCH, branch=branch)
+        assert run.code == 0 and run.context.instructions is None
+        run = _main(places, capsys, *DEFAULT_BRANCH, "--instructions-file", "REVIEW.md", branch=branch)
+        assert (run.code, run.record["failure_reason"]) == (1, "trusted_files")
+        run.reviewer_cls.assert_not_called()
 
     def test_off_reads_none(self, places: Path, capsys: pytest.CaptureFixture[str]) -> None:
         branch = Branch({"REVIEW.md": "x"})

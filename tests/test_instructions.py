@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from answerable.github import BranchHead, GitHubError
+from answerable.github import BranchHead, FileContentError, GitHubError
 from answerable.instructions import (
     FALLBACK_INSTRUCTIONS_FILE,
     GUIDELINE_FILES,
@@ -107,6 +107,33 @@ class TestFetch:
         with pytest.raises(TrustedFileError) as exc:
             fetch_context_files(branch, SHA, Settings(), default_branch=True)
         assert exc.value.path == ".github/answerable/learnings.md"
+
+    def test_a_default_named_file_that_is_not_usable_text_is_left_out(self) -> None:
+        # A repository's own REVIEW.md, written for people, may be over 20 KB:
+        # with the default names that leaves the file out instead of failing.
+        branch = Branch(
+            {FALLBACK_INSTRUCTIONS_FILE: "From the fallback."},
+            errors={
+                "REVIEW.md": FileContentError("REVIEW.md is big", reason="too large"),
+                ".github/answerable/learnings.md": FileContentError("x", reason="not UTF-8 text"),
+            },
+        )
+        files = fetch_context_files(branch, SHA, Settings(), default_branch=True)
+        assert files.instructions == TrustedFile(FALLBACK_INSTRUCTIONS_FILE, "From the fallback.")
+        assert files.learnings is None
+        assert files.unused == ["REVIEW.md (too large)", ".github/answerable/learnings.md (not UTF-8 text)"]
+        assert files.skipped == []
+        assert files.asked == ["REVIEW.md", FALLBACK_INSTRUCTIONS_FILE, ".github/answerable/learnings.md"]
+
+    @pytest.mark.parametrize("name", ["instructions_file", "learnings_file"])
+    @pytest.mark.parametrize("source", ["cli", "env", "file"])
+    def test_a_named_file_that_is_not_usable_text_still_raises(self, name: str, source: str) -> None:
+        path = "REVIEW.md" if name == "instructions_file" else ".github/answerable/learnings.md"
+        branch = Branch(errors={path: FileContentError("big", reason="too large")})
+        settings = _settings(source, **{name: path})
+        with pytest.raises(TrustedFileError) as exc:
+            fetch_context_files(branch, SHA, settings, default_branch=True)
+        assert exc.value.path == path
 
     def test_a_required_file_that_is_not_text_raises(self) -> None:
         # A host double that answers with something other than text: strict.

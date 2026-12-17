@@ -43,6 +43,19 @@ _COMMAND_LINE_PREFIX = "gh command failed"
 _DIFF_TOO_LARGE_RE = re.compile(r"\bHTTP 406\b")
 
 
+class FileContentError(GitHubError):
+    """A file :meth:`GitHubClient.get_file_text` reached is not usable text.
+
+    ``reason`` says why in fixed words: ``not a file`` (a directory, symlink
+    or submodule), ``too large``, ``not base64`` or ``not UTF-8 text``.  Any
+    other failure of the read is a plain :class:`GitHubError`.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 class DiffTooLargeError(GitHubError):
     """GitHub refused to serve a pull request's diff as too large (HTTP 406)."""
 
@@ -879,9 +892,9 @@ class GitHubClient:
 
         Only a 404 means absent; call it after a read of the repository has
         succeeded, so a 404 is the file's.  Anything but a plain file (a
-        directory, symlink or submodule), a file over *max_bytes*, content that
-        is not base64 or not UTF-8, and any other error raise
-        :class:`GitHubError`.
+        directory, symlink or submodule), a file over *max_bytes*, and content
+        that is not base64 or not UTF-8 raise :class:`FileContentError`; any
+        other error raises :class:`GitHubError`.
         """
         repo = self._require_repo()
         problem = validate_repo_path(path)
@@ -897,25 +910,27 @@ class GitHubClient:
                 return None
             raise
         if not isinstance(data, dict) or data.get("type") != "file":
-            raise GitHubError(f"{path} is not a file")
+            raise FileContentError(f"{path} is not a file", reason="not a file")
         size = data.get("size")
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
             raise GitHubError(f"{path} has no size")
         if size > max_bytes:
-            raise GitHubError(f"{path} is {size} bytes, over the {max_bytes}-byte limit")
+            raise FileContentError(
+                f"{path} is {size} bytes, over the {max_bytes}-byte limit", reason="too large",
+            )
         content = data.get("content")
         if data.get("encoding") != "base64" or not isinstance(content, str):
-            raise GitHubError(f"{path} did not come back as base64")
+            raise FileContentError(f"{path} did not come back as base64", reason="not base64")
         try:
             raw = base64.b64decode("".join(content.split()), validate=True)
         except (binascii.Error, ValueError) as exc:
-            raise GitHubError(f"{path} did not come back as base64") from exc
+            raise FileContentError(f"{path} did not come back as base64", reason="not base64") from exc
         if len(raw) > max_bytes:
-            raise GitHubError(f"{path} is over the {max_bytes}-byte limit")
+            raise FileContentError(f"{path} is over the {max_bytes}-byte limit", reason="too large")
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise GitHubError(f"{path} is not UTF-8 text") from exc
+            raise FileContentError(f"{path} is not UTF-8 text", reason="not UTF-8 text") from exc
 
     def get_pr_meta(self, pr_number: int) -> PRMeta:
         """Return the PR's metadata (never its files), raising on failure."""

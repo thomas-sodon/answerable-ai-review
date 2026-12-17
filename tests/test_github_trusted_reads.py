@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from answerable.github import BranchHead, GitHubClient, GitHubError, PRMeta, quote_path
+from answerable.github import BranchHead, FileContentError, GitHubClient, GitHubError, PRMeta, quote_path
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -132,6 +132,37 @@ class TestFileText:
         client = GitHubClient(repo="o/r")
         with patch.object(client, "_run", return_value=_out(body)), pytest.raises(GitHubError):
             client.get_file_text("answerable.toml", SHA)
+
+    @pytest.mark.parametrize(("body", "reason"), [
+        ("[]", "not a file"),
+        (json.dumps({"type": "symlink", "target": "../x", "size": 1}), "not a file"),
+        (_file(b"x" * 11), "too large"),
+        (_file(b"x", encoding="none"), "not base64"),
+        (_file(b"x", content="!!!not base64!!!"), "not base64"),
+        (_file(b"\xff\xfe x"), "not UTF-8 text"),
+    ])
+    def test_a_file_that_is_not_usable_text_says_why(self, body: str, reason: str) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_out(body)), pytest.raises(FileContentError) as exc:
+            client.get_file_text("REVIEW.md", SHA, max_bytes=10)
+        assert exc.value.reason == reason
+
+    @pytest.mark.parametrize("body", [_file(b"x", size="1"), "not json"])
+    def test_a_bad_answer_is_not_a_content_problem(self, body: str) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_out(body)), pytest.raises(GitHubError) as exc:
+            client.get_file_text("REVIEW.md", SHA)
+        assert not isinstance(exc.value, FileContentError)
+
+    @pytest.mark.parametrize("status", [403, 500, None])
+    def test_an_api_failure_is_not_a_content_problem(self, status: int | None) -> None:
+        client = GitHubClient(repo="o/r")
+        with (
+            patch.object(client, "_run", side_effect=GitHubError("x", status=status)),
+            pytest.raises(GitHubError) as exc,
+        ):
+            client.get_file_text("REVIEW.md", SHA)
+        assert not isinstance(exc.value, FileContentError)
 
     def test_size_cap_is_checked_before_and_after_decoding(self) -> None:
         client = GitHubClient(repo="o/r")
