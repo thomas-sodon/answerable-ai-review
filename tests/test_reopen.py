@@ -236,6 +236,30 @@ async def test_non_bug_repeating_resolved_thread_is_a_duplicate() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("severity", ["nit", "suggestion"])
+async def test_a_blocking_non_bug_repeating_a_resolved_thread_by_someone_without_push_is_posted(
+    severity: str,
+) -> None:
+    """Not reopened, as a bug would be, and not held back either: its author
+    can delete the thread once the run has passed (REFERENCE.md, Dedupe)."""
+    host = _host([_node("PRRT_h", HUMAN)])
+    host.get_push_permission.return_value = False
+    reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
+    finding = _bug(severity=severity)
+    result = ReviewResult(findings=[finding])
+    response = QueryResult(
+        response=json.dumps({"duplicates": [{"id": 0, "existing": "T0", "reason": "r"}]}), usage=QueryUsage(),
+    )
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
+        await reviewer._dedupe(1, result)
+
+    assert result.findings == [finding]
+    assert result.duplicates == [] and result.persisting == []
+    (reposted,) = result.reposted
+    assert reposted.thread is not None and reposted.thread.thread_id == "PRRT_h"
+
+
+@pytest.mark.asyncio
 async def test_one_persisting_finding_per_thread() -> None:
     result = await _dedupe(
         [_node("PRRT_own", OWN, author="github-actions")], [_bug("Zero division"), _bug("Divides by zero")],

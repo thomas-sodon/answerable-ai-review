@@ -745,8 +745,11 @@ different severity, folded into a broader comment, or already resolved.
   open issue tracking the finding — and then gets a reply that the defect
   persists and is unresolved. One reply per thread. `--dry-run` prints these
   under *Still broken on resolved threads (would reopen)*; they fail the run
-  like a newly posted finding. Nits and suggestions that repeat a resolved
-  thread are plain duplicates.
+  like a newly posted finding. A nit or suggestion that repeats a resolved
+  thread is not reopened: it is dropped when the thread holds it back (one
+  of the reviewer's own finding threads, a thread an issue link tracks, or
+  a thread by a person with push access) or when it doesn't fail the
+  check, and is posted otherwise (see below).
 - **A bug that repeats anyone else's resolved thread** is posted as a new
   finding, and that thread is left as it is. It is never reopened: the
   finding would live only as a reply there, and the thread's author can
