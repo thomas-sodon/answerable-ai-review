@@ -339,12 +339,13 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **The PR's author can't hold back a finding.** A finding is held back only
   by Answerable's own threads, an issue Answerable or a person with push
   access opened, a reply by one of them that names an issue explicitly, or
-  feedback by one of them that the dedupe session finds it repeats; a bug,
-  only by Answerable's own threads or a thread linked to an issue. A finding
-  that doesn't fail the check (below `fail-on`) is also held back by anyone
-  else's feedback it repeats. None of them counts when the PR's author wrote
-  it or someone else edited it. Answerable reads every page
-  of what it decides on, and fails rather than act on part. Give it its own
+  feedback the dedupe session finds it repeats: an *Additional findings*
+  line of Answerable's that fails the check too, or feedback by a person with
+  push access; a bug, only by Answerable's own threads or a thread linked to
+  an issue. A finding that doesn't fail the check (below `fail-on`) is also
+  held back by anyone else's feedback it repeats. None of them counts when
+  the PR's author wrote it or someone else edited it. Answerable reads every
+  page of what it decides on, and fails rather than act on part. Give it its own
   identity (the default `github-token` is fine): if it posts as the PR's
   author, nothing on the PR holds back a finding. Each review carries a hidden
   marker; set `marker-key` from a secret to sign it, and `tamper-check: fail`

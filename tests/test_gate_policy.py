@@ -1520,6 +1520,106 @@ class TestFoundAgainOnANonBlockingThread:
         assert result.persisting == [] and len(result.duplicates) == 1
 
 
+class TestFoundAgainOnANonBlockingOverflowLine:
+    """A finding the dedupe session ties to one of the reviewer's own review
+    bodies is dropped only when that body's *Additional findings* lines at
+    its place block.  Where the finding blocks and the line does not,
+    dropping it would pass both checks, so it is posted."""
+
+    @staticmethod
+    async def _dedupe(
+        reviews: list[ReviewRecord], finding: ReviewFinding, **values: Any,
+    ) -> tuple[tuple[MagicMock, PRReviewer], ReviewResult]:
+        host = _post_host()
+        host.get_pr_reviews.side_effect = None
+        host.get_pr_reviews.return_value = reviews
+        reviewer = _reviewer(host, **values)
+        result = ReviewResult(findings=[finding])
+        answer = QueryResult(
+            response=json.dumps({"duplicates": [{"id": 0, "existing": "R0", "reason": "same"}]}),
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+            await reviewer._dedupe(1, result)
+        return (host, reviewer), result
+
+    @staticmethod
+    def _posted_body(run: tuple[MagicMock, PRReviewer], result: ReviewResult) -> str:
+        host, reviewer = run
+        posted = reviewer.post_review(1, result.findings, "Summary", diff=DIFF, head_sha=SHA)
+        assert posted.posted == result.findings
+        (payload,) = _posted_bodies(host)
+        return str(payload["body"])
+
+    @pytest.mark.asyncio
+    async def test_a_suggestion_on_a_nit_line_at_fail_on_suggestion_is_posted(self) -> None:
+        old = _review(_review_body(_overflow_line("nit", 7)))
+        assert _counts(_audit(_host(reviews=[old]), fail_on="suggestion")) == (0, 0, 0, 1)
+        finding = _finding(line=7, severity="suggestion", title="Stale cache")
+        run, result = await self._dedupe([old], finding, fail_on="suggestion")
+        assert result.findings == [finding] and result.duplicates == []
+        (reposted,) = result.reposted
+        assert reposted.existing == "R0 (review summary)" and reposted.thread is None
+        # Posted, its line blocks the replies check beside the old one.
+        new = _review(self._posted_body(run, result), database_id=2)
+        assert _counts(_audit(_host(reviews=[old, new]), fail_on="suggestion")) == (0, 0, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_a_new_finding_on_a_pre_existing_line_under_non_blocking_is_posted(self) -> None:
+        old = _review(_review_body(_overflow_line("suggestion", 7), pre=(_handle("suggestion", 7),)))
+        assert _counts(_audit(_host(reviews=[old]), pre_existing="non-blocking")) == (0, 0, 0, 1)
+        finding = _finding(line=7, severity="suggestion", title="Stale cache", pre_existing=False)
+        run, result = await self._dedupe([old], finding, pre_existing="non-blocking")
+        assert result.findings == [finding] and len(result.reposted) == 1
+        new = _review(self._posted_body(run, result), database_id=2)
+        assert _counts(_audit(_host(reviews=[old, new]), pre_existing="non-blocking")) == (0, 0, 1, 0)
+
+    @pytest.mark.asyncio
+    async def test_a_finding_on_a_shifted_line_is_judged_by_the_lines_in_its_file(self) -> None:
+        old = _review(_review_body(_overflow_line("nit", 7)))
+        finding = _finding(line=9, severity="suggestion", title="Stale cache")
+        _, result = await self._dedupe([old], finding, fail_on="suggestion")
+        assert result.findings == [finding] and len(result.reposted) == 1
+        # Under the defaults the nit line blocks, so it still holds the finding back.
+        _, result = await self._dedupe([old], finding)
+        assert result.findings == [] and len(result.duplicates) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_summary_with_no_line_at_its_place_does_not_hold_it_back(self) -> None:
+        old = _review(_review_body(_overflow_line("bug", 7)))
+        finding = _finding(file="b.py", line=7, severity="nit", title="Stale cache")
+        _, result = await self._dedupe([old], finding)
+        assert result.findings == [finding] and len(result.reposted) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_line_someone_else_claims_does_not_hold_it_back(self) -> None:
+        """Someone else's body holding the reviewer's line makes the replies
+        check read the line as blocking, but they can take it out later."""
+        old = _review(_review_body(_overflow_line("nit", 7)))
+        claim = _review(_review_body(_overflow_line("nit", 7)), written(PR_AUTHOR), database_id=2)
+        assert _counts(_audit(_host(reviews=[old, claim]), fail_on="suggestion")) == (0, 0, 1, 0)
+        finding = _finding(line=7, severity="suggestion", title="Stale cache")
+        _, result = await self._dedupe([old, claim], finding, fail_on="suggestion")
+        assert result.findings == [finding] and len(result.reposted) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("line", "finding", "values"), [
+        # The line blocks: the replies check gates it.
+        (_overflow_line("nit", 7), _finding(line=7, severity="nit", title="Stale cache"), {}),
+        (_overflow_line("suggestion", 7), _finding(line=7, severity="suggestion", title="Stale cache"),
+         {"fail_on": "suggestion"}),
+        # The finding does not block either.
+        (_overflow_line("nit", 7), _finding(line=7, severity="suggestion", title="Stale cache"),
+         {"fail_on": "bug"}),
+    ])
+    async def test_otherwise_it_is_a_duplicate(
+        self, line: str, finding: ReviewFinding, values: dict[str, Any],
+    ) -> None:
+        _, result = await self._dedupe([_review(_review_body(line))], finding, **values)
+        assert result.findings == [] and result.reposted == []
+        assert [d.existing for d in result.duplicates] == ["R0 (review summary)"]
+
+
 class TestDisputes:
     def _host(self, by: Actor) -> MagicMock:
         root = _root("suggestion", title="Unused import detected")

@@ -13,8 +13,12 @@ from hosts import trusted
 
 from answerable.review import (
     _DEDUPE_ITEM_CHARS,
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
     DuplicateFinding,
     PRReviewer,
+    ReviewFinding,
+    _overflow_fingerprint,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
 
@@ -288,8 +292,10 @@ async def test_usage_summed() -> None:
 @pytest.mark.asyncio
 async def test_runs_after_verification_on_its_output() -> None:
     """Verify first, then dedupe what survived (with revisions applied)."""
-    # Reported as a suggestion, which a review-summary match may drop (a bug
-    # matching one would still be posted, even one the verifier revised down).
+    # Reported as a suggestion, which a match to the reviewer's own review
+    # body may drop while that body's *Additional findings* line for it
+    # blocks (a bug matching one would still be posted, even one the
+    # verifier revised down).
     review = _result({"summary": "s", "findings": [
         FINDINGS[0], {**FINDINGS[1], "severity": "suggestion"},
     ]})
@@ -301,7 +307,15 @@ async def test_runs_after_verification_on_its_output() -> None:
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "R0", "reason": "other bot said so"},
     ]})
-    host = _host(reviews=["lock is never initialised"])
+    earlier = ReviewFinding(
+        file="app/a.py", line=3, severity="suggestion", title="Lock never acquired",
+        description="lock is never initialised", fix_plan="",
+    )
+    line = (
+        f"- {_overflow_fingerprint(earlier)} **app/a.py:3** [suggestion] — "
+        "Lock never acquired: lock is never initialised"
+    )
+    host = _host(reviews=[f"s\n\n{_OVERFLOW_SENTINEL_OPEN}\n{line}\n{_OVERFLOW_SENTINEL_CLOSE}"])
     result, mock_query = await _run(host, review, verify, dedupe, verify=True)
 
     assert mock_query.await_count == 3

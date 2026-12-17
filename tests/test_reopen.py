@@ -16,11 +16,14 @@ from answerable import cli
 from answerable.github import GitHubClient, GitHubError
 from answerable.markers import _DEFECT_PERSISTS_MARKER
 from answerable.review import (
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
     PersistingFinding,
     PRReviewer,
     ReviewFinding,
     ReviewResult,
     ReviewThread,
+    _overflow_fingerprint,
 )
 from answerable.sdk import QueryResult, QueryUsage
 from answerable.settings import Settings
@@ -285,11 +288,20 @@ def test_persisting_on_an_own_outdated_thread_gets_the_reply_and_stays_open() ->
     assert [t.thread_id for t in audit.find_unreplied_comments(1).inline] == ["PRRT_own"]
 
 
+def _overflow_body(finding: ReviewFinding) -> str:
+    """A review body listing *finding* under *Additional findings*."""
+    line = (
+        f"- {_overflow_fingerprint(finding)} **{finding.file}:{finding.line}** "
+        f"[{finding.severity}] — {finding.title}: {finding.description}"
+    )
+    return f"Summary.\n\n{_OVERFLOW_SENTINEL_OPEN}\n{line}\n{_OVERFLOW_SENTINEL_CLOSE}"
+
+
 async def _dedupe_against_bodies(
-    finding: ReviewFinding, existing_id: str,
+    finding: ReviewFinding, existing_id: str, review_body: str = "Additional findings: zero division",
 ) -> ReviewResult:
     host = _host([])
-    host.get_pr_review_bodies.return_value = ["Additional findings: zero division"]
+    host.get_pr_review_bodies.return_value = [review_body]
     host.get_pr_comment_bodies.return_value = ["Division by zero — fixed in abc123"]
     reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
     result = ReviewResult(findings=[finding])
@@ -319,11 +331,27 @@ async def test_bug_matching_summary_or_comment_is_still_posted(existing_id: str)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("existing_id", ["R0", "C0"])
 async def test_non_bug_matching_summary_or_comment_is_dropped(existing_id: str) -> None:
-    result = await _dedupe_against_bodies(_bug(severity="nit"), existing_id)
+    # The reviewer's own summary holds back a nit that fails the check only
+    # through its *Additional findings* line for it, which the replies check
+    # gates on; the comment is by a person with push access.
+    nit = _bug(severity="nit")
+    result = await _dedupe_against_bodies(nit, existing_id, _overflow_body(nit))
 
     assert result.findings == []
     assert len(result.duplicates) == 1
     assert result.persisting == []
+
+
+@pytest.mark.asyncio
+async def test_blocking_non_bug_matching_the_reviewers_summary_without_its_line_is_posted() -> None:
+    """Nothing gates on the summary's words, so dropping a nit that fails the
+    check because of them would let it pass both checks."""
+    nit = _bug(severity="nit")
+    result = await _dedupe_against_bodies(nit, "R0")
+
+    assert result.findings == [nit]
+    assert result.duplicates == []
+    assert [r.existing for r in result.reposted] == ["R0 (review summary)"]
 
 
 # ------------------------------------------------------------------

@@ -1245,6 +1245,8 @@ class ExistingFeedback(NamedTuple):
     threads: dict[str, ReviewThread]
     # Who wrote each target: a thread's root, a review body, a comment.
     authors: dict[str, Authorship]
+    # Every review read, a target or not.
+    reviews: list[ReviewRecord]
 
 
 @dataclass
@@ -2818,13 +2820,14 @@ class PRReviewer:
                     "", f"reply on review thread T{idx}",
                     f"On {where}{who}\n\n{reply}", reply_by,
                 )
-        for idx, review in enumerate(self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)):
+        reviews = self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)
+        for idx, review in enumerate(reviews):
             add(f"R{idx}", "review summary", review.body, review.by)
         for idx, comment in enumerate(
             self._feedback_records(self._host.get_pr_issue_comments, pr_number, CommentRecord),
         ):
             add(f"C{idx}", "conversation comment", comment.body, comment.by)
-        return ExistingFeedback(items, targets, by_id, authors)
+        return ExistingFeedback(items, targets, by_id, authors, reviews)
 
     @staticmethod
     def _thread_place(thread: ReviewThread) -> tuple[str, str, str]:
@@ -2947,10 +2950,14 @@ class PRReviewer:
         Nothing else holds a bug: not a review summary, a conversation
         comment, nor anyone else's open thread.
 
-        A nit or suggestion is also held by an item the reviewer wrote, or
-        one by a person with push access (:meth:`_person_with_push`).  Nobody
-        else's: anyone can write an item that repeats it, and edit or delete
-        it once the run has passed, and nothing gates on it meanwhile.
+        A nit or suggestion is also held by one of the reviewer's own review
+        bodies whose *Additional findings* lines at its place all block
+        (:meth:`_overflow_holds`), and by an item by a person with push
+        access (:meth:`_person_with_push`).  No other item of the
+        reviewer's: one that does not gate on the finding would let it pass
+        both checks.  Nobody else's: anyone can write an item that repeats
+        it, and edit or delete it once the run has passed, and nothing gates
+        on it meanwhile.
         """
         thread = feedback.threads.get(existing_id)
         if thread is not None and (
@@ -2964,7 +2971,41 @@ class PRReviewer:
         by = feedback.authors.get(existing_id)
         if by is None:
             return False
-        return ctx.is_reviewer_item(by) or self._person_with_push(by.author)
+        if ctx.is_reviewer_item(by):
+            # ``R<n>`` ids name review bodies (_existing_feedback).
+            return existing_id.startswith("R") and self._overflow_holds(finding, feedback.reviews, ctx)
+        return self._person_with_push(by.author)
+
+    def _overflow_holds(
+        self, finding: ReviewFinding, reviews: list[ReviewRecord], ctx: TrustContext,
+    ) -> bool:
+        """Whether the reviewer's own *Additional findings* lines at
+        *finding*'s place all block.
+
+        The lines are those of the reviewer's own, unedited bodies among
+        *reviews*, merged as the replies check merges them
+        (:meth:`_overflow_with_trust`), in *finding*'s file: those on its
+        line when any is, else all of them.  Each is judged by its own facts
+        (:meth:`_overflow_line_blocks`).  With none, or one that does not
+        block (a severity below ``fail_on``, or pre-existing under
+        ``pre_existing = "non-blocking"``), a finding that blocks would pass
+        both checks if it were dropped.
+
+        Anyone else's bodies are left out.  The replies check reads a line of
+        the reviewer's that someone else's body also holds as blocking, the
+        strict side there; here it would hold the finding back, and that
+        body's author can take the line out of it once the run has passed.
+        """
+        own = [r for r in reviews if ctx.is_reviewer_item(r.by)]
+        lines = [
+            (line, trusted, pre)
+            for line, (trusted, pre, _own) in self._overflow_with_trust(own, ctx)
+            if line.file == finding.file
+        ]
+        candidates = [entry for entry in lines if entry[0].line == finding.line] or lines
+        return bool(candidates) and all(
+            self._overflow_line_blocks(line, trusted=trusted, pre=pre) for line, trusted, pre in candidates
+        )
 
     async def _dedupe(self, pr_number: int, result: ReviewResult) -> None:
         """Drop findings that repeat feedback already on the PR.
@@ -3009,7 +3050,9 @@ class PRReviewer:
         the thread it repeats is not resolved as fixed.  So is a nit or
         suggestion the gate blocks
         (:meth:`~answerable.policy.GatePolicy.blocks_finding`) that repeats
-        an item neither the reviewer nor a person with push access wrote.
+        an item by someone without push access, or one of the reviewer's own
+        items that does not gate on it: a review body whose *Additional
+        findings* lines at its place do not all block, or anything else.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -4887,12 +4930,7 @@ class PRReviewer:
                 continue
             finding = replace(finding, answer_handle=_answer_handle(finding, own=own))
             unanswered.append((finding, own))
-            # Severity and pre-existing are read only from the reviewer's own,
-            # unedited review body (rule S3), and the severity only from a
-            # line that reads one way; anything else blocks.
-            severity = finding.severity if trusted and _severity_readable(finding) else None
-            pre = trusted and finding.fingerprint in pre_list
-            if self.gate.blocks(severity, pre_existing=pre):
+            if self._overflow_line_blocks(finding, trusted=trusted, pre=pre_list):
                 audit.overflow.append(finding)
             else:
                 audit.non_blocking_overflow.append(finding)
@@ -4904,6 +4942,19 @@ class PRReviewer:
             )
             audit.tampering = self._tampering(pr_number, reviews, raw_threads, comments)
         return audit
+
+    def _overflow_line_blocks(
+        self, line: OverflowFinding, *, trusted: bool, pre: frozenset[str],
+    ) -> bool:
+        """Whether the gate blocks an *Additional findings* *line*.
+
+        Its severity and pre-existing fact are read only from the reviewer's
+        own, unedited review body (*trusted*, rule S3), whose ``pre`` list is
+        *pre*, and the severity only from a line that reads one way
+        (:func:`_severity_readable`); anything else blocks.
+        """
+        severity = line.severity if trusted and _severity_readable(line) else None
+        return self.gate.blocks(severity, pre_existing=trusted and line.fingerprint in pre)
 
     @staticmethod
     def _overflow_with_trust(

@@ -757,14 +757,26 @@ different severity, folded into a broader comment, or already resolved.
   or one another finding of the run is reopening, still holds a bug back.
 - **A nit or suggestion that fails the check** ([`fail-on`](#gate-policy),
   `pre-existing`; under the defaults every finding does) is posted for the
-  same reason when the item it repeats is not by the reviewer or by a person
-  (not a bot) with push access, and is none of the threads that hold a bug
-  back: anyone else can leave a comment that repeats it, and delete it once
-  the run has passed. A person whose access can't be read counts as without
-  it; a run reads the access of at most 20 people, shared with
-  [issue links](#who-can-keep-a-finding-from-being-posted). A nit or
-  suggestion that doesn't fail the check is dropped as a duplicate of any
-  item.
+  same reason when the item it repeats is none of the threads that hold a
+  bug back and is not by a person (not a bot) with push access: anyone else
+  can leave a comment that repeats it, and delete it once the run has
+  passed. A person whose access can't be read counts as without it; a run
+  reads the access of at most 20 people, shared with
+  [issue links](#who-can-keep-a-finding-from-being-posted). The reviewer's
+  own items follow the next rule. A nit or suggestion that doesn't fail the
+  check is dropped as a duplicate of any item.
+- **A nit or suggestion that fails the check and repeats one of the
+  reviewer's own review bodies** is dropped only when that body's
+  *Additional findings* lines at its place fail the check too: the lines on
+  its line, or, when none is, every line in its file, judged as the replies
+  check judges them (severity, and `pre=` under `pre-existing: non-blocking`).
+  Otherwise it is posted: say a suggestion found again where a *nit* line
+  stands at `fail-on: suggestion`, or a finding no longer pre-existing on a
+  pre-existing line, or one the body's summary only mentions. The lines are
+  read from the reviewer's own bodies, unedited, only: a line that someone
+  else's body also lists blocks in the replies check, but it doesn't hold a
+  finding back. Of the reviewer's items, only its finding threads and such
+  review bodies hold one back.
 - A bug or a nit or suggestion posted this way still counts as repeating
   the item, so the [fix check](#resolve-fixed-threads) leaves the thread it
   repeats open.
@@ -1184,9 +1196,10 @@ Nor does it when either identity can't be read.
   reviewer's own finding threads, or a thread an issue link tracks: a bug
   that repeats anyone else's open thread, a review summary or a conversation
   comment is posted. A nit or suggestion that fails the check is dropped
-  only as a duplicate of one of those threads, of the reviewer's own items,
-  or of an item by a person with push access, as for an issue link; one
-  that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+  only as a duplicate of one of those threads, of one of the reviewer's own
+  review bodies whose *Additional findings* lines at its place fail the
+  check too, or of an item by a person with push access, as for an issue
+  link; one that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
 
 Every read that decides one of these, or what the reply-coverage gate counts,
 reads every page of reviews, review threads and their replies, and comments.
@@ -2094,6 +2107,11 @@ Before posting, the reviewer filters findings against the PR's current state:
   that one does not count here. The replies check reads the reviewer's reply
   as a bug, so the thread blocks and counts as unanswered until someone
   replies, and the review fails as for a newly posted finding;
+- a nit or suggestion that fails the check and that the dedupe session
+  matches to one of the reviewer's own review bodies is posted, unless the
+  *Additional findings* lines of the reviewer's own bodies at its place (on
+  its line, else in its file) all fail the check too (a bug matched to a
+  review body is always posted);
 - findings on one of the reviewer's own threads where someone replied
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
   `ai-review` and the severity) instead of being re-posted;
