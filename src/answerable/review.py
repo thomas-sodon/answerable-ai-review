@@ -2816,6 +2816,7 @@ class PRReviewer:
             thread.reply_bodies.append(reply_body)
             thread.reply_authors.append(_REVIEWER_LOGIN)
             thread.is_resolved = True
+            thread.resolved_by = _REVIEWER_LOGIN
             logger.info("Resolved fixed thread for '%s' in %s", title, thread.path)
             resolved_ids.add(thread.thread_id)
             resolved.append(thread)
@@ -3602,6 +3603,8 @@ class PRReviewer:
         resolver as a User even when it is a bot, but keeps the suffix
         ("github-actions[bot]").
         """
+        if thread.resolved_by == _REVIEWER_LOGIN:  # in this run
+            return True
         if thread.resolved_by.endswith("[bot]") and thread.resolved_by == self._reviewer_login(thread):
             return True
         return self._can_answer(thread.resolved_by, unread=unread)
