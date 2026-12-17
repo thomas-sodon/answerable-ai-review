@@ -339,6 +339,55 @@ class TestIssueLinks:
         assert (new, skip, len(reopen)) == ([], [], 1)
 
 
+# -- Disputes ------------------------------------------------------------------------
+
+
+QUOTING = _finding(
+    title="Error swallowed in save",
+    description='save() catches every exception and returns "Could not prove this defect" instead.',
+)
+
+
+class TestDisputes:
+    def _thread_ending_with(self, body: str, by: Actor = REVIEWER) -> MagicMock:
+        root = comment_node(
+            PRReviewer._format_finding_body(QUOTING), by=REVIEWER, databaseId=100, path="a.py", line=2,
+        )
+        return _host([_node(root, comment_node(body, by=by))])
+
+    @pytest.mark.parametrize("by", [REVIEWER, MAINTAINER], ids=["reviewer", "maintainer"])
+    @pytest.mark.parametrize("prefix", [
+        f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n",
+        f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread was resolved.\n\n",
+    ], ids=["defect-persists", "resolved-automatically"])
+    def test_a_reply_that_starts_like_the_reviewers_never_disputes(self, prefix: str, by: Actor) -> None:
+        """The reviewer's own replies hold the model's words, which may quote
+        the dispute phrase: they never escalate the finding, whoever wrote them."""
+        host = self._thread_ending_with(prefix + PRReviewer._format_finding_body(QUOTING), by)
+        reviewer = _reviewer(host)
+        remaining, escalated = reviewer._handle_disagreements(1, [QUOTING])
+        assert (remaining, escalated) == ([QUOTING], [])
+        host.create_issue.assert_not_called()
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_finding_stays_skipped_and_its_thread_unanswered(self) -> None:
+        reply = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n" + PRReviewer._format_finding_body(QUOTING)
+        host = self._thread_ending_with(reply)
+        reviewer = _reviewer(host)
+        assert len(reviewer.find_unreplied_comments(1).inline) == 1
+        result = reviewer.post_review(1, [QUOTING], "s", diff=DIFF, head_sha=SHA)
+        assert (result.disputed, result.skipped, result.posted) == ([], [QUOTING], [])
+        host.create_issue.assert_not_called()
+        assert len(reviewer.find_unreplied_comments(1).inline) == 1
+
+    def test_a_persons_dispute_still_escalates(self) -> None:
+        host = self._thread_ending_with("Could not prove this defect with a failing test.", MAINTAINER)
+        host.create_issue.return_value = 31
+        remaining, escalated = _reviewer(host)._handle_disagreements(1, [QUOTING])
+        assert (remaining, escalated) == ([], [QUOTING])
+        host.create_issue.assert_called_once()
+
+
 # -- Outdated threads ----------------------------------------------------------------
 
 

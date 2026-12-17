@@ -4363,10 +4363,19 @@ class PRReviewer:
 
     @classmethod
     def _thread_disputes_finding(cls, thread: ReviewThread) -> bool:
-        """Return ``True`` if the thread's last reply is a "Could not prove" verdict."""
+        """Return ``True`` if the thread's last reply is a "Could not prove" verdict.
+
+        A reply that starts like one of the reviewer's own replies — "defect
+        persists", "resolved automatically" (:data:`_REVIEWER_REPLY_MARKERS`)
+        or "Tracked in #N" (:func:`~answerable.answers.is_tracked_reply`) —
+        never is, whoever wrote it: the first two hold the model's words,
+        which may quote the phrase.
+        """
         if not thread.reply_bodies:
             return False
         last = thread.reply_bodies[-1]
+        if not isinstance(last, str) or last.startswith(_REVIEWER_REPLY_MARKERS) or is_tracked_reply(last):
+            return False
         return any(marker in last for marker in cls._DISAGREEMENT_MARKERS)
 
     def _dispute_counts(self, thread: ReviewThread) -> bool:

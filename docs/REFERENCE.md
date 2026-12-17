@@ -2141,7 +2141,10 @@ Before posting, the reviewer filters findings against the PR's current state:
   review body is always posted);
 - findings on one of the reviewer's own threads where someone replied
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
-  `ai-review` and the severity) instead of being re-posted;
+  `ai-review` and the severity) instead of being re-posted. A last reply that
+  starts like one of the reviewer's own (*defect persists*, *resolved
+  automatically*, *Tracked in #N*) is never a dispute, whoever wrote it: the
+  first two quote the model's words, which may hold the phrase;
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.
