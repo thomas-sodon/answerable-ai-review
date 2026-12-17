@@ -1761,6 +1761,9 @@ def _run_replies(
     # read-only audit of reply state — it makes no model call and posts
     # nothing, so reviewer.review / asyncio.run never run.
     try:
+        # The commit the event names is the one this run's check is posted
+        # on; the pull request's head may have moved on since.
+        reviewer.event_head = events.pull_request_head()
         unreplied_report = reviewer.find_unreplied_comments(args.pr)
     except Exception as exc:
         log.exception("Reply-coverage check failed")

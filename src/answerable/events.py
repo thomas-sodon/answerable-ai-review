@@ -22,6 +22,11 @@ MERGE_QUEUE_REF_RE = re.compile(
 _EVENT_NAME_RE = re.compile(r"[a-z_]{1,40}")
 # Largest payload read; GitHub's are far smaller.
 MAX_PAYLOAD_BYTES = 25 * 1024 * 1024
+# Events whose payload names the pull request, and its head commit then.
+PULL_REQUEST_EVENTS = frozenset({
+    "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+})
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 
 class EventError(Exception):
@@ -89,3 +94,22 @@ def merge_group_refs(environ: Mapping[str, str] | None = None) -> list[object]:
     if github_ref:
         refs.append(github_ref)
     return refs
+
+
+def pull_request_head(environ: Mapping[str, str] | None = None) -> str | None:
+    """The pull request's head commit as the event names it
+    (``pull_request.head.sha``): the commit a check of the run is posted on.
+
+    ``None`` when the event is not one of :data:`PULL_REQUEST_EVENTS`.  For
+    one that is, :class:`EventError` when the payload cannot be read or
+    names no commit.
+    """
+    env = os.environ if environ is None else environ
+    if event_name(env) not in PULL_REQUEST_EVENTS:
+        return None
+    pull = read_payload(env.get("GITHUB_EVENT_PATH")).get("pull_request")
+    head = pull.get("head") if isinstance(pull, dict) else None
+    sha = head.get("sha") if isinstance(head, dict) else None
+    if not isinstance(sha, str) or not _COMMIT_RE.fullmatch(sha):
+        raise EventError("the event payload names no head commit for the pull request")
+    return sha

@@ -1265,10 +1265,15 @@ fail this check*.
 
 **Same head commit.** A check belongs to a commit, so in replies mode
 Answerable also reads the other open pull requests whose head is the same
-commit (`commits/{sha}/pulls`). If any of them has a blocking unanswered
+commit (`commits/{sha}/pulls`). On a `pull_request`, `pull_request_target`,
+`pull_request_review` or `pull_request_review_comment` event it also reads
+those at the head commit the event names (`pull_request.head.sha`), which
+is the commit the check is posted on: the pull request's head may have
+moved on since. If any of them has a blocking unanswered
 finding, the check fails with result `withheld`, and the job summary names
-them. A read that fails, or more than 10 other pull requests, fails the
-check too (`failed-error`). This is always on.
+them. A read that fails, an event payload that cannot be read or names no
+head commit, or more than 10 other pull requests, fails the check too
+(`failed-error`). This is always on.
 
 ## Exit codes
 

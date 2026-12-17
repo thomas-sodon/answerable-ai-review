@@ -1504,6 +1504,9 @@ class PRReviewer:
         # Whether review() may carry the last review's verdict forward
         # (answerable.carry); the caller decides from the event and settings.
         self.carry_forward = False
+        # The head commit the event names (answerable.events.pull_request_head),
+        # which the replies check is posted on; None when the event names none.
+        self.event_head: str | None = None
         self._merge_bases: dict[tuple[int, str], str | None] = {}
 
     @property
@@ -4478,8 +4481,8 @@ class PRReviewer:
 
         It also lists tampering with the reviewer's own reviews and comments
         (:meth:`_tampering`), and the other open pull requests at the same
-        head commit that have blocking unanswered findings
-        (:meth:`_same_head_withheld`).
+        head commit, or at :attr:`event_head`, that have blocking unanswered
+        findings (:meth:`_same_head_withheld`).
 
         :meth:`CodeHost.check_connectivity` is probed first, and it and every
         read raise :class:`~answerable.github.GitHubError` on failure, so the
@@ -4487,7 +4490,7 @@ class PRReviewer:
         """
         self._host.check_connectivity(pr_number)
         audit = self._audit_replies(pr_number, details=True)
-        audit.withheld = self._same_head_withheld(pr_number)
+        audit.withheld = self._same_head_withheld(pr_number, self.event_head)
         return audit
 
     def _audit_replies(self, pr_number: int, *, details: bool) -> UnrepliedComments:
@@ -4682,25 +4685,41 @@ class PRReviewer:
             return _icon_severity(thread.body or ""), False
         return None, False
 
-    def _same_head_withheld(self, pr_number: int) -> list[int]:
-        """The other open pull requests at *pr_number*'s head commit that have
-        blocking unanswered findings.
+    def _same_head_withheld(self, pr_number: int, event_head: str | None = None) -> list[int]:
+        """The other open pull requests at *pr_number*'s head commit, or at
+        *event_head*, that have blocking unanswered findings.
 
         A check run belongs to a commit, so a passing replies check would
-        also show on every other pull request at that commit.  At most
+        also show on every other pull request at that commit.  The run's
+        check is posted on the commit its event names (*event_head*), which
+        is no longer the head once the pull request moved on: the pull
+        requests at both commits are checked.  At most
         :data:`MAX_SAME_HEAD_PRS` others are checked; more, a head commit
-        that cannot be read, or any failed read raises
-        :class:`~answerable.github.GitHubError`.
+        that cannot be read, an *event_head* that is not a commit, or any
+        failed read raises :class:`~answerable.github.GitHubError`.
         """
         meta = self._host.get_pr_meta(pr_number)
         head = getattr(meta, "head_sha", None)
         if not is_commit_sha(head) or not isinstance(head, str):
             raise GitHubError("Could not read the pull request's head commit")
-        numbers = self._host.get_open_prs_for_commit(head)
-        if not isinstance(numbers, list) or not all(
-            isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in numbers
-        ):
-            raise GitHubError("Could not list the open pull requests at the head commit")
+        heads = [head]
+        if event_head is not None:
+            if not is_commit_sha(event_head) or not isinstance(event_head, str):
+                raise GitHubError("The event names no head commit for the pull request")
+            if event_head != head:
+                logger.info(
+                    "The pull request's head moved since the event; checking the open "
+                    "pull requests at both commits",
+                )
+                heads.append(event_head)
+        numbers: list[int] = []
+        for commit in heads:
+            found = self._host.get_open_prs_for_commit(commit)
+            if not isinstance(found, list) or not all(
+                isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in found
+            ):
+                raise GitHubError("Could not list the open pull requests at the head commit")
+            numbers.extend(found)
         others = sorted(set(numbers) - {pr_number})
         if len(others) > MAX_SAME_HEAD_PRS:
             raise GitHubError(

@@ -942,6 +942,34 @@ class TestSameHeadGuard:
         with pytest.raises(GitHubError):
             _audit(host)
 
+    def test_the_commit_the_event_names_is_checked_when_the_head_moved_since(self) -> None:
+        # The check run is posted on the event's head commit X; by the time the
+        # run reads the pull request, its head is Y. PR #1, still at X, has a
+        # blocking unanswered finding, so a pass on X would also pass #1.
+        event_head, moved = "a" * 40, "b" * 40
+        host = _same_head_host({1: [_thread(_root())]}, [])
+        host.get_pr_meta.return_value = pr_meta(head_sha=moved)
+        host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [1, 2], moved: [2]}[sha]
+        reviewer = _reviewer(host)
+        reviewer.event_head = event_head
+        audit = reviewer.find_unreplied_comments(2)
+        assert audit.withheld == [1]
+        assert sorted(c.args[0] for c in host.get_open_prs_for_commit.call_args_list) == [event_head, moved]
+
+    def test_the_same_commit_is_read_once(self) -> None:
+        host = _same_head_host({}, [1])
+        reviewer = _reviewer(host)
+        reviewer.event_head = HEAD_SHA
+        assert reviewer.find_unreplied_comments(1).withheld == []
+        host.get_open_prs_for_commit.assert_called_once_with(HEAD_SHA)
+
+    @pytest.mark.parametrize("head", ["", "abc", "g" * 40, 7])
+    def test_an_event_head_that_is_not_a_commit_fails_closed(self, head: object) -> None:
+        reviewer = _reviewer(_same_head_host({}, [1]))
+        reviewer.event_head = head  # type: ignore[assignment]
+        with pytest.raises(GitHubError):
+            reviewer.find_unreplied_comments(1)
+
     def test_too_many_other_prs_fail_closed(self) -> None:
         host = _same_head_host({}, list(range(1, MAX_SAME_HEAD_PRS + 3)))
         with pytest.raises(GitHubError, match="share the head commit"):
@@ -1338,6 +1366,39 @@ class TestCliReplies:
         assert (run.record["unanswered"], run.record["blocking"], run.record["non_blocking_unanswered"]) == (1, 0, 1)
         assert "### Unanswered, not blocking (1)" in run.summary
         assert "A quiet nit" in run.summary
+
+    @pytest.mark.parametrize("event", [
+        "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment",
+    ])
+    def test_a_pull_request_event_names_the_commit_the_check_is_on(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], event: str,
+    ) -> None:
+        payload = tmp_path / "event.json"
+        payload.write_text(json.dumps({"pull_request": {"number": 1, "head": {"sha": "a" * 40}}}))
+        run = _main(tmp_path, capsys, "--mode", "replies",
+                    env={"GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": str(payload)})
+        assert _outcome(run) == (0, "passed", None)
+        assert run.reviewer.event_head == "a" * 40
+
+    @pytest.mark.parametrize("content", [
+        None, "not json", json.dumps({"pull_request": {}}),
+        json.dumps({"pull_request": {"head": {"sha": "HEAD"}}}), json.dumps({"pull_request": []}),
+    ])
+    def test_a_pull_request_event_whose_head_cannot_be_read_fails(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str | None,
+    ) -> None:
+        payload = tmp_path / "event.json"
+        if content is not None:
+            payload.write_text(content)
+        run = _main(tmp_path, capsys, "--mode", "replies",
+                    env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(payload)})
+        assert _outcome(run) == (1, "failed-error", "EventError")
+        run.reviewer.find_unreplied_comments.assert_not_called()
+
+    def test_other_events_name_no_commit(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", env={"GITHUB_EVENT_NAME": "workflow_dispatch"})
+        assert _outcome(run) == (0, "passed", None)
+        assert run.reviewer.event_head is None
 
     def test_withheld(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(withheld=[7]))
