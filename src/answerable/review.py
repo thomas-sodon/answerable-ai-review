@@ -998,6 +998,17 @@ def _fuzzy_title_match(a: frozenset[str], b: frozenset[str]) -> bool:
     return len(a & b) / smaller >= _FUZZY_THRESHOLD
 
 
+def _same_title(title: str, other: str) -> bool:
+    """Whether *other* is *title* by the title matcher's rules
+    (:meth:`PRReviewer._match_finding_to_thread` with its guard on): the same
+    words ignoring case, or a fuzzy match where *other* has at most
+    :data:`_TITLE_OVERLAP_GUARD` times *title*'s significant tokens."""
+    if title.strip().lower() == other.strip().lower():
+        return bool(title.strip())
+    tokens, other_tokens = _normalize_title(title), _normalize_title(other)
+    return len(other_tokens) <= _TITLE_OVERLAP_GUARD * len(tokens) and _fuzzy_title_match(tokens, other_tokens)
+
+
 class AnswerError(RuntimeError):
     """Claude twice gave an answer that is not the JSON the prompt asks for."""
 
@@ -3140,11 +3151,14 @@ class PRReviewer:
         The lines are those of the reviewer's own, unedited bodies among
         *reviews*, merged as the replies check merges them
         (:meth:`_overflow_with_trust`), in *finding*'s file: those on its
-        line when any is, else all of them.  Each is judged by its own facts
-        (:meth:`_overflow_line_blocks`).  With none, or one that does not
-        block (a severity below ``fail_on``, or pre-existing under
-        ``pre_existing = "non-blocking"``), a finding that blocks would pass
-        both checks if it were dropped.
+        line when any is, else those with its title (:func:`_same_title`),
+        the same finding listed before its code moved.  Each is judged by
+        its own facts (:meth:`_overflow_line_blocks`).  With none, or one
+        that does not block (a severity below ``fail_on``, or pre-existing
+        under ``pre_existing = "non-blocking"``), a finding that blocks would
+        pass both checks if it were dropped.  A line elsewhere in the file
+        about another defect gates only on that one: answering it passes the
+        replies check, so it never holds the finding back.
 
         Anyone else's bodies are left out.  The replies check reads a line of
         the reviewer's that someone else's body also holds as blocking, the
@@ -3157,7 +3171,9 @@ class PRReviewer:
             for line, (trusted, pre, _own) in self._overflow_with_trust(own, ctx)
             if line.file == finding.file
         ]
-        candidates = [entry for entry in lines if entry[0].line == finding.line] or lines
+        candidates = [entry for entry in lines if entry[0].line == finding.line] or [
+            entry for entry in lines if _same_title(finding.title, entry[0].title)
+        ]
         return bool(candidates) and all(
             self._overflow_line_blocks(line, trusted=trusted, pre=pre) for line, trusted, pre in candidates
         )

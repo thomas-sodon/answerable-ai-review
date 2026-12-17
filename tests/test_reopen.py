@@ -398,6 +398,41 @@ async def test_blocking_non_bug_matching_the_reviewers_summary_without_its_line_
     assert [r.existing for r in result.reposted] == ["R0 (review summary)"]
 
 
+@pytest.mark.asyncio
+async def test_a_blocking_nit_the_summary_only_mentions_is_posted_beside_another_line_in_its_file() -> None:
+    """A blocking *Additional findings* line about another defect in the same
+    file gates only on that defect: answering it would pass the replies check
+    while the nit, dropped, was never posted or gated."""
+    other = ReviewFinding(
+        file="app/a.py", line=50, severity="nit", title="Unused import os",
+        description="os is never used", fix_plan="drop it",
+    )
+    body = _overflow_body(other).replace("Summary.", "Summary. Also: y is a vague name in app/a.py.")
+    nit = ReviewFinding(
+        file="app/a.py", line=2, severity="nit", title="Rename y",
+        description="y is a vague name", fix_plan="rename",
+    )
+    result = await _dedupe_against_bodies(nit, "R0", body)
+
+    assert result.findings == [nit]
+    assert result.duplicates == []
+    assert [r.existing for r in result.reposted] == ["R0 (review summary)"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Division by zero", "division BY zero", "Division by zero in ratio"])
+async def test_a_blocking_nit_whose_line_moved_is_held_back_by_its_own_line(title: str) -> None:
+    """The line listing the same finding (same title, or nearly) still gates
+    on it after the code above it moved."""
+    listed = dataclasses.replace(_bug(severity="nit"), line=40)
+    nit = dataclasses.replace(_bug(title=title, severity="nit"), line=2)
+    result = await _dedupe_against_bodies(nit, "R0", _overflow_body(listed))
+
+    assert result.findings == []
+    assert len(result.duplicates) == 1
+    assert result.reposted == []
+
+
 # ------------------------------------------------------------------
 # post_review
 # ------------------------------------------------------------------
