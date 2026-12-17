@@ -2102,7 +2102,7 @@ class PRReviewer:
         """Whether *finding* blocks where the reviewer's own open thread it repeats does not.
 
         The replies check judges *thread* by the facts its root recorded
-        (:meth:`_thread_gate_facts`): a severity below ``fail_on``, or
+        (:meth:`_root_gate_facts`): a severity below ``fail_on``, or
         pre-existing under ``pre_existing = "non-blocking"``.  A finding
         found again there that does block
         (:meth:`~answerable.policy.GatePolicy.blocks_finding`) — a higher
@@ -2110,13 +2110,23 @@ class PRReviewer:
         checks, so it gets the "defect persists" reply, which the replies
         check reads as a bug.  Not on an outdated thread
         (:meth:`_should_raise_again` covers those), nor when an issue link
-        tracks the thread.
+        tracks the thread, nor when the reviewer's own last reply there
+        already says the defect persists (:meth:`_last_reviewer_marker`).
+
+        Only those trusted facts make the thread block already.  A reply by
+        anyone else that starts like the reviewer's "defect persists" reply
+        does not: the replies check reads it as a bug
+        (:meth:`_thread_gate_facts`, where that is the strict side), but here
+        it would hold the finding back, and the pull request's author can
+        write it and answer it.
         """
         if thread.is_resolved or thread.is_outdated:
             return False
         if not ctx.reviewer_may_suppress(thread.root_by) or not self.gate.blocks_finding(finding):
             return False
-        severity, pre = self._thread_gate_facts(thread, ctx)
+        if self._last_reviewer_marker(thread, ctx) == _DEFECT_PERSISTS_MARKER:
+            return False
+        severity, pre = self._root_gate_facts(thread, ctx)
         if self.gate.blocks(severity, pre_existing=pre):
             return False
         return not self._thread_has_issue_link(thread, ctx)
@@ -4972,9 +4982,9 @@ class PRReviewer:
         Only the reviewer's own replies, unedited, are its replies: a reply by
         anyone else that starts like one may make the thread a bug (its last
         such reply says the defect persists), never undo the reviewer's.
-        Otherwise the root's finding marker, when the reviewer wrote the root
-        and nobody else edited it (the higher of ``sev`` and ``was``); else
-        that root's icon; else nothing is known (``None``), which blocks.
+        That reading is the strict one for the replies check only; it never
+        holds a finding back (:meth:`_now_blocks`).  Otherwise what the root
+        records (:meth:`_root_gate_facts`).
         """
         last = mine = ""
         for body, by in thread.replies():
@@ -4984,6 +4994,17 @@ class PRReviewer:
                     mine = body
         if mine.startswith(_DEFECT_PERSISTS_MARKER) or last.startswith(_DEFECT_PERSISTS_MARKER):
             return "bug", False
+        return PRReviewer._root_gate_facts(thread, ctx)
+
+    @staticmethod
+    def _root_gate_facts(thread: ReviewThread, ctx: TrustContext) -> tuple[str | None, bool]:
+        """``(severity, pre_existing)`` *thread*'s root records, for the gate.
+
+        The root's finding marker, when the reviewer wrote the root and
+        nobody else edited it (the higher of ``sev`` and ``was``); else that
+        root's icon; else nothing is known (``None``), which blocks.  Its
+        replies are not read (:meth:`_thread_gate_facts` reads them).
+        """
         marker = ctx.trusted_marker(thread.body or "", thread.root_by, FINDING_MARKER)
         if marker is not None:
             severity = known_severity(marker.get("sev"))

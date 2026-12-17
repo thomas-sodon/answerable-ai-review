@@ -743,7 +743,8 @@ different severity, folded into a broader comment, or already resolved.
   after the same re-check, and stays open. It fails the run like a newly
   posted finding, and the replies check then needs an answer to it.
 - **A finding that repeats one of the reviewer's own open threads the gate
-  judges non-blocking** (not outdated, no issue link), while the finding
+  judges non-blocking** (not outdated, no issue link, and the reviewer's last
+  reply on it is not already the *defect persists* one), while the finding
   itself fails the check, gets the same *defect persists* reply after the
   same re-check (see [De-duplication rules](#de-duplication-rules)).
 - **A bug that repeats a review summary, a conversation comment, or an open
@@ -2070,7 +2071,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   and matches the reviewer's own open thread that is not outdated, but that
   the replies check judges non-blocking (its root recorded a lower severity,
   or pre-existing under `pre-existing: non-blocking`), gets the same reply,
-  unless an issue link tracks the thread. The replies check reads that reply
+  unless an issue link tracks the thread or the reviewer's last reply there
+  already says the defect persists. A reply by anyone else that starts like
+  that one does not count here. The replies check reads the reviewer's reply
   as a bug, so the thread blocks and counts as unanswered until someone
   replies, and the review fails as for a newly posted finding;
 - findings on one of the reviewer's own threads where someone replied
