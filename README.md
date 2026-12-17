@@ -51,6 +51,26 @@ jobs:
 3. Open a pull request. Findings appear as inline review comments, and the job
    fails when something new was posted.
 
+Every run also does these, with no setting:
+
+- It reads `answerable.toml` from your default branch, never from the pull
+  request, so the job needs `contents: read`. `config: off` reads none.
+- It stops before any Claude session when credentials are readable in the
+  checkout, such as the token `actions/checkout` leaves in `.git/config`.
+  Hence `persist-credentials: false`.
+- It cleans what the model writes before posting it, and posts the review
+  against the commit it read.
+- It leaves lockfiles, and generated or minified files that look like it, out
+  of the review, and the review names every file it did not read. That warns;
+  it fails only with `fail-on-incomplete: true`.
+- It writes a [job summary](docs/REFERENCE.md#job-summary) and sets
+  [step outputs](docs/REFERENCE.md#action-outputs).
+- Only Answerable's own threads, an issue Answerable or a person with push
+  access opened, and a reply that names an issue can keep a finding from being
+  posted. Nothing the PR's author wrote can.
+- `mode: replies` also fails while another open pull request at the same head
+  commit has a blocking unanswered finding.
+
 The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
 inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs).
@@ -61,6 +81,119 @@ turns, cost and time per run, see
 Bedrock, Google Vertex AI, Microsoft Foundry and LLM gateways are covered in
 [Providers and gateways](docs/REFERENCE.md#providers-and-gateways), and GitHub
 Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-server).
+
+## Workflow recipes
+
+Each recipe is a change to the quickstart workflow.
+
+**One review per pull request at a time.** A newer push cancels the older
+review:
+
+```yaml
+jobs:
+  review:
+    concurrency:
+      group: answerable-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+```
+
+**Review only once CI passes.** Put the review in your CI workflow, after the
+jobs it waits for:
+
+```yaml
+jobs:
+  test:
+    # ...
+  review:
+    needs: test
+```
+
+**Run the gate even when the review fails.** The replies job runs after the
+review, so threads the review just resolved count as answered, and is skipped
+only when a newer push cancelled the review:
+
+```yaml
+  replies:
+    needs: review
+    if: ${{ !cancelled() && needs.review.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          mode: replies
+```
+
+**Make the checks required.** In a ruleset (Settings, Rules, Rulesets) for
+your default branch, turn on *Require status checks to pass* and add `review`
+and `replies` (the job names), each with *GitHub Actions* (app ID 15368) as
+its source, so no other app or commit status can stand in for them. A pull request runs the
+workflow files it changes, so also require a code owner's review for
+`.github/workflows/` (a `CODEOWNERS` line) or block changes to it in the
+ruleset.
+
+**Skip rules need the right events.** A skipped review passes until the
+workflow runs again, so add the `pull_request` types the rules you use need
+([Skipping a review](docs/REFERENCE.md#skipping-a-review)):
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+```
+
+**Comment commands.** `/answerable review` and `/answerable recheck` re-run
+the checks; they need a workflow on `issue_comment` with `mode: command`
+([Comment commands](docs/REFERENCE.md#comment-commands)).
+
+**Merge queue.** Add `merge_group:` to the `on:` of the workflow with the
+replies job. In the queue, every mode runs the replies check, with no Claude
+credential ([Merge queue](docs/REFERENCE.md#merge-queue)).
+
+**Pull requests from forks.** They get no repository secrets and a read-only
+token, so skip the review there, and keep the replies job, which needs
+neither:
+
+```yaml
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+```
+
+The replies job above still runs. With no review there are no findings, so it
+passes: review a fork's pull request yourself.
+
+**Sign the markers.** Set `marker-key` from a secret in both jobs. It signs the
+hidden marker on each review, which lets a review on an unchanged diff carry
+the last verdict forward without a Claude session, and lets
+`tamper-check: fail` fail the gate when someone else edits Answerable's
+comments ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
+
+```yaml
+        with:
+          marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}
+```
+
+**Upload findings to code scanning.** Write a SARIF file and upload it; the
+job needs `security-events: write` ([The SARIF file](docs/REFERENCE.md#the-sarif-file)):
+
+```yaml
+      - id: review
+        uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          sarif-file: ${{ runner.temp }}/answerable.sarif
+      - if: always() && steps.review.outputs.sarif-file-path != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.review.outputs.sarif-file-path }}
+          category: answerable
+```
+
+`debug-transcript-dir` writes each Claude session's messages, which hold your
+code and the pull request's text: never upload them from a pull request run
+on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcripts)).
 
 ## How it works
 
@@ -122,7 +255,9 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   counts as an answer. See [Gate policy](docs/REFERENCE.md#gate-policy).
 - **Report:** writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs) such as `result` and
-  `blocking-count`.
+  `blocking-count`. On request it also writes a findings file (every finding
+  and what became of it), a SARIF file for code scanning, and session
+  transcripts for debugging. See [Exports](docs/REFERENCE.md#exports).
 - **Skip what was already reviewed:** with `marker-key` set, a review run on a
   diff that the last complete, signed review already covered (same settings,
   same merge base, no thread someone else resolved) starts no Claude session
@@ -251,6 +386,8 @@ credential: nothing is read from or posted to GitHub. See
 Options, exit codes, the reply-coverage rules (markers and verdict phrases)
 and configuration via `answerable.toml` or environment variables are
 documented in [docs/REFERENCE.md](docs/REFERENCE.md).
+[docs/COMPETITOR-FEATURES.md](docs/COMPETITOR-FEATURES.md) lists features of
+other review tools and what Answerable does about each.
 
 ## Development
 
