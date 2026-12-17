@@ -41,8 +41,10 @@ class ConfigLoad:
     ``source`` is ``"none"`` (no file), ``"local"`` (a file on this machine)
     or ``"default-branch"``.  ``ignored`` lists ``"key (reason)"`` for every
     setting left out of a file or the environment; the CLI reports them in one
-    warning.  ``parse_error`` is set when the default branch's file does not
-    parse; the run then continues with no file layer.
+    warning.  ``deprecated`` lists ``"key (hint)"`` for every legacy key read
+    in a form only earlier versions took, for another warning.
+    ``parse_error`` is set when the default branch's file does not parse; the
+    run then continues with no file layer.
     """
 
     source: str = "none"
@@ -52,6 +54,7 @@ class ConfigLoad:
     found: bool = False
     parse_error: str | None = None
     ignored: list[str] = field(default_factory=list)
+    deprecated: list[str] = field(default_factory=list)
 
 
 def toml_error_line(exc: tomllib.TOMLDecodeError) -> int | None:
@@ -95,7 +98,7 @@ def load_default_branch_config(host: ConfigHost, path: str, load: ConfigLoad) ->
     if not isinstance(section, dict):
         load.ignored.append("review (not a table)")
         return {}
-    values = values_from_file(section, ignored=load.ignored)
+    values = values_from_file(section, ignored=load.ignored, deprecated=load.deprecated)
     logger.info(
         "Settings file: %s on the default branch (commit %s), %d setting(s)",
         path, head.sha[:12], len(values),

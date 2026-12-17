@@ -189,6 +189,56 @@ class TestFileValues:
             "config_path (only read from flags and the environment)",
         ]
 
+    @pytest.mark.parametrize(("key", "raw", "expected"), [
+        ("verify_findings", "0", False),
+        ("verify_findings", 0.0, False),
+        ("require_comment_replies", "1", True),
+        ("require_comment_replies", 2, True),
+        ("dedupe_findings", " 00 ", False),
+        ("resolve_fixed_threads", -1, True),
+        ("max_files", 3.9, 3),
+        ("max_files", True, 1),
+        ("max_shards", 2.0, 2),
+    ])
+    @pytest.mark.parametrize("restricted", [False, True])
+    def test_legacy_keys_read_what_earlier_versions_read(
+        self, key: str, raw: object, expected: object, restricted: bool,
+    ) -> None:
+        # 0.1 and 0.2 read the eight legacy keys with int(): a non-zero integer
+        # is true.  Still read so, with a warning that the form is deprecated.
+        ignored: list[str] = []
+        deprecated: list[str] = []
+        values = values_from_file({key: raw}, restricted=restricted, ignored=ignored, deprecated=deprecated)
+        assert values == {key: expected}
+        hint = "write true or false" if isinstance(expected, bool) else "write an integer"
+        assert (ignored, deprecated) == ([], [f"{key} ({hint})"])
+
+    @pytest.mark.parametrize(("key", "raw"), [
+        ("verify_findings", "false"), ("verify_findings", "yes"), ("max_files", "lots"),
+        ("max_files", float("inf")), ("max_files", float("nan")), ("gh_timeout", [1]),
+    ])
+    def test_legacy_keys_still_refuse_what_int_refused(self, key: str, raw: object) -> None:
+        ignored: list[str] = []
+        deprecated: list[str] = []
+        assert values_from_file({key: raw}, ignored=ignored, deprecated=deprecated) == {}
+        assert len(ignored) == 1 and ignored[0].startswith(f"{key} (") and deprecated == []
+
+    def test_the_valid_forms_are_not_deprecated(self) -> None:
+        deprecated: list[str] = []
+        values = values_from_file(
+            {"verify_findings": 0, "dedupe_findings": False, "max_files": "12", "gh_timeout": 9},
+            deprecated=deprecated,
+        )
+        assert values == {"verify_findings": False, "dedupe_findings": False, "max_files": 12, "gh_timeout": 9}
+        assert deprecated == []
+
+    @pytest.mark.parametrize(("key", "raw"), [("job_summary", "0"), ("job_summary", 2), ("max_findings", 3.9)])
+    def test_other_keys_stay_strict(self, key: str, raw: object) -> None:
+        ignored: list[str] = []
+        deprecated: list[str] = []
+        assert values_from_file({key: raw}, ignored=ignored, deprecated=deprecated) == {}
+        assert len(ignored) == 1 and deprecated == []
+
     def test_restricted_files_keep_only_the_legacy_keys(self) -> None:
         ignored: list[str] = []
         values = values_from_file({"max_files": 0, "job_summary": False}, restricted=True, ignored=ignored)
@@ -220,6 +270,33 @@ class TestEnvValues:
             "max_files": 7, "job_summary": False, "config_source": "default-branch",
         }
         assert ignored == ["ANSWERABLE_MAX_SHARDS (not an integer)"]
+
+
+    @pytest.mark.parametrize(("raw", "expected"), [("2", True), ("-1", True), ("00", False), (" +1 ", True)])
+    def test_legacy_booleans_take_any_integer_as_before(self, raw: str, expected: bool) -> None:
+        ignored: list[str] = []
+        deprecated: list[str] = []
+        env = {"ANSWERABLE_DEDUPE_FINDINGS": raw, "ANSWERABLE_REQUIRE_COMMENT_REPLIES": raw}
+        assert values_from_env(env, ignored=ignored, deprecated=deprecated) == {
+            "require_comment_replies": expected, "dedupe_findings": expected,
+        }
+        assert ignored == []
+        assert deprecated == [
+            "ANSWERABLE_REQUIRE_COMMENT_REPLIES (write true or false)",
+            "ANSWERABLE_DEDUPE_FINDINGS (write true or false)",
+        ]
+
+    def test_other_booleans_stay_strict(self) -> None:
+        ignored: list[str] = []
+        deprecated: list[str] = []
+        env = {"ANSWERABLE_JOB_SUMMARY": "2", "ANSWERABLE_VERIFY_FINDINGS": "yes", "ANSWERABLE_MAX_FILES": "1e3"}
+        assert values_from_env(env, ignored=ignored, deprecated=deprecated) == {}
+        assert deprecated == []
+        assert ignored == [
+            "ANSWERABLE_MAX_FILES (not an integer)",
+            "ANSWERABLE_VERIFY_FINDINGS (not true, false, 1 or 0)",
+            "ANSWERABLE_JOB_SUMMARY (not true, false, 1 or 0)",
+        ]
 
 
 class TestArguments:

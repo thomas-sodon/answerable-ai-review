@@ -1732,6 +1732,12 @@ In the settings file a boolean is `true` or `false`, and `1` or `0` also work. I
 setting that is unknown, has the wrong type, or isn't allowed where it was found, and lists all of them in one
 warning.
 
+The eight settings that version 0.1 read (`max_diff_chars`, `max_files`, `max_shards`, `gh_timeout`,
+`require_comment_replies`, `verify_findings`, `dedupe_findings`, `resolve_fixed_threads`) also take what 0.1 and
+0.2 took, which was anything Python's `int()` reads: a number in quotes, a decimal (cut to an integer), `true` or
+`false` for an integer, and, for a boolean, any integer, where one that isn't `0` is true. A value outside the
+forms above is read as those versions read it, and one warning lists it as deprecated.
+
 When `--mode` is given, `require_comment_replies` from the settings file and the environment is ignored. The action
 always gives it.
 

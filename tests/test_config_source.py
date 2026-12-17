@@ -312,6 +312,25 @@ class TestMode:
         assert code == 0
         mock_cls.return_value.find_unreplied_comments.assert_called_once_with(1)
 
+    def test_a_legacy_quoted_number_still_selects_replies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # v0.2.0 read require_comment_replies = "1" with int(): the read-only
+        # replies check, not a review that posts.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        (tmp_path / "answerable.toml").write_text('[review]\nrequire_comment_replies = "1"\nmax_files = 3.9\n')
+        code, mock_cls = _main(BASE_ARGV)
+        assert code == 0
+        mock_cls.return_value.find_unreplied_comments.assert_called_once_with(1)
+        mock_cls.return_value.post_review.assert_not_called()
+        assert mock_cls.call_args.kwargs["max_files"] == 3
+        warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith("::warning")]
+        assert (
+            "::warning title=Answerable::Some settings use a deprecated form, read as earlier "
+            "versions read them: require_comment_replies (write true or false), max_files (write an integer)"
+        ) in warnings
+
     def test_mode_replies(self) -> None:
         code, mock_cls = _main([*BASE_ARGV, "--mode", "replies"])
         assert code == 0

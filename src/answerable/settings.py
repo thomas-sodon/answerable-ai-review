@@ -922,6 +922,28 @@ def coerce(spec: SettingSpec, value: Any, *, origin: str) -> Any:
     return result
 
 
+def _legacy_value(spec: SettingSpec, value: Any) -> Any:
+    """*value* as 0.1 and 0.2 read a legacy key, or ``None`` when they did not.
+
+    They read the eight legacy keys with ``int()``: a numeric string, a float
+    (truncated) and a boolean all worked, and for the four booleans any
+    non-zero integer meant true.  Values :func:`coerce` refuses but ``int()``
+    took are still read so, with a warning that the form is deprecated.
+    """
+    try:
+        number = int(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    try:
+        return coerce(spec, bool(number) if spec.type == "bool" else number, origin="python")
+    except ValueError:
+        return None
+
+
+def _legacy_hint(spec: SettingSpec) -> str:
+    return "write true or false" if spec.type == "bool" else "write an integer"
+
+
 def _is_blank(value: Any) -> bool:
     return isinstance(value, str) and not value.strip()
 
@@ -939,13 +961,16 @@ def values_from_file(
     *,
     restricted: bool = False,
     ignored: list[str] | None = None,
+    deprecated: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the settings present in a config file's ``[review]`` table.
 
     Unknown keys, values of the wrong type, keys a file may not set
     (``file_ok=False``) and, with *restricted* (a file inside the checkout
     under GitHub Actions), every key but the legacy eight are left out and
-    named in *ignored*.  A blank string counts as absent.
+    named in *ignored*.  A blank string counts as absent.  A legacy key in a
+    form only earlier versions took (:func:`_legacy_value`) is read as they
+    read it and named in *deprecated*.
     """
     result: dict[str, Any] = {}
     for key, raw in section.items():
@@ -963,7 +988,13 @@ def values_from_file(
             try:
                 result[spec.name] = coerce(spec, raw, origin="toml")
             except ValueError as exc:
-                reason = str(exc)
+                legacy = _legacy_value(spec, raw) if spec.legacy else None
+                if legacy is None:
+                    reason = str(exc)
+                else:
+                    result[spec.name] = legacy
+                    if deprecated is not None:
+                        deprecated.append(f"{display_key(key)} ({_legacy_hint(spec)})")
         if reason and ignored is not None:
             ignored.append(f"{display_key(key)} ({reason})")
     return result
@@ -973,11 +1004,15 @@ def values_from_env(
     environ: Mapping[str, str],
     *,
     ignored: list[str] | None = None,
+    deprecated: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the settings present in ``ANSWERABLE_<NAME>`` variables.
 
     Blank values count as absent; invalid ones are left out and named in
     *ignored*.  A setting only a file sets (``cli=False``) has no variable.
+    A legacy key in a form only earlier versions took, such as ``2`` for a
+    boolean (:func:`_legacy_value`), is read as they read it and named in
+    *deprecated*.
     """
     result: dict[str, Any] = {}
     for spec in SPECS:
@@ -989,8 +1024,14 @@ def values_from_env(
         try:
             result[spec.name] = coerce(spec, raw, origin="env")
         except ValueError as exc:
-            if ignored is not None:
-                ignored.append(f"{spec.env} ({exc})")
+            legacy = _legacy_value(spec, raw) if spec.legacy else None
+            if legacy is None:
+                if ignored is not None:
+                    ignored.append(f"{spec.env} ({exc})")
+                continue
+            result[spec.name] = legacy
+            if deprecated is not None:
+                deprecated.append(f"{spec.env} ({_legacy_hint(spec)})")
     return result
 
 

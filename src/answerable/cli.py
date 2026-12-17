@@ -268,6 +268,10 @@ def _log_ignored_files(log: logging.Logger, report: RunReport) -> None:
         log.info("CLAUDE.md is not loaded as instructions; the reviewer can only read it as a file")
 
 
+# The warning naming legacy keys read in a form only earlier versions took.
+_DEPRECATED_SETTINGS = "Some settings use a deprecated form, read as earlier versions read them: "
+
+
 def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
     """Load the [review] section from the first local config file that has one.
 
@@ -278,6 +282,7 @@ def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
     listed in ``load.ignored``.
     """
     ignored = load.ignored if load is not None else None
+    deprecated = load.deprecated if load is not None else None
     for candidate in _config_candidates():
         if not candidate.is_file():
             continue
@@ -292,7 +297,7 @@ def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
         section = data.get("review", {})
         if isinstance(section, dict) and section:
             values = settings_mod.values_from_file(
-                section, restricted=_in_checkout(candidate), ignored=ignored,
+                section, restricted=_in_checkout(candidate), ignored=ignored, deprecated=deprecated,
             )
             if load is not None:
                 load.source, load.path, load.found = "local", str(candidate), True
@@ -306,7 +311,9 @@ def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
 def _load_env_overrides(load: ConfigLoad | None = None) -> dict[str, Any]:
     """Read ANSWERABLE_<NAME> overrides from the environment (present ones only)."""
     return settings_mod.values_from_env(
-        os.environ, ignored=load.ignored if load is not None else None,
+        os.environ,
+        ignored=load.ignored if load is not None else None,
+        deprecated=load.deprecated if load is not None else None,
     )
 
 
@@ -557,6 +564,10 @@ def _resolve_settings(
         message = "Some settings were ignored: " + ", ".join(load.ignored)
         log.warning("%s", message)
         report.annotate("warning", "settings", message)
+    if load.deprecated:
+        message = _DEPRECATED_SETTINGS + ", ".join(load.deprecated)
+        log.warning("%s", message)
+        report.annotate("warning", "settings-deprecated", message)
     return settings_mod.resolve([*layers, ("cli", cli_values)])
 
 
@@ -2066,6 +2077,8 @@ def _resolve_local_settings(
         log.warning("config-source default-branch is ignored with --local; the local file is read")
     if load.ignored:
         log.warning("Some settings were ignored: %s", ", ".join(load.ignored))
+    if load.deprecated:
+        log.warning("%s", _DEPRECATED_SETTINGS + ", ".join(load.deprecated))
     return settings.replace(
         dedupe_findings=False, resolve_fixed_threads=False, linked_issues="off",
     )
