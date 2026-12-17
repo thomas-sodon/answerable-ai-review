@@ -144,6 +144,20 @@ class TestTeamSection:
         prompt = _review(ctx)
         assert "Reversible." in prompt and "Escape output." not in prompt
 
+    def test_path_instructions_follow_names_as_git_writes_them(self) -> None:
+        ctx = _ctx(path_instructions=[
+            {"paths": ["**/*.py"], "instructions": "Check the types."},
+            {"paths": ["db/**"], "instructions": "Reversible."},
+        ])
+        spaced = (
+            "diff --git a/src/my file.py b/src/my file.py\nindex bafc5d9..97f6b42 100644\n"
+            "--- a/src/my file.py\t\n+++ b/src/my file.py\t\n@@ -1 +1,3 @@\n x=1\n+y=2\n"
+            "+++ b/db/m.sql\n"
+        )
+        prompt = _review(ctx, diff=spaced)
+        assert "Check the types." in prompt
+        assert "Reversible." not in prompt  # a hunk line names no file
+
     def test_exclusions_add_a_rule_and_let_the_verifier_cite_them(self) -> None:
         ctx = _ctx(exclusions=["[docs] Missing docstrings"])
         review = _review(ctx)

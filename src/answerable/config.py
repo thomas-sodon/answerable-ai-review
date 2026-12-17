@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from answerable.github import BranchHead
 from answerable.settings import values_from_file
+from answerable.shard import chunk_paths, split_file_chunks
 
 logger = logging.getLogger("answerable")
 
@@ -110,12 +111,16 @@ def load_default_branch_config(host: ConfigHost, path: str, load: ConfigLoad) ->
 # Pull requests that change a trusted file
 # ---------------------------------------------------------------------------
 
-_DIFF_PATH_RE = re.compile(r"^(?:--- a/|\+\+\+ b/|rename from |rename to |copy from |copy to )(.+)$")
-
-
 def diff_paths(diff: str) -> set[str]:
-    """Every path a unified diff adds, changes, deletes or renames (old and new)."""
-    return {match.group(1) for line in diff.splitlines() if (match := _DIFF_PATH_RE.match(line))}
+    """Every path a git diff adds, changes, deletes, renames or copies (old and new).
+
+    Read file by file from each file's header lines
+    (:func:`~answerable.shard.file_paths`), so a file with no hunks (a
+    binary, empty or mode-only change) counts, a line inside a hunk never
+    does, and names are read as git writes them: decoded when quoted, and
+    without the tab git puts after a name with a space.
+    """
+    return {path for chunk in split_file_chunks(diff) for path in chunk_paths(chunk)}
 
 
 def changed_trusted_files(diff: str | None, trusted: list[str]) -> list[str]:

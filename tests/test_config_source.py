@@ -161,6 +161,37 @@ class TestTrustedFileEdits:
         assert changed_trusted_files(self.DIFF, []) == []
 
 
+# Files git writes no "---"/"+++" lines for (a mode-only change, a binary
+# file, an empty new file), names with a space or a quote, and a hunk line
+# that looks like a header.
+HUNKLESS_DIFF = (
+    "diff --git a/.github/actions/run/entry.sh b/.github/actions/run/entry.sh\n"
+    "old mode 100644\nnew mode 100755\n"
+    "diff --git a/.github/actions/run/tool b/.github/actions/run/tool\nnew file mode 100644\n"
+    "index 0000000..e899662\nBinary files /dev/null and b/.github/actions/run/tool differ\n"
+    "diff --git a/answerable.toml b/answerable.toml\nnew file mode 100644\nindex 0000000..e69de29\n"
+    "diff --git a/bun.lockb b/bun.lockb\nindex b51ee0e..c4853ad 100644\n"
+    "Binary files a/bun.lockb and b/bun.lockb differ\n"
+    "diff --git a/src/my file.py b/src/my file.py\nindex bafc5d9..97f6b42 100644\n"
+    "--- a/src/my file.py\t\n+++ b/src/my file.py\t\n@@ -1 +1,2 @@\n x=1\n+y=2\n"
+    'diff --git "a/src/qu\\"ote.py" "b/src/qu\\"ote.py"\nnew file mode 100644\n'
+    '--- /dev/null\n+++ "b/src/qu\\"ote.py"\n@@ -0,0 +1,2 @@\n+q\n+++ b/.github/workflows/x.yml\n'
+)
+
+
+class TestPathsGitWritesNoHeaderLinesFor:
+    def test_paths(self) -> None:
+        assert diff_paths(HUNKLESS_DIFF) == {
+            ".github/actions/run/entry.sh", ".github/actions/run/tool", "answerable.toml",
+            "bun.lockb", "src/my file.py", 'src/qu"ote.py',
+        }
+
+    def test_an_empty_trusted_file_is_named(self) -> None:
+        assert changed_trusted_files(HUNKLESS_DIFF, ["answerable.toml", "REVIEW.md"]) == [
+            "answerable.toml",
+        ]
+
+
 class TestDefaultBranchSource:
     def test_file_settings_reach_the_reviewer_below_env_and_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
         host = FakeConfigHost(text="[review]\nmax_files = 7\nmax_shards = 3\ngh_timeout = 5\n")
@@ -268,6 +299,16 @@ class TestDefaultBranchSource:
         assert (
             "::notice title=Answerable::Changes to answerable.toml apply after merge; "
             "this run read the default branch's version." in capsys.readouterr().out
+        )
+
+    def test_a_new_empty_file_gets_a_notice(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        diff = "diff --git a/answerable.toml b/answerable.toml\nnew file mode 100644\nindex 0000000..e69de29\n"
+        _main(DEFAULT_BRANCH, FakeConfigHost(), result=FakeResult(diff=diff))
+        assert "::notice title=Answerable::Changes to answerable.toml apply after merge" in (
+            capsys.readouterr().out
         )
 
     def test_no_notice_when_the_file_is_not_read_from_the_default_branch(

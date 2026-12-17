@@ -1078,8 +1078,9 @@ directory, a pattern without `/` matches a file name at any depth, a leading `/`
 and a trailing `/` matches everything below a directory. Matching ignores case.
 
 With `sensitive_paths_policy = "flag"` (the default), a run whose pull request changes sensitive files warns once
-and lists them in the job summary. Every file in the diff is checked. `off` turns the warning off. Either way, no
-suggestion is posted on a sensitive file.
+and lists them in the job summary. Every file in the diff is checked, by the paths its header lines give (as in
+[Diff scope](#diff-scope)), so a binary, empty or mode-only change counts too. `off` turns the warning off. Either
+way, no suggestion is posted on a sensitive file.
 
 ### Logs
 

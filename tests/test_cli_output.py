@@ -185,6 +185,46 @@ def test_sensitive_path_names_cannot_forge_commands(
     assert not any(line.startswith("::error::forged") for line in lines)
 
 
+# Files git writes no "---"/"+++" lines for: a mode-only change, a new
+# binary file, a changed binary lockfile.
+HUNKLESS_DIFF = """\
+diff --git a/.github/actions/run/entry.sh b/.github/actions/run/entry.sh
+old mode 100644
+new mode 100755
+diff --git a/.github/actions/run/tool b/.github/actions/run/tool
+new file mode 100644
+index 0000000..e899662
+Binary files /dev/null and b/.github/actions/run/tool differ
+diff --git a/bun.lockb b/bun.lockb
+index b51ee0e..c4853ad 100644
+Binary files a/bun.lockb and b/bun.lockb differ
+"""
+
+
+def test_sensitive_files_without_hunks_are_flagged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], summary: Path,
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    _run(Result(diff=HUNKLESS_DIFF))
+    (warning,) = [line for line in capsys.readouterr().out.splitlines() if "sensitive path" in line]
+    assert "3 sensitive path(s)" in warning
+    for path in (".github/actions/run/entry.sh", ".github/actions/run/tool", "bun.lockb"):
+        assert path in warning
+        assert f"`{path}`" in summary.read_text()
+
+
+def test_quoted_sensitive_path_names_cannot_forge_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    name = '"b/x\\n::error::forged/CODEOWNERS"'
+    diff = f'diff --git "a/x\\n::error::forged/CODEOWNERS" {name}\nnew file mode 100644\n'
+    _run(Result(diff=diff))
+    lines = capsys.readouterr().out.splitlines()
+    assert any("sensitive path" in line for line in lines)
+    assert not any(line.startswith("::error::forged") for line in lines)
+
+
 def test_rewritten_count_is_reported(summary: Path) -> None:
     with (
         patch.object(sys, "argv", ARGV),
