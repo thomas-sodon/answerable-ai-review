@@ -31,7 +31,14 @@ from answerable.markers import (
     parse_marker,
     render_signed_marker,
 )
-from answerable.review import PostReviewResult, PRReviewer, ReviewFinding, ReviewResult, ReviewThread
+from answerable.review import (
+    DuplicateFinding,
+    PostReviewResult,
+    PRReviewer,
+    ReviewFinding,
+    ReviewResult,
+    ReviewThread,
+)
 from answerable.sdk import RunStats
 from answerable.settings import Settings
 from answerable.trust import Tampering, TrustContext
@@ -486,6 +493,33 @@ class TestReviewerCarriesForward:
             diff=DIFF, head_sha=SHA, complete=True,
         )
         assert [f.title for f in posted.filtered] == ["Division by zero in parser"]
+        reviews = _posted_reviews(host)
+        assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is True  # type: ignore[union-attr]
+        result, full = await _run_review(_host(reviews), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_a_finding_the_hold_audit_left_to_an_open_issue_is_looked_for_again(self) -> None:
+        # Run 1: the dedupe drops a bug as a duplicate of a maintainer's
+        # comment, which holds no bug; the hold audit then finds an open issue
+        # that tracks it and leaves the bug to it. The issue may be closed by
+        # the next run on this diff, which must then post the bug.
+        settings = _settings()
+        host = _host()
+        host.list_issues.return_value = [{
+            "number": 9, "title": "Division by zero in parser", "body": "a.py: division by zero in parser",
+        }]
+        held = _finding()
+        duplicate = DuplicateFinding(
+            finding=held, existing="C0 (conversation comment)", reason="same", item="C0",
+            by=written(MAINTAINER),
+        )
+        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+            1, [_finding(title="Unclosed file handle leaks descriptors")], "Summary",
+            diff=DIFF, head_sha=SHA, complete=True, duplicates=[duplicate],
+        )
+        assert [f.title for f in posted.posted] == ["Unclosed file handle leaks descriptors"]
+        assert posted.filtered == [] and posted.audited == []
         reviews = _posted_reviews(host)
         assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is True  # type: ignore[union-attr]
         result, full = await _run_review(_host(reviews), settings)

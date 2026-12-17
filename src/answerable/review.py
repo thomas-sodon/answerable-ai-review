@@ -3535,7 +3535,9 @@ class PRReviewer:
         would escalate the finding to an issue holds it.
 
         The steps keep their own rules; this is the backstop behind them.
-        The caller posts what it returns, and counts it.
+        The caller posts what it returns, and counts it.  A finding it leaves
+        to an open issue is recorded (:meth:`_hold_issue`), so the caller
+        stamps the review ``tracked``, as for the issue filter's.
         """
         entries = [e for e in withheld if self.gate.blocks_finding(e.finding)]
         if not entries:
@@ -5427,12 +5429,23 @@ class PRReviewer:
             ),
         ]
         audited = self._audit_holds(pr_number, withheld, threads, reopening=reopening)
+        back = {id(a.finding) for a in audited}
         if audited:
-            back = {id(a.finding) for a in audited}
             filtered = [f for f in filtered if id(f) not in back]
             skip = [f for f in skip if id(f) not in back]
             disputed = [f for f in disputed if id(f) not in back]
             new_findings = [*new_findings, *(a.finding for a in audited)]
+        # Left out because an open issue tracks it: what the issue filter
+        # dropped, and what the audit left to an open issue it found
+        # (_issue_held) once no thread or review body held it.  Either issue
+        # may be closed by the next run, so the review is stamped tracked=1
+        # and its verdict is never carried forward.  An escalated finding is
+        # not counted: its thread's "Tracked in #N" reply holds it either way.
+        tracked = bool(filtered) or any(
+            entry.step in ("existing-thread", "duplicate") and id(entry.finding) not in back
+            and self._issue_held(entry.finding) is not None
+            for entry in withheld
+        )
 
         if not new_findings and not planned:
             logger.info(
@@ -5484,7 +5497,7 @@ class PRReviewer:
                 pr_number, new_findings, valid_lines, summary, filtered,
                 head_sha if is_commit_sha(head_sha) else None,
                 self._review_stamp(
-                    pr_number, diff, head_sha, complete=complete is True, tracked=bool(filtered),
+                    pr_number, diff, head_sha, complete=complete is True, tracked=tracked,
                     capped=bool(capped),
                 ),
                 coverage=_coverage_note(coverage) + _capped_note(len(capped), self.noise.max_findings),
