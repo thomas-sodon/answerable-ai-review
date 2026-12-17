@@ -175,6 +175,12 @@ _FUZZY_MIN_SIGNIFICANT_TOKENS = 2
 # otherwise match, and so suppress, many findings.
 _TITLE_OVERLAP_GUARD = 2
 
+# Lines a finding may be from the line of a thread that is not outdated and
+# still match it by title: distinct defects in one file often get similar
+# titles.  Anything further is left to the dedupe session, which sees both
+# places.
+_THREAD_LINE_WINDOW = 5
+
 
 def _normalize_title(title: str) -> frozenset[str]:
     """Return the set of significant lowercase tokens in *title*."""
@@ -1997,14 +2003,23 @@ class PRReviewer:
            times the finding's tokens never matches, so a title stuffed with
            words cannot match many findings.
 
+        With *guard* on, a thread that is not outdated and whose line is
+        known matches only a finding within :data:`_THREAD_LINE_WINDOW`
+        lines of it: two defects in one file with similar titles are not the
+        same finding.  An outdated thread's line no longer says where its
+        code is, so it is not compared.
+
         With *guard* off (only to keep threads from being resolved, which
         is the strict side) the first pass finds ``**title**`` anywhere in
-        the root and the second has no size limit.
+        the root, the second has no size limit, and lines are not compared.
         """
         title_lower = finding.title.lower()
         if not title_lower:
             return None
-        same_path = [t for t in threads if t.path == finding.file]
+        same_path = [
+            t for t in threads
+            if t.path == finding.file and (not guard or PRReviewer._near_thread_line(finding, t))
+        ]
         for thread in same_path:
             body = thread.body or ""
             if guard:
@@ -2026,6 +2041,20 @@ class PRReviewer:
             if _fuzzy_title_match(finding_tokens, thread_tokens):
                 return thread
         return None
+
+    @staticmethod
+    def _near_thread_line(finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Whether *finding* is near enough *thread*'s line to match it by title.
+
+        Always for an outdated thread, or when either line is unknown.
+        """
+        line = thread.line
+        if (
+            thread.is_outdated or not isinstance(line, int) or line <= 0
+            or not isinstance(finding.line, int) or finding.line <= 0
+        ):
+            return True
+        return abs(line - finding.line) <= _THREAD_LINE_WINDOW
 
     def _own_threads(self, pr_number: int, threads: list[ReviewThread]) -> list[ReviewThread]:
         """The threads whose root the reviewer wrote and that may suppress a finding.

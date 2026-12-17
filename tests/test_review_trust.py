@@ -161,6 +161,49 @@ class TestThreadSkip:
         new, skip, _ = _categorize(_host([_node(_root())]), _finding("Parser division by zero"))
         assert (new, len(skip)) == ([], 1)
 
+    @pytest.mark.parametrize("title", [TITLE, "Parser division by zero"], ids=["exact", "reworded"])
+    def test_a_similar_title_far_from_the_threads_line_does_not_match(self, title: str) -> None:
+        """Distinct defects in one file often get similar titles: a thread
+        that is not outdated matches only near its own line."""
+        answered = comment_node("fixed in abc1234", by=PR_AUTHOR)
+        new, skip, reopen = _categorize(_host([_node(_root(), answered)]), _finding(title, line=80))
+        assert (len(new), skip, reopen) == (1, [], [])
+
+    def test_a_similar_title_near_the_threads_line_still_matches(self) -> None:
+        new, skip, _ = _categorize(_host([_node(_root())]), _finding("Parser division by zero", line=6))
+        assert (new, len(skip)) == ([], 1)
+
+    def test_an_outdated_threads_line_is_not_compared(self) -> None:
+        """An outdated thread's line no longer says where the code is."""
+        new, skip, reopen = _categorize(
+            _host([_node(_root(), outdated=True)]), _finding(severity="nit", line=80),
+        )
+        assert (new, len(skip), reopen) == ([], 1, [])
+
+    @pytest.mark.asyncio
+    async def test_a_finding_far_from_a_similar_threads_line_goes_to_the_dedupe(self) -> None:
+        host = _host([_node(_root(), comment_node("fixed in abc1234", by=PR_AUTHOR))])
+        far = _answer({"summary": "s", "findings": [{
+            "file": "a.py", "line": 80, "severity": "bug", "title": "Parser division by zero",
+            "description": "z divides by zero", "fix_plan": "guard",
+        }]})
+        dedupe = _answer({"duplicates": []})
+        reviewer = _reviewer(host, dedupe_findings=True)
+        with patch("answerable.review.query", new_callable=AsyncMock, side_effect=[far, dedupe]) as query:
+            result = await reviewer.review(1)
+        assert query.await_count == 2
+        assert "Parser division by zero" in query.await_args_list[1].kwargs["prompt"]
+        posted = reviewer.post_review(1, result.findings, result.summary, diff=result.diff, head_sha=SHA)
+        assert [(f.title, f.line) for f in posted.posted] == [("Parser division by zero", 80)]
+        assert posted.skipped == []
+
+    def test_a_dispute_on_a_similar_thread_far_away_does_not_escalate_the_finding(self) -> None:
+        disputed = comment_node("Could not prove this defect", by=MAINTAINER)
+        host = _host([_node(_root(), disputed)])
+        remaining, escalated = _reviewer(host)._handle_disagreements(1, [_finding(line=80)])
+        assert (len(remaining), escalated) == (1, [])
+        host.create_issue.assert_not_called()
+
     def test_the_exact_match_is_on_the_title_not_any_bold_text(self) -> None:
         root = comment_node(
             f"🐛 **Something else entirely here**\n\nAlso **{TITLE}**", by=REVIEWER,

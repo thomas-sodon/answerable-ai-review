@@ -1185,6 +1185,11 @@ Nor does it when either identity can't be read.
   title (its first bold text) with the finding's. The match by wording
   ignores a thread title with more than twice as many significant words as
   the finding's, so a title stuffed with words can't match many findings.
+  Both match a thread that is not outdated only when the finding is within 5
+  lines of the thread's line: two defects in one file often get similar
+  titles. A finding further away goes to the
+  [dedupe session](#dedupe-against-existing-feedback), which sees both places.
+  An outdated thread's line is not compared.
 - **Tracking issue.** An open issue tracks a finding only when the reviewer
   opened it with the `ai-review` label (an escalation), or a person with push
   access who is not the pull request's author opened it. Nobody else may have
@@ -2105,8 +2110,9 @@ Before posting, the reviewer filters findings against the PR's current state:
 
 - findings already tracked by an open GitHub issue that may track them are
   dropped (see [Trust and markers](#trust-and-markers));
-- findings matching one of the reviewer's own review threads are skipped —
-  except a bug-severity finding whose thread was resolved without an issue
+- findings matching one of the reviewer's own review threads (by title, and
+  within 5 lines of a thread that is not outdated; see
+  [Trust and markers](#trust-and-markers)) are skipped — except a bug-severity finding whose thread was resolved without an issue
   link while the problem is still there: the reviewer replies on it that the
   defect persists and unresolves the thread. A bug matching any resolved
   thread gets the same, and so does anyone's resolved thread that the
