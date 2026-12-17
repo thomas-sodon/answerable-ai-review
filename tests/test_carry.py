@@ -61,10 +61,11 @@ CTX = TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1, mar
 def _body(
     *, key: str = KEY, patch_: str = PATCH, cfg: str = CFG, mb: str = MB, complete: bool = True,
     end: bool = True, pr: int = 1, text: str = "Summary of the review\n\n", tracked: bool = False,
+    capped: bool = False,
 ) -> str:
     stamp = ReviewStamp(
         sha=SHA, patch=patch_, merge_base=mb, cfg=cfg, complete=complete, repo="o/r", pr=pr, key=key,
-        tracked=tracked,
+        tracked=tracked, capped=capped,
     )
     return text + stamp.line(inline=1, overflow=0, body_above=text, end=end) + "\n---\nfooter"
 
@@ -148,6 +149,17 @@ class TestDecide:
         line = render_signed_marker(REVIEW_MARKER, fields, key=KEY, repo="o/r", pr=1, body_above=text)
         assert _decide([_review(text + line + "\n---\nfooter")]).reason == "tracked"
 
+    def test_a_review_that_left_findings_out_past_max_findings_does_not_carry(self) -> None:
+        # A full review of the same diff would post them, as the findings posted are now existing threads.
+        assert _decide([_review(_body(capped=True))]).reason == "capped"
+
+    def test_a_marker_that_does_not_say_whether_findings_were_capped_does_not_carry(self) -> None:
+        text = "Summary of the review\n\n"
+        fields = [("sha", SHA), ("patch", PATCH), ("mb", MB), ("cfg", CFG), ("complete", "1"),
+                  ("tracked", "0"), ("inline", "1"), ("overflow", "0"), ("end", "1")]
+        line = render_signed_marker(REVIEW_MARKER, fields, key=KEY, repo="o/r", pr=1, body_above=text)
+        assert _decide([_review(text + line + "\n---\nfooter")]).reason == "capped"
+
     def test_other_settings_or_diff_do_not_carry(self) -> None:
         assert _decide([_review()], cfg="d" * 64).reason == "config-changed"
         assert _decide([_review()], cfg="-").reason == "config-changed"
@@ -205,7 +217,7 @@ class TestDecide:
         for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
                        "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
                        "merge-base-unknown", "merge-base-changed", "thread-resolved",
-                       "resolved-later", "tracked", "carried"):
+                       "resolved-later", "tracked", "capped", "carried"):
             assert reason in carry.REASONS
 
 
@@ -467,6 +479,26 @@ class TestReviewerCarriesForward:
         assert [f.title for f in posted.filtered] == ["Division by zero in parser"]
         reviews = _posted_reviews(host)
         assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is True  # type: ignore[union-attr]
+        result, full = await _run_review(_host(reviews), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_findings_left_out_past_max_findings_are_looked_for_again(self) -> None:
+        # Run 1 posts one of two nits and caps the other. A full review of the
+        # same diff skips the posted one as an existing thread and posts the
+        # other, so the next run must not carry run 1's verdict.
+        settings = _settings(max_findings=1)
+        host = _host()
+        nits = [
+            replace(_finding(line=2, title="Rename the helper variable"), severity="nit"),
+            replace(_finding(line=1, title="Unclear name for the loop counter"), severity="nit"),
+        ]
+        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+            1, nits, "Summary", diff=DIFF, head_sha=SHA, complete=True,
+        )
+        assert (len(posted.posted), len(posted.capped)) == (1, 1)
+        reviews = _posted_reviews(host)
+        assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("capped") is True  # type: ignore[union-attr]
         result, full = await _run_review(_host(reviews), settings)
         assert result.carried_forward is None
         full.assert_awaited_once()

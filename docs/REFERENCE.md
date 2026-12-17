@@ -963,7 +963,8 @@ fixed. The log, `--dry-run` and the job summary list it with the reason, and the
 limit. The other places go to the highest severity, then the highest confidence, then by file and line. It never
 holds back a reply on a resolved or outdated thread. The review body says how many findings were left out, the job
 summary lists them, and the run record counts them under `capped`. Nothing remembers them: the next run reviews the
-code afresh.
+code afresh, and the verdict of a review that left findings out is never
+[carried forward](#carrying-a-verdict-forward).
 
 ### Pre-existing findings
 
@@ -1160,7 +1161,7 @@ higher of `sev` and `was`.
 Each review body has one just above its footer:
 
 ```text
-<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> tracked=<0|1> inline=<n> overflow=<m> end=1 pre=<handles> mac=<hex> -->
+<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> tracked=<0|1> capped=<0|1> inline=<n> overflow=<m> end=1 pre=<handles> mac=<hex> -->
 ```
 
 | Key | Meaning |
@@ -1171,6 +1172,7 @@ Each review body has one just above its footer:
 | `cfg` | SHA-256 of the settings that shape a review |
 | `complete` | `1` when the review covered the whole diff and every pass finished |
 | `tracked` | `1` when the run left findings out because open issues track them. Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): the issues may be closed since |
+| `capped` | `1` when the run left new findings out past `max_findings`. Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): a full review of the same diff would post them |
 | `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0` |
 | `end` | `1` on the last body a run posted: the review itself, or its last continuation. A run that stopped part-way leaves none, so its verdict is never [carried forward](#carrying-a-verdict-forward) |
 | `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42 (past that, the gate takes them as new), and written only when there is one |
@@ -1205,9 +1207,9 @@ hold, and otherwise the diff is reviewed as usual:
   comments ([Tampering](#tampering)), which could be checked.
 - The latest review the reviewer posted with a review marker is trusted:
   written by the reviewer, edited by nobody else, its `mac` right for the key.
-- Its marker has `end=1`, `complete=1` and `tracked=0`, the same `cfg` as
-  this run, the same `patch` as the pull request's whole diff now, and, when
-  its `mb` is not `-`, the same merge base as now.
+- Its marker has `end=1`, `complete=1`, `tracked=0` and `capped=0`, the
+  same `cfg` as this run, the same `patch` as the pull request's whole diff
+  now, and, when its `mb` is not `-`, the same merge base as now.
 - No review thread the reviewer took part in (or whose author is unknown) was
   resolved, unless its last reply is the reviewer's own *resolved
   automatically* reply, GitHub names the reviewer, or nobody, as who

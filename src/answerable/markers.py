@@ -189,8 +189,9 @@ class ReviewStamp:
     :data:`UNKNOWN_VALUE` when not known.  ``complete`` says the whole diff
     was reviewed and every pass finished; ``tracked`` that the run left
     findings out because open issues track them, which holds only while
-    those issues stay open.  With ``key`` the marker is signed for ``repo``
-    and ``pr``.
+    those issues stay open; ``capped`` that it left new findings out past
+    ``max_findings``, which a later full review of the same diff posts.
+    With ``key`` the marker is signed for ``repo`` and ``pr``.
     """
 
     sha: str = UNKNOWN_VALUE
@@ -202,6 +203,7 @@ class ReviewStamp:
     pr: int = 0
     key: str = ""
     tracked: bool = False
+    capped: bool = False
 
     def line(
         self, *, inline: int, overflow: int, body_above: str, pre: Iterable[str] = (),
@@ -223,6 +225,7 @@ class ReviewStamp:
             ("cfg", fact(self.cfg)),
             ("complete", "1" if self.complete else "0"),
             ("tracked", "1" if self.tracked else "0"),
+            ("capped", "1" if self.capped else "0"),
             ("inline", str(max(0, min(inline, _MAX_COUNT)))),
             ("overflow", str(max(0, min(overflow, _MAX_COUNT)))),
         ]

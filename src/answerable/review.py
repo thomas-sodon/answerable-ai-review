@@ -4269,6 +4269,7 @@ class PRReviewer:
                 head_sha if is_commit_sha(head_sha) else None,
                 self._review_stamp(
                     pr_number, diff, head_sha, complete=complete is True, tracked=bool(filtered),
+                    capped=bool(capped),
                 ),
                 coverage=_coverage_note(coverage) + _capped_note(len(capped), self.noise.max_findings),
             )
@@ -4285,11 +4286,12 @@ class PRReviewer:
 
     def _review_stamp(
         self, pr_number: int, diff: str | None, head_sha: str | None, *, complete: bool,
-        tracked: bool = False,
+        tracked: bool = False, capped: bool = False,
     ) -> ReviewStamp:
         """What the review marker of this run's review records (:class:`ReviewStamp`).
 
-        *tracked* says open issues held findings of this run back.  Signed
+        *tracked* says open issues held findings of this run back, *capped*
+        that ``max_findings`` left new findings of this run out.  Signed
         with the ``marker_key`` setting when it is set; otherwise the
         marker is unsigned, which is said once, since a later run can then
         carry nothing forward from it.
@@ -4312,6 +4314,7 @@ class PRReviewer:
             pr=pr_number,
             key=key,
             tracked=tracked,
+            capped=capped,
         )
 
     def _config_hash(self) -> str:

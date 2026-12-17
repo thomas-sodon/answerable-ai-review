@@ -203,6 +203,13 @@ class TestReviewStamp:
             assert marker is not None
             assert marker.flag("tracked") is value
 
+    def test_it_says_whether_findings_were_left_out_past_max_findings(self) -> None:
+        for capped, value in ((False, False), (True, True)):
+            line = ReviewStamp(capped=capped).line(inline=0, overflow=0, body_above="")
+            marker = parse_marker(line, REVIEW_MARKER)
+            assert marker is not None
+            assert marker.flag("capped") is value
+
     def test_counts_are_clamped(self) -> None:
         line = ReviewStamp().line(inline=-5, overflow=10**12, body_above="")
         marker = parse_marker(line, REVIEW_MARKER)
