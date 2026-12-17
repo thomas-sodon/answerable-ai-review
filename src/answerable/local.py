@@ -11,11 +11,12 @@ Instructions, learnings and the root ``.gitattributes`` are read from the
 commit ``HEAD`` points at (:class:`GitFiles`), not from the working tree.
 
 Every ``git`` call runs without external diff drivers, text conversion, a
-pager, a file system monitor or signature checks, and fetches nothing: a
-partial clone's missing objects are not fetched from its promisor remote
-(that would run the upload-pack, ssh, credential or remote helper programs
-its configuration names) and no transport is allowed, so the call fails
-instead (:class:`MissingObjectsError`; git's messages are untranslated, so
+pager, a file system monitor, signature checks or hooks (a working-tree
+diff that writes the index back would run ``post-index-change``), and
+fetches nothing: a partial clone's missing objects are not fetched from its
+promisor remote (that would run the upload-pack, ssh, credential or remote
+helper programs its configuration names) and no transport is allowed, so
+the call fails instead (:class:`MissingObjectsError`; git's messages are untranslated, so
 that failure is told apart from an absent file in any locale).  The diffs
 also run without the filter drivers the repository's own configuration
 sets (:func:`_filter_guard`) and without looking inside submodules.  So none of
@@ -55,10 +56,12 @@ MAX_UNTRACKED_BYTES = 1024 * 1024
 MAX_SUBJECTS = 50
 GIT_TIMEOUT = 120
 
-# Options that keep git from running anything the repository configures.
+# Options that keep git from running anything the repository configures.  A
+# working-tree diff can write the index back, which runs the post-index-change
+# hook: no hooks directory, the repository's core.hooksPath or .git/hooks.
 _GIT = (
     "git", "-c", "core.quotePath=false", "-c", "core.pager=cat", "-c", "core.fsmonitor=false",
-    "-c", "log.showSignature=false",
+    "-c", "log.showSignature=false", "-c", "core.hooksPath=/dev/null",
 )
 # A submodule's dirty files and inline diff would run git inside it, with
 # its own configuration; it shows as the commit it points at.

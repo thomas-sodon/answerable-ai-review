@@ -2,8 +2,8 @@
 
 Attack cases: a repository whose configuration names an external diff
 program, a text conversion driver, a file system monitor, a filter driver,
-a signature program, a submodule's own such programs, or a partial clone's
-promisor remote (none may run), an option-like --base, and a credential readable in the repository (the run
+a signature program, a hook, a submodule's own such programs, or a partial
+clone's promisor remote (none may run), an option-like --base, and a credential readable in the repository (the run
 stops, as in the action).
 """
 
@@ -238,6 +238,26 @@ class TestDiff:
             diff = local_diff(repo, uncommitted=True)
             local_diff(repo)
         assert "+changed" in diff.text
+        assert not marker.exists()
+
+    @pytest.mark.parametrize("where", ["core.hooksPath", ".git/hooks"])
+    def test_the_repositorys_hooks_do_not_run(self, repo: Path, tmp_path: Path, where: str) -> None:
+        # A working-tree diff that finds a file whose stat data is stale but
+        # whose text is the same writes the index back, and git runs the
+        # post-index-change hook on every index write: from the directory the
+        # repository's core.hooksPath names, or from .git/hooks.
+        marker = tmp_path / "ran"
+        hooks = tmp_path / "hooks" if where == "core.hooksPath" else repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / "post-index-change"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        hook.chmod(0o755)
+        if where == "core.hooksPath":
+            _git(repo, "config", "core.hooksPath", str(hooks))
+        os.utime(repo / ".gitignore", (1577836800, 1577836800))
+        (repo / "app.py").write_text("changed\n")
+        for diff in (local_diff(repo, uncommitted=True), local_diff(repo, base="main", uncommitted=True)):
+            assert "+changed" in diff.text
         assert not marker.exists()
 
     def test_the_repositorys_filters_do_not_run(self, repo: Path, tmp_path: Path) -> None:

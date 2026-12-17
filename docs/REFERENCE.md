@@ -420,7 +420,9 @@ from the commit `HEAD` points at, with the default file names. Credentials
 readable in the repository stop the run as in the action
 ([Claude sessions](#claude-sessions)), and `context_paths` are checked the same
 way (there is no fork to refuse them for). `git` runs with no external diff
-driver, text conversion, pager, file system monitor or signature check, and it
+driver, text conversion, pager, file system monitor, signature check or hook
+(a working-tree diff that writes the index back would run the repository's
+`post-index-change` hook, from `core.hooksPath` or `.git/hooks`), and it
 fetches nothing: in a partial clone, an object the diff or a file at `HEAD`
 needs that is not there yet is not fetched from the promisor remote (which
 would run the upload-pack, ssh, credential or remote helper programs its
