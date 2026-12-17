@@ -9,8 +9,9 @@ are from the pull request.
 Model text goes only into ``message.text``, never ``message.markdown``: entities
 the cleaning wrote are decoded, credentials scrubbed, and square brackets
 escaped, so no text becomes an embedded link.  A result has a location only
-when its file is one the diff adds or changes, so no URI comes from the
-model; the URI is percent-encoded.  Rule ids are the categories
+when its file is one the diff's file headers say it adds or changes (never a
+line inside a hunk), so no URI comes from the model; the URI is
+percent-encoded.  Rule ids are the categories
 (``answerable/<category>``); a result's level is its severity's (``bug``
 error, ``suggestion`` warning, ``nit`` note).
 """
@@ -54,9 +55,30 @@ _RULE_HELP = (
 _HEAD_PATH_RE = re.compile(r"^(?:\+\+\+ b/|rename to |copy to )(.+)$")
 
 
+def _plain_path(path: str) -> bool:
+    """Whether *path* is a plain relative path: no leading ``/``, no
+    backslash, and no empty, ``.`` or ``..`` segment."""
+    return "\\" not in path and all(part not in ("", ".", "..") for part in path.split("/"))
+
+
 def head_paths(diff: str) -> set[str]:
-    """Every path *diff* adds, changes, renames to or copies to."""
-    return {m.group(1) for line in diff.splitlines() if (m := _HEAD_PATH_RE.match(line))}
+    """Every path *diff* adds, changes, renames to or copies to.
+
+    Only a file's header lines count, those between its ``diff --git`` line
+    and its first hunk: a line inside a hunk is the pull request's content,
+    and an added line ``++ b/x`` shows as ``+++ b/x``.  A hunk line never
+    starts with ``diff --git``.  Only plain relative paths count.
+    """
+    paths: set[str] = set()
+    in_header = True
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            in_header = True
+        elif line.startswith("@@"):
+            in_header = False
+        elif in_header and (m := _HEAD_PATH_RE.match(line)) and _plain_path(m.group(1)):
+            paths.add(m.group(1))
+    return paths
 
 
 def message_text(*parts: object) -> str:

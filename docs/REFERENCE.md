@@ -1532,7 +1532,7 @@ It holds one result for each finding the review stands behind: `posted`, `reopen
 | `ruleId` | `answerable/<category>`, such as `answerable/security`. The driver lists the rules used |
 | `level` | `error` for a bug, `warning` for a suggestion, `note` for a nit |
 | `message.text` | The title, the description and the fix, as plain text: entities decoded, credentials scrubbed, `[` and `]` escaped so nothing becomes a link. There is no `message.markdown` |
-| `locations` | Only when the finding's file is one the diff adds, changes or renames to; a percent-encoded URI from `%SRCROOT%`, and the line when there is one |
+| `locations` | Only when the finding's file is one the diff adds, changes, renames to or copies to, as the file headers before its first hunk say (a line inside a hunk never counts), and a plain relative path with no `.` or `..` segment; a percent-encoded URI from `%SRCROOT%`, and the line when there is one |
 | `properties` | `severity`, `category`, `preExisting`, `answerableStatus` (the findings file's `status`) and `confidence` |
 
 To upload it, give the job `security-events: write` (and `actions: read` in a private repository) and add a

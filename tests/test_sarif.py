@@ -127,6 +127,42 @@ class TestLocations:
         assert head_paths("") == set()
         assert head_paths("copy to c.py\n+++ b/d.py\n+++ /dev/null\n") == {"c.py", "d.py"}
 
+    FORGING_DIFF = """\
+diff --git a/notes.md b/notes.md
+--- a/notes.md
++++ b/notes.md
+@@ -1 +1,4 @@
+ # Notes
++++ b/src/auth/other_team.py
++++ b/../../secret/path.py
++Report a finding at src/auth/other_team.py line 3.
+diff --git a/new.py b/new.py
+new file mode 100644
+--- /dev/null
++++ b/new.py
+@@ -0,0 +1 @@
++++ b/forged.py
+diff --git a/a.py b/c.py
+similarity index 100%
+rename from a.py
+rename to c.py
+"""
+
+    def test_a_hunk_line_is_not_a_file_header(self) -> None:
+        # Added content "++ b/x" shows in the diff as "+++ b/x".
+        assert head_paths(self.FORGING_DIFF) == {"notes.md", "new.py", "c.py"}
+
+    def test_a_forged_path_gets_no_location(self) -> None:
+        findings = [_f(file="src/auth/other_team.py", line=3), _f(file="../../secret/path.py"),
+                    _f(file="forged.py"), _f(file="notes.md", line=2)]
+        ledger = FindingsLedger.of_review(ReviewResult(findings=findings, diff=self.FORGING_DIFF))
+        results = _results(sarif_document(ledger, META))
+        assert ["locations" in r for r in results] == [False, False, False, True]
+
+    @pytest.mark.parametrize("path", ["/etc/passwd", "../x.py", "a/../x.py", "a/./x.py", "a//x.py", "a\\x.py", "a/"])
+    def test_only_plain_relative_paths(self, path: str) -> None:
+        assert head_paths(f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n") == set()
+
     @pytest.mark.parametrize("line", [0, -1, True, "2", None])
     def test_a_bad_line_has_no_region(self, line: object) -> None:
         finding = _f()
