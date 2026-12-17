@@ -169,7 +169,7 @@ class TestThreadDisputesFinding:
     def test_dispute_marker_on_last_reply(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=["Could not prove this defect with a failing test."],
         )
         assert PRReviewer._thread_disputes_finding(thread) is True
@@ -177,7 +177,7 @@ class TestThreadDisputesFinding:
     def test_legacy_bug_wording_still_recognized(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=["Could not prove this bug with a failing test."],
         )
         assert PRReviewer._thread_disputes_finding(thread) is True
@@ -185,7 +185,7 @@ class TestThreadDisputesFinding:
     def test_no_replies(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug", reply_bodies=[],
+            body="bug", reply_bodies=[],
         )
         assert PRReviewer._thread_disputes_finding(thread) is False
 
@@ -193,7 +193,7 @@ class TestThreadDisputesFinding:
         """Only the last reply counts — a later reply (e.g. claim retry) cancels it."""
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=[
                 "Could not prove this defect",
                 "\u23f3 Working on a fix...",
@@ -313,8 +313,6 @@ class TestHandleDisagreements:
         thread = ReviewThread(
             thread_id="PRRT_1", comment_id=100, path="app/review.py",
             body="\U0001f4a1 **Unused import detected**\nos is unused",
-            all_bodies="\U0001f4a1 **Unused import detected**\nos is unused\n"
-                       "Could not prove this defect.",
             reply_bodies=["Could not prove this defect."],
             is_resolved=False, is_outdated=False,
         )
@@ -326,7 +324,6 @@ class TestHandleDisagreements:
 
         assert escalated == [finding]
         assert remaining == []
-        assert "Tracked in #99" not in thread.all_bodies
         assert all("Tracked in #99" not in b for b in thread.reply_bodies)
 
     def test_escalates_disputed_finding_reuses_existing_issue(self) -> None:
@@ -373,8 +370,8 @@ class TestHandleDisagreements:
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
                 reply_bodies=[
-                    "Could not prove this defect.",
                     "Tracked in #42",
+                    "Could not prove this defect.",
                 ],
             ),
         ]
@@ -388,6 +385,19 @@ class TestHandleDisagreements:
         assert escalated == []
         host.create_issue.assert_not_called()
         host.reply_to_review_comment.assert_not_called()
+
+    def test_escalates_disputed_thread_that_only_mentions_an_issue(self) -> None:
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Same shape as #42.", "Could not prove this defect."]),
+        ]
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = _reviewer(host)._handle_disagreements(10, [finding])
+
+        assert (remaining, escalated) == ([], [finding])
 
     def test_skips_resolved_disputed_thread(self) -> None:
         """Resolved threads must not be escalated even when they end with a
@@ -537,10 +547,7 @@ class TestHandleDisagreements:
         self,
     ) -> None:
         """A single thread containing two bold-titled blocks must not be
-        escalated twice: after the first escalation the helper mirrors its
-        ``Tracked in #N`` reply into ``thread.reply_bodies`` /
-        ``thread.all_bodies`` so the second finding short-circuits via
-        ``_thread_has_issue_link``."""
+        escalated twice: a thread matches one finding at most."""
         root_body = (
             "\U0001f4a1 **Title A**\n\nDetails for A.\n\n"
             "\U0001f4a1 **Title B**\n\nDetails for B."

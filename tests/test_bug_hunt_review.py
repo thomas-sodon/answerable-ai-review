@@ -38,7 +38,6 @@ class TestParseReviewThreadsNullBody:
         threads = PRReviewer._parse_review_threads(raw_nodes)
         assert len(threads) == 1
         assert threads[0].body == ""
-        assert threads[0].all_bodies == ""
 
     def test_null_body_in_second_comment(self) -> None:
         """A thread where only the second comment has body=None."""
@@ -64,8 +63,7 @@ class TestParseReviewThreadsNullBody:
         ]
         threads = PRReviewer._parse_review_threads(raw_nodes)
         assert len(threads) == 1
-        # all_bodies should join without crashing
-        assert "first comment" in threads[0].all_bodies
+        assert threads[0].reply_bodies == [""]
 
 
 class TestMatchFindingToThreadNoneBody:
@@ -87,19 +85,19 @@ class TestMatchFindingToThreadNoneBody:
         thread = ReviewThread(
             thread_id="T1", comment_id=100, path="foo.py",
             body=None,  # type: ignore[arg-type]
-            all_bodies="", is_resolved=False,
+            is_resolved=False,
         )
         # Should not raise AttributeError
         assert PRReviewer._match_findings_to_threads([finding], [thread]) == {}
 
 
 class TestThreadHasIssueLinkNullBodies:
-    """Bug: _thread_has_issue_link crashes when all_bodies is None."""
+    """Bug: _thread_has_issue_link crashes when the root body is None."""
 
-    def test_none_all_bodies_does_not_crash(self) -> None:
+    def test_none_body_does_not_crash(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=100, path="foo.py",
-            body="", all_bodies=None,  # type: ignore[arg-type]
+            body=None,  # type: ignore[arg-type]
             is_resolved=True,
         )
         # Should not raise TypeError from re.search on None

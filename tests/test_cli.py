@@ -640,7 +640,6 @@ class TestRequireCommentReplies:
             comment_id=1,
             path="a.py",
             body=body,
-            all_bodies=body,
             reply_bodies=[],
         )
 

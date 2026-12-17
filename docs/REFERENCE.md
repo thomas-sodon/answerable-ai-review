@@ -174,7 +174,8 @@ different severity, folded into a broader comment, or already resolved.
 
 - Duplicates are not posted. They are logged with the existing item they
   repeat, and `--dry-run` prints them under *Already raised on the PR*.
-- **A bug that repeats a resolved thread** (any author, no issue link) is not
+- **A bug that repeats a resolved thread** (any author, no
+  [issue link](#issue-links)) is not
   dropped: the finding was verified against the current code, so that
   thread's defect was never fixed. At posting time the thread is re-checked —
   still there, still resolved, still no issue link, and no open issue tracking
@@ -212,8 +213,8 @@ candidate thread's path, line, outdated state, root comment and replies. It
 reads the code at the PR's head with the same read-only tools and answers one
 verdict per thread: `fixed`, `present` or `unsure`.
 
-A thread is a candidate when it is unresolved, has no issue link, and is the
-reviewer's to close:
+A thread is a candidate when it is unresolved, has no
+[issue link](#issue-links), and is the reviewer's to close:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title), open or outdated, with or without replies; or
@@ -542,7 +543,8 @@ Before posting, the reviewer filters findings against the PR's current state:
   thread holds back one finding per run, the nearest, and threads that aren't
   outdated go first: a title reported at two places is two findings. A resolved
   thread holds a finding back too, except for a
-  bug-severity finding whose thread was resolved without an issue link while
+  bug-severity finding whose thread was resolved without an
+  [issue link](#issue-links) while
   the problem is still there: the reviewer replies on it that the defect
   persists and unresolves the thread, or, if the thread is outdated or can't be
   unresolved, posts the bug as a new comment. The same happens to anyone's
@@ -565,3 +567,18 @@ handling in load_config" and "Missing error handling in parse_config" are not. A
 finding worded any other way is left to the
 [dedupe session](#dedupe-against-existing-feedback), and is posted if that isn't
 sure: a repeated comment costs less than a hidden bug.
+
+### Issue links
+
+A thread has an issue link when a comment on it has a line that opens with
+`Tracked in #12`. The reviewer then leaves the thread to that issue: it doesn't
+resolve it, reopen it or open another issue.
+
+`Tracked by`, `Tracked as` and `Tracked:` work too, and the issue can also be
+`owner/repo#12` or a GitHub issue URL. The line may have a list marker or emphasis,
+and an explanation after it. Put it in a paragraph of its own, or after a line that
+ends a sentence.
+
+Nothing else counts: not `fixed by #12`, `see #12` or `opened #12`, not the words
+further on in a line ("the other callers are tracked in #12"), not a question or a
+quote, and not an issue named in the reviewer's own finding.
