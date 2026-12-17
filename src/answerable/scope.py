@@ -32,7 +32,7 @@ EXCLUDE_REASONS: tuple[str, ...] = (
 )
 # Why a file could not be reviewed: the run's limits, GitHub, or (``--local``) git.
 OMIT_REASONS: tuple[str, ...] = (
-    "size", "max-files", "no-patch", "file-name", "api-limit", "no-diff",
+    "size", "max-files", "no-patch", "file-name", "api-limit", "no-diff", "filter",
 )
 
 # How each reason reads in a review body, the job summary and the log.
@@ -49,6 +49,7 @@ REASON_TEXT: dict[str, str] = {
     "file-name": "unusable file names",
     "api-limit": "past the files GitHub lists",
     "no-diff": "no diff from git",
+    "filter": "under a filter the repository's git configuration sets",
 }
 
 # File names listed in a review body's coverage lines.

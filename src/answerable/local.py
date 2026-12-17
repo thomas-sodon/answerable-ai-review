@@ -21,6 +21,12 @@ filter drivers the repository's own configuration sets
 these lets the repository's configuration make git run another program.
 Filters from the user's global and system configuration, such as Git LFS,
 still run.
+
+With a filter off, git would read a file from the working tree as it is:
+for git-crypt or transcrypt, the decrypted text the filter keeps out of
+the repository.  So a working-tree diff leaves out every file whose
+``filter`` attribute names a driver the guard turned off, as not reviewed
+(``"filter"``), and sends none of its text.
 """
 
 from __future__ import annotations
@@ -88,10 +94,13 @@ class LocalFileContentError(LocalError):
 
 def _git(
     args: Sequence[str], cwd: Path, *, ok: tuple[int, ...] = (0,), config: Sequence[str] = (),
+    stdin: str | None = None, errors: str = "replace",
 ) -> str:
-    """Run git with *args* in *cwd* and return its output (UTF-8, errors replaced).
+    """Run git with *args* in *cwd* and return its output (UTF-8, decoded
+    with *errors*: ``"surrogateescape"`` keeps a path git gives back exact).
 
-    *config* is more ``-c`` options, such as :func:`_filter_guard`'s.
+    *config* is more ``-c`` options, such as :func:`_filter_guard`'s; *stdin*
+    is git's input.
     """
     env = {
         name: value for name, value in os.environ.items() if name != "GIT_EXTERNAL_DIFF"
@@ -106,6 +115,7 @@ def _git(
         proc = subprocess.run(
             [*_GIT, *config, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
             env=env, check=False,
+            input=None if stdin is None else stdin.encode("utf-8", "surrogateescape"),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LocalError(f"git could not run ({type(exc).__name__})") from exc
@@ -118,7 +128,7 @@ def _git(
             )
         detail = stderr.strip().splitlines()
         raise LocalError(f"git {args[0]} failed: {detail[-1] if detail else proc.returncode}")
-    return proc.stdout.decode("utf-8", "replace")
+    return proc.stdout.decode("utf-8", errors)
 
 
 def repo_root(cwd: Path) -> Path:
@@ -129,14 +139,24 @@ def repo_root(cwd: Path) -> Path:
     return Path(top)
 
 
-def _filter_guard(root: Path) -> tuple[str, ...]:
+@dataclass(frozen=True)
+class _FilterGuard:
+    """:func:`_filter_guard`'s ``-c`` options, and the drivers they turn off."""
+
+    options: tuple[str, ...] = ()
+    drivers: frozenset[str] = frozenset()
+
+
+def _filter_guard(root: Path) -> _FilterGuard:
     """``-c`` options that turn off every filter driver the repository's own
     configuration sets (``.git/config``, the files it includes, the
     worktree's file), so a diff of the working tree runs none of them.
 
     A driver named in the user's global or system configuration only is
     left alone.  A driver whose name ``-c`` cannot carry (it holds ``=``)
-    raises :class:`LocalError`.
+    raises :class:`LocalError`.  ``required`` is turned off too, so the
+    other files' diff still runs; :func:`_filtered` names the files under
+    the drivers turned off, which the working-tree diffs leave out.
     """
     out = _git(
         ["config", "--show-scope", "--includes", "--null", "--name-only", "--get-regexp", r"^filter\."],
@@ -154,7 +174,55 @@ def _filter_guard(root: Path) -> tuple[str, ...]:
             raise LocalError("the repository's git configuration sets a filter git cannot be told to skip")
         for variable, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
             options += ["-c", f"filter.{name}.{variable}={value}"]
-    return tuple(options)
+    return _FilterGuard(tuple(options), frozenset(names))
+
+
+def _filtered(root: Path, paths: Sequence[str], guard: _FilterGuard) -> set[str]:
+    """Those of *paths* whose ``filter`` attribute names a driver *guard*
+    turned off (``git check-attr``, which runs no program).
+
+    A driver named ``set``, ``unset`` or ``unspecified`` reads like a
+    boolean attribute, so the paths that have that one are left out too.
+    The paths come back as given, bytes that are not UTF-8 included.
+    """
+    if not guard.drivers or not paths:
+        return set()
+    out = _git(
+        ["check-attr", "-z", "--stdin", "filter"], root, stdin="".join(f"{path}\0" for path in paths),
+        errors="surrogateescape",
+    )
+    fields = out.split("\0")
+    return {
+        path for path, value in zip(fields[0::3], fields[2::3], strict=False) if value in guard.drivers
+    }
+
+
+def _worktree_diff(root: Path, tree: str, guard: _FilterGuard) -> tuple[str, list[tuple[str, str]]]:
+    """The diff of the working tree against *tree*, with the untracked
+    files (:func:`_untracked`), and the files left out: ``(path,
+    "filter")`` for a changed file under a filter *guard* turned off
+    (:func:`_filtered`), then :func:`_untracked`'s."""
+    held: list[str] = []
+    if guard.drivers:
+        # The names stay exact (a name that is not UTF-8 too), so the
+        # pathspecs below leave out the very files.
+        changed = _git(
+            ["diff", *_DIFF_OPTIONS, "--no-renames", "--name-only", "-z", tree, "--"], root,
+            config=guard.options, errors="surrogateescape",
+        ).split("\0")
+        held = sorted(_filtered(root, [path for path in changed if path], guard))
+    shown = [path.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for path in held]
+    for path in shown:
+        logger.warning(
+            "%s is under a filter driver the repository's git configuration sets, which a "
+            "local review does not run; not reviewed", path,
+        )
+    text = _git(
+        ["diff", *_DIFF_OPTIONS, tree, "--", *(f":(top,literal,exclude){path}" for path in held)],
+        root, config=guard.options,
+    )
+    untracked, omitted = _untracked(root, guard)
+    return text + untracked, [(path, "filter") for path in shown] + omitted
 
 
 def _commit(root: Path, ref: str) -> str | None:
@@ -176,7 +244,7 @@ def _commit(root: Path, ref: str) -> str | None:
 class LocalDiff:
     """A local diff: its text, what it compares (for the log and the JSON
     output), the commit ``HEAD`` points at, the commit subjects since the
-    merge base, and the untracked files it could not hold."""
+    merge base, and the files it could not hold."""
 
     text: str
     base: str
@@ -184,7 +252,9 @@ class LocalDiff:
     head: str
     uncommitted: bool
     subjects: tuple[str, ...] = ()
-    # Untracked files left out of ``text``: ``(path, "size" | "max-files" | "no-diff")``.
+    # Files left out of ``text``: ``(path, "filter")`` for a file under a
+    # filter driver the repository configures, and untracked files
+    # ``(path, "filter" | "size" | "max-files" | "no-diff")``.
     omitted: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -215,14 +285,17 @@ def _merge_base(root: Path, base: str | None) -> tuple[str, str]:
     )
 
 
-def _untracked(root: Path, guard: Sequence[str] = ()) -> tuple[str, list[tuple[str, str]]]:
+def _untracked(
+    root: Path, guard: _FilterGuard = _FilterGuard(),
+) -> tuple[str, list[tuple[str, str]]]:
     """Diffs that add each untracked, not ignored file (at most
     :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`),
-    and the files left out: ``(path, "size")`` for one too large,
-    ``(path, "max-files")`` for those past the first files, and
+    and the files left out: ``(path, "filter")`` for one under a filter
+    *guard* turned off (:func:`_filtered`), ``(path, "size")`` for one too
+    large, ``(path, "max-files")`` for those past the first files, and
     ``(path, "no-diff")`` for one git gives no diff of: a directory (a
     nested repository, a symlink to a directory) or a file that cannot be
-    read.  *guard* is :func:`_filter_guard`'s options."""
+    read."""
     names = sorted(
         n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n
     )
@@ -232,8 +305,16 @@ def _untracked(root: Path, guard: Sequence[str] = ()) -> tuple[str, list[tuple[s
         )
     omitted: list[tuple[str, str]] = []
     parts: list[str] = []
+    held = _filtered(root, names[:MAX_UNTRACKED_FILES], guard)
     for name in names[:MAX_UNTRACKED_FILES]:
         path = root / name
+        if name in held:
+            logger.warning(
+                "Untracked file %s is under a filter driver the repository's git configuration "
+                "sets, which a local review does not run; not reviewed", name,
+            )
+            omitted.append((name, "filter"))
+            continue
         try:
             # git diffs no directory against /dev/null: it would diff a file
             # named "null" inside it, if there is one, or nothing.
@@ -247,7 +328,7 @@ def _untracked(root: Path, guard: Sequence[str] = ()) -> tuple[str, list[tuple[s
                 # git exits 1 both for a diff and when it cannot read the file.
                 diff = _git(
                     ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
-                    ok=(0, 1), config=guard,
+                    ok=(0, 1), config=guard.options,
                 )
         except OSError:
             diff = ""
@@ -271,20 +352,17 @@ def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False
     omitted: list[tuple[str, str]] = []
     guard = _filter_guard(root)
     if uncommitted and base is None:
-        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root, config=guard)
-        untracked, omitted = _untracked(root, guard)
-        text += untracked
+        text, omitted = _worktree_diff(root, "HEAD", guard)
         return LocalDiff(
             text=text, base="HEAD", merge_base=None, head=head, uncommitted=True,
             omitted=tuple(omitted),
         )
     name, merge_base = _merge_base(root, base)
     if uncommitted:
-        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root, config=guard)
-        untracked, omitted = _untracked(root, guard)
-        text += untracked
+        text, omitted = _worktree_diff(root, merge_base, guard)
     else:
-        text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root, config=guard)
+        # Two commits' blobs: git reads no file through a filter.
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root, config=guard.options)
     subjects = _git(
         ["log", f"--max-count={MAX_SUBJECTS}", "--format=%s", f"{merge_base}..{head}", "--"], root,
     ).splitlines()

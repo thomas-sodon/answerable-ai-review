@@ -1181,6 +1181,11 @@ def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
         message += " GitHub gave no diff for some files, so they were not reviewed."
     if "no-diff" in reasons:
         message += " git gave no diff for some untracked files, so they were not reviewed."
+    if "filter" in reasons:
+        message += (
+            " Some files are under a filter driver the repository's git configuration sets, "
+            "which a local review does not run, so they were not reviewed."
+        )
     log.warning("%s", message)
     report.annotate("warning", "coverage", message)
 

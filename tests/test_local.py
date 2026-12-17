@@ -191,7 +191,8 @@ class TestDiff:
     def test_the_repositorys_filters_do_not_run(self, repo: Path, tmp_path: Path) -> None:
         # .git/config, a file it includes and the worktree's file set filter
         # drivers that .gitattributes maps files to; none may run, for tracked
-        # changes or untracked files.
+        # changes or untracked files, and the files under them are not
+        # reviewed (git would read them as they are, unfiltered).
         marker = tmp_path / "ran"
         script = tmp_path / "filter.sh"
         script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
@@ -210,11 +211,68 @@ class TestDiff:
         _git(repo, "config", "extensions.worktreeConfig", "true")
         _git(repo, "config", "--worktree", "filter.wt.clean", str(script))
         (repo / "app.py").write_text("changed\n")
-        for name in ("new.py", "new.txt", "new.md", "new.cfg"):
+        (repo / "notes.rst").write_text("unfiltered\n")
+        filtered = ("app.py", "new.py", "new.txt", "new.md", "new.cfg")
+        for name in filtered[1:]:
             (repo / name).write_text(f"{name}\n")
-        texts = [local_diff(repo, uncommitted=True).text, local_diff(repo, base="main", uncommitted=True).text]
-        assert all("+changed" in t and "+new.txt" in t and "+new.cfg" in t for t in texts)
+        for diff in (local_diff(repo, uncommitted=True), local_diff(repo, base="main", uncommitted=True)):
+            assert "+unfiltered" in diff.text
+            assert not any(f"b/{name}" in diff.text for name in filtered)
+            assert sorted(path for path, why in diff.omitted if why == "filter") == sorted(filtered)
         assert not marker.exists()
+
+    @pytest.mark.parametrize("base", [None, "main"])
+    def test_a_file_under_the_repositorys_filter_is_not_reviewed(
+        self, repo: Path, tmp_path: Path, base: str | None,
+    ) -> None:
+        # git-crypt and transcrypt keep a file's text out of the repository
+        # with a required clean filter in .git/config. With the filter off, git
+        # would read the decrypted file as it is: a new protected file, or one
+        # changed after it was staged, would reach the review in plain text.
+        marker = tmp_path / "ran"
+        script = tmp_path / "encrypt.sh"
+        script.write_text(f"#!/bin/sh\ntouch {marker}\nprintf '\\000GITCRYPT\\000'\nbase64\n")
+        script.chmod(0o755)
+        _git(repo, "config", "filter.git-crypt.clean", str(script))
+        _git(repo, "config", "filter.git-crypt.required", "true")
+        (repo / ".gitattributes").write_text("secrets/** filter=git-crypt diff=git-crypt\n")
+        (repo / "secrets").mkdir()
+        (repo / "secrets" / "old.env").write_text("OLD=tracked-secret\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "secrets")
+        (repo / "secrets" / "old.env").write_text("OLD=tracked-secret-changed\n")
+        (repo / "secrets" / "db.env").write_text("DB_PASSWORD=staged-secret\n")
+        _git(repo, "add", "secrets/db.env")
+        (repo / "secrets" / "db.env").write_text("DB_PASSWORD=staged-then-changed-secret\n")
+        (repo / "secrets" / "prod.env").write_text("API_KEY=untracked-secret\n")
+        (repo / "app.py").write_text("changed\n")
+        marker.unlink()
+        diff = local_diff(repo, base=base, uncommitted=True)
+        assert "+changed" in diff.text
+        assert not any(word in diff.text for word in ("OLD=", "DB_PASSWORD", "API_KEY", "b/secrets/"))
+        assert dict(diff.omitted) == {
+            "secrets/old.env": "filter", "secrets/db.env": "filter", "secrets/prod.env": "filter",
+        }
+        assert not diff.coverage.complete
+        assert not marker.exists()
+
+    def test_a_file_under_the_repositorys_filter_with_a_name_that_is_not_utf8(self, repo: Path) -> None:
+        # The file is left out by its exact name, not by a name decoded for show.
+        (repo / ".gitattributes").write_text("secrets/** filter=git-crypt\n")
+        name = os.fsdecode(b"secrets/\xff.env")
+        try:
+            (repo / "secrets").mkdir()
+            (repo / name).write_text("API_KEY=old\n")
+        except (OSError, UnicodeEncodeError):
+            pytest.skip("the file system takes no such name")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "secret")
+        _git(repo, "config", "filter.git-crypt.clean", "false")
+        _git(repo, "config", "filter.git-crypt.required", "true")
+        (repo / name).write_text("API_KEY=changed-secret\n")
+        diff = local_diff(repo, base="main", uncommitted=True)
+        assert "changed-secret" not in diff.text
+        assert diff.omitted == (("secrets/\ufffd.env", "filter"),)
 
     def test_the_users_own_filters_still_run(self, repo: Path, tmp_path: Path) -> None:
         marker = tmp_path / "ran"
@@ -486,6 +544,23 @@ class TestCli:
         assert listed.omitted == [("vendored/", "no-diff")]
         assert record is not None and record["not_reviewed"] == {"no-diff": 1}
         assert "no diff from git: 1" in caplog.text
+        code, out, _, _ = _main(repo, "--uncommitted", "--json", "--fail-on-incomplete")
+        assert code == 1 and json.loads(out)["result"] == "failed-incomplete"
+
+    def test_a_file_under_the_repositorys_filter_makes_the_review_incomplete(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _git(repo, "config", "filter.git-crypt.clean", "false")
+        _git(repo, "config", "filter.git-crypt.required", "true")
+        (repo / ".gitattributes").write_text("*.env filter=git-crypt\n")
+        (repo / "prod.env").write_text("API_KEY=untracked-secret\n")
+        code, out, reviewer_class, record = _main(repo, "--uncommitted", "--json")
+        assert code == 0 and json.loads(out)["complete"] is False
+        call = reviewer_class.return_value.review_local.await_args
+        assert "untracked-secret" not in call.args[0]
+        assert call.kwargs["listed"].omitted == [("prod.env", "filter")]
+        assert record is not None and record["not_reviewed"] == {"filter": 1}
+        assert "under a filter the repository's git configuration sets: 1" in caplog.text
         code, out, _, _ = _main(repo, "--uncommitted", "--json", "--fail-on-incomplete")
         assert code == 1 and json.loads(out)["result"] == "failed-incomplete"
 
