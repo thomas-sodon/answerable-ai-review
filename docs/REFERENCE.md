@@ -8,6 +8,8 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [CLI usage](#cli-usage)
 - [Exit codes](#exit-codes)
 - [Run record](#run-record)
+- [Action outputs](#action-outputs)
+- [Job summary](#job-summary)
 - [Configuration](#configuration)
 - [GitHub Action inputs](#github-action-inputs)
 - [De-duplication rules](#de-duplication-rules)
@@ -16,13 +18,16 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 
 | Variable | Needed for |
 |---|---|
-| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--require-comment-replies`) |
+| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`) |
 | `GH_TOKEN` / `GITHUB_TOKEN` (or a `gh auth login` session) | reading the PR, posting reviews, opening escalation issues |
 
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
 unresolve them (GitHub refuses those mutations as FORBIDDEN, "Resource not accessible by integration", without it,
 even with `pull-requests: write`), and `issues: write` for the disputed-finding escalation. A refused resolve leaves
 the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated.
+
+Reading the settings file from the default branch (the action's default, see [Configuration](#configuration)) needs
+`contents: read`, in every mode. Without it the run stops with exit 1 and says so.
 
 ## Claude sessions
 
@@ -92,29 +97,36 @@ answerable --repo owner/repo --pr 42                     # review and post
 answerable --repo owner/repo --pr 42 --dry-run           # print findings, post nothing
 answerable --repo owner/repo --pr 42 --max-diff-chars 100000 --max-files 75
 answerable --repo owner/repo --pr 42 --max-shards 3              # review a large diff in up to 3 parts
-answerable --repo owner/repo --pr 42 --require-comment-replies   # reply-coverage audit only
-answerable --repo owner/repo --pr 42 --skip-verification         # post findings unverified
-answerable --repo owner/repo --pr 42 --skip-dedupe               # don't drop findings already raised on the PR
-answerable --repo owner/repo --pr 42 --skip-resolve-fixed        # don't resolve threads whose defect is fixed
+answerable --repo owner/repo --pr 42 --mode replies              # reply-coverage audit only
+answerable --repo owner/repo --pr 42 --no-verify-findings        # post findings unverified
+answerable --repo owner/repo --pr 42 --no-dedupe-findings        # don't drop findings already raised on the PR
+answerable --repo owner/repo --pr 42 --no-resolve-fixed-threads  # don't resolve threads whose defect is fixed
+answerable --repo owner/repo --pr 42 --config-source default-branch  # read answerable.toml from the default branch
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--repo` | (required) | GitHub repository, `owner/repo` |
 | `--pr` | (required) | Pull request number |
-| `--max-diff-chars` | `80000` | Diff characters sent to the model before truncation |
-| `--max-files` | `50` | Files included from the diff |
-| `--max-shards` | `1` | Review a diff too large for one review in up to this many parts instead of truncating it (`1` = off; see [Diff sharding](#diff-sharding)) |
-| `--gh-timeout` | `30` | Timeout in seconds for each `gh` call |
+| `--mode` | `review` | `review` reviews the diff and posts findings. `replies` skips the review and audits reply coverage. When `--mode` is given, `require_comment_replies` from the settings file and the environment is ignored |
 | `--dry-run` | off | Print the summary and findings to stdout instead of posting |
-| `--require-comment-replies` | off | Check-only mode: skip the review, audit reply coverage |
-| `--skip-verification` | off | Skip the adversarial verification pass and post the reviewer's findings as-is |
-| `--skip-dedupe` | off | Skip the session that drops findings repeating feedback already on the PR |
-| `--skip-resolve-fixed` | off | Skip the session that [resolves threads whose defect is fixed](#resolve-fixed-threads) |
+| `--max-diff-chars N` | `80000` | Diff characters sent to the model before truncation |
+| `--max-files N` | `50` | Files included from the diff |
+| `--max-shards N` | `1` | Review a diff too large for one review in up to this many parts instead of truncating it (`1` = off; see [Diff sharding](#diff-sharding)) |
+| `--gh-timeout N` | `30` | Timeout in seconds for each `gh` call |
+| `--require-comment-replies`, `--no-require-comment-replies` | off | The same as `--mode replies` and `--mode review`. Each conflicts with the other `--mode` |
+| `--verify-findings`, `--no-verify-findings` | on | `--no-verify-findings` skips the [adversarial verification](#adversarial-verification) pass and posts the reviewer's findings as they are. `--skip-verification` is the same |
+| `--dedupe-findings`, `--no-dedupe-findings` | on | `--no-dedupe-findings` skips the session that drops findings repeating feedback already on the PR. `--skip-dedupe` is the same |
+| `--resolve-fixed-threads`, `--no-resolve-fixed-threads` | on | `--no-resolve-fixed-threads` skips the session that [resolves threads whose defect is fixed](#resolve-fixed-threads). `--skip-resolve-fixed` is the same |
+| `--config-source` | `local` | Where the settings file comes from: `local` or `default-branch`. See [Configuration](#configuration) |
+| `--config-path PATH` | `answerable.toml` | Path of the settings file on the default branch, relative to the repository root |
+| `--job-summary`, `--no-job-summary` | on | Write a [job summary](#job-summary) when `$GITHUB_STEP_SUMMARY` is set |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
-`--require-comment-replies` takes precedence: when it is set, `--dry-run` has
-no effect and no diff review is run.
+A flag wins over the environment and the settings file, which win over the defaults in this table. See
+[Configuration](#configuration).
+
+In `replies` mode `--dry-run` has no effect and no diff review is run.
 
 ## Adversarial verification
 
@@ -273,7 +285,10 @@ single session, so the option costs nothing on small PRs.
 |---|---|---|
 | Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log) |
 | `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
-| `--require-comment-replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed) |
+| `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed) |
+
+In every mode, a settings file that can't be read from the default branch also exits `1` (see
+[Configuration](#configuration)).
 
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 
@@ -392,10 +407,16 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
+| `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode) or `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) |
 | `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, or the class name of the error that ended the run, such as `GitHubError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
+| `posted` | Findings newly posted or reopened; `0` in a dry run and in `replies` mode; `null` if the run failed first |
+| `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered; `null` if the run failed first |
+| `unanswered` | Unanswered findings in `replies` mode; `null` in the other modes |
+| `omitted_files`, `skipped_reason` | Not measured yet; always `null` |
+| `config_source` | Where the settings file came from: `default-branch`, `local`, or `none` (no file, or it did not parse) |
 | `duration_seconds` | Wall-clock time |
 | `estimated_cost_usd` | Sum of the costs the SDK reported; `null` if none did |
 
@@ -403,46 +424,130 @@ It holds no code, prompts, finding text, error messages or credentials. If it
 can't be written, the run logs a warning and its result doesn't change. A run
 that is killed, for example by a cancelled job, may leave none.
 
+## Action outputs
+
+The action sets these step outputs. Give its step an `id` to read them. Each value is one line, and a value that
+wasn't measured is empty.
+
+| Output | Meaning |
+|---|---|
+| `outcome` | `passed` (the step exited 0) or `failed` |
+| `result` | The run record's `result` |
+| `findings-count` | The run record's `findings` |
+| `posted-count` | The run record's `posted` |
+| `blocking-count` | The run record's `blocking` |
+| `unanswered-count` | The run record's `unanswered` |
+| `cost-usd` | Estimated cost of the Claude sessions in US dollars, with four decimals |
+| `run-record-path` | Path of the run record |
+| `omitted-files-count`, `reviewed-sha`, `skipped-reason` | Not measured yet; always empty |
+
+The step fails when the check fails, so read the outputs in a step with `if: always()`. Pass them through `env`
+rather than writing `${{ }}` inside `run`:
+
+```yaml
+      - id: review
+        uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+      - if: always()
+        env:
+          RESULT: ${{ steps.review.outputs.result }}
+          BLOCKING: ${{ steps.review.outputs.blocking-count }}
+        run: echo "Answerable: $RESULT, $BLOCKING blocking"
+```
+
+## Job summary
+
+When `$GITHUB_STEP_SUMMARY` is set, as it is in GitHub Actions, each run adds a short Markdown summary to the job's
+summary page. It shows the result, a table of counts, the findings posted (or that would be, in a dry run) or left
+unanswered, notes for the warnings and errors the run annotated, and where the settings file came from. Text from the
+pull request or the model, such as a finding's title or file, appears only as inline code, so it can't add links or
+formatting. Each list stops at 50 items, and the summary is shortened to fit GitHub's size limit.
+
+To turn it off, set the action input `job-summary: false`, pass `--no-job-summary`, set `job_summary = false` in the
+settings file or set `ANSWERABLE_JOB_SUMMARY=false`.
+
 ## Configuration
 
-Command-line options always win. Defaults for `max_diff_chars`, `max_files`,
-`max_shards`, `gh_timeout`, `require_comment_replies`, `verify_findings` and `dedupe_findings` can also come from a config file
-and/or environment variables.
+Each setting takes its value from the first of these that has one:
 
-**Config file.** The first of these files that exists and has a non-empty
-`[review]` section is used:
+1. a command-line flag (or, in the action, an input);
+2. an environment variable, `ANSWERABLE_` and the setting's name in capitals, such as `ANSWERABLE_MAX_FILES`;
+3. the `[review]` section of the settings file;
+4. the built-in default.
 
-1. the path in `ANSWERABLE_CONFIG`;
-2. `./answerable.toml`, unless `ANSWERABLE_IGNORE_REPO_CONFIG` is `1`.
+| Setting | Type | Default | Flag | Action input |
+|---|---|---|---|---|
+| `max_diff_chars` | integer | `80000` | `--max-diff-chars` | `max-diff-chars` |
+| `max_files` | integer | `50` | `--max-files` | `max-files` |
+| `max_shards` | integer | `1` | `--max-shards` | `max-shards` |
+| `gh_timeout` | integer | `30` | `--gh-timeout` | `gh-timeout` |
+| `require_comment_replies` | boolean | `false` | `--require-comment-replies` | (`mode`) |
+| `verify_findings` | boolean | `true` | `--verify-findings` | `verify-findings` |
+| `dedupe_findings` | boolean | `true` | `--dedupe-findings` | `dedupe-findings` |
+| `resolve_fixed_threads` | boolean | `true` | `--resolve-fixed-threads` | `resolve-fixed-threads` |
+| `job_summary` | boolean | `true` | `--job-summary` | `job-summary` |
+| `config_source` | `local` or `default-branch` | `local` | `--config-source` | `config` |
+| `config_path` | path | `answerable.toml` | `--config-path` | `config-path` |
 
-**The action sets `ANSWERABLE_IGNORE_REPO_CONFIG=1`**, because there
-`./answerable.toml` comes from the pull request, which could use it to skip its
-own review (`require_comment_replies = 1`) or hide files from it
-(`max_files = 0`). Up to 0.1.4 the action read the file. Move its settings to
-the [action inputs](#github-action-inputs); the run warns when it ignores one.
-To keep the file and accept that risk, set `ANSWERABLE_CONFIG: answerable.toml`
-in the job's `env`.
+`config_source` and `config_path` are read only from flags and the environment, never from a settings file.
+
+In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
+`true`, `false`, `1` or `0`, and an integer is written in digits. A blank variable is ignored. The run ignores a
+setting that is unknown, has the wrong type, or isn't allowed where it was found, and lists all of them in one
+warning.
+
+When `--mode` is given, `require_comment_replies` from the settings file and the environment is ignored. The action
+always gives it.
 
 ```toml
 [review]
 max_diff_chars = 80000
 max_files = 50
-max_shards = 1                # >1 = review a large diff in up to this many parts
+max_shards = 1                    # >1 = review a large diff in up to this many parts
 gh_timeout = 30
-require_comment_replies = 0   # 1 = run in reply-coverage audit mode by default
-verify_findings = 1           # 0 = skip adversarial verification of findings
-dedupe_findings = 1           # 0 = skip dedupe against existing PR feedback
-resolve_fixed_threads = 1     # 0 = don't resolve threads whose defect is fixed
+require_comment_replies = false   # true = run in reply-coverage audit mode by default
+verify_findings = true            # false = skip adversarial verification of findings
+dedupe_findings = true            # false = skip dedupe against existing PR feedback
+resolve_fixed_threads = true      # false = don't resolve threads whose defect is fixed
+job_summary = true                # false = write no job summary
 ```
 
-A file that fails to parse is ignored; a value that is not an integer falls
-back to its default.
+### Where the settings file comes from
 
-**Environment variables** override the config file:
-`ANSWERABLE_MAX_DIFF_CHARS`, `ANSWERABLE_MAX_FILES`, `ANSWERABLE_MAX_SHARDS`,
-`ANSWERABLE_GH_TIMEOUT`, `ANSWERABLE_REQUIRE_COMMENT_REPLIES`,
-`ANSWERABLE_VERIFY_FINDINGS`, `ANSWERABLE_DEDUPE_FINDINGS`,
-`ANSWERABLE_RESOLVE_FIXED_THREADS` (integers; blank or non-integer values are ignored).
+`config_source` picks it.
+
+**`local`** (the CLI's default). The first of these files that exists and has a non-empty `[review]` section is
+used:
+
+1. the path in `ANSWERABLE_CONFIG`;
+2. `./answerable.toml`, unless `ANSWERABLE_IGNORE_REPO_CONFIG` is `1`.
+
+A file that doesn't parse is skipped, and the run warns with its name and line.
+
+**`default-branch`** (the action's default). The run reads `config_path` from the repository's default branch
+through the GitHub API. It first resolves the branch to one commit and reads the file at that commit, so the whole
+run uses one version of it. A pull request that changes the file doesn't change its own review: the change applies
+after merge, and the run says so in a notice. If `ANSWERABLE_CONFIG` is set, that file is used instead and nothing is
+read from the default branch.
+
+| When the file on the default branch | The run |
+|---|---|
+| doesn't exist | uses no settings file |
+| doesn't parse | shows an error that names the file and the line, and goes on with no settings file |
+| can't be read: the API call fails, the path is a directory, symlink or submodule, the file is over 64 KB, or its content isn't valid base64 or UTF-8 | stops with exit `1`, in every mode. With a 401 or 403 the token most likely lacks `contents: read` |
+
+### The action and the checkout
+
+The action sets `ANSWERABLE_IGNORE_REPO_CONFIG=1`, so it never reads `./answerable.toml` from the checkout. That file
+comes from the pull request, which could use it to skip its own review (`require_comment_replies = 1`) or hide files
+from it (`max_files = 0`). The action reads the default branch's file instead. With the input `config: off` it reads
+no settings file, as up to 0.2.0.
+
+To read the checkout's file anyway and accept that risk, set `ANSWERABLE_CONFIG: answerable.toml` in the job's `env`.
+Under GitHub Actions, a settings file inside the working directory is read only for the eight settings from
+`max_diff_chars` to `resolve_fixed_threads` in the table above. The run ignores any other setting in it, with a
+warning.
 
 The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
 `REVIEW_EFFORT`).
@@ -456,13 +561,22 @@ The model and effort are fixed in `src/answerable/sdk.py` (`REVIEW_MODEL`,
 | `github-token` | `github.token` | Token used by `gh` |
 | `repo` | current repository | `owner/repo` |
 | `pr-number` | triggering PR | Pull request number |
-| `mode` | `review` | `review` or `replies` (`--require-comment-replies`; needs no Claude credential) |
-| `dry-run` | `false` | `true` prints findings instead of posting |
-| `verify-findings` | `true` | `false` skips the [adversarial verification](#adversarial-verification) pass |
-| `dedupe-findings` | `true` | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
-| `resolve-fixed-threads` | `true` | `false` skips the pass that [resolves threads whose defect is fixed](#resolve-fixed-threads) |
-| `max-diff-chars`, `max-files`, `max-shards`, `gh-timeout` | tool defaults | Passed through to the CLI |
+| `mode` | `review` | `review` or `replies` (`--mode replies`; needs no Claude credential) |
+| `dry-run` | empty (`false`) | `true` prints findings instead of posting |
+| `verify-findings` | empty | `false` skips the [adversarial verification](#adversarial-verification) pass |
+| `dedupe-findings` | empty | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
+| `resolve-fixed-threads` | empty | `false` skips the pass that [resolves threads whose defect is fixed](#resolve-fixed-threads) |
+| `job-summary` | empty | `false` writes no [job summary](#job-summary) |
+| `max-diff-chars`, `max-files`, `max-shards`, `gh-timeout` | empty | Passed through to the CLI |
+| `config` | empty | Empty or `default-branch` reads the settings file from the default branch. `off` reads no settings file. See [Configuration](#configuration) |
+| `config-path` | empty | Path of the settings file on the default branch; empty means `answerable.toml` |
 | `python-version` | `3.14` | Python used to run the reviewer |
+
+An empty input passes no flag, so the settings file decides, and without one the built-in default does (see the
+table under [Configuration](#configuration)). The true/false inputs take `true`, `false` or empty; any other value
+fails the step.
+
+The action sets the [outputs](#action-outputs) listed above and writes a [job summary](#job-summary).
 
 The step's exit status is the CLI's exit code, so the job fails exactly when
 the table under [Exit codes](#exit-codes) says it does. Pull requests from

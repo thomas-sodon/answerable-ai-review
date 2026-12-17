@@ -35,6 +35,7 @@ from answerable.review import (
     _parse_overflow_ack,
 )
 from answerable.sdk import RunStats
+from answerable.settings import Settings
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -69,6 +70,20 @@ BUG_FINDING = FakeFinding(severity="bug")
 SUGGESTION_FINDING = FakeFinding(severity="suggestion")
 
 BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
+
+
+def _assert_reviewer_kwargs(mock_cls: MagicMock, **expected: object) -> None:
+    """PRReviewer was built once with *expected* among its keyword arguments,
+    and with settings that agree with them."""
+    mock_cls.assert_called_once()
+    kwargs = mock_cls.call_args.kwargs
+    assert {key: kwargs[key] for key in expected} == expected
+    settings = kwargs["settings"]
+    assert isinstance(settings, Settings)
+    names = {"resolve_fixed": "resolve_fixed_threads"}
+    for key, value in expected.items():
+        if key != "github_repo":
+            assert settings.get(names.get(key, key)) == value, key
 
 
 # ---------------------------------------------------------------------------
@@ -509,7 +524,7 @@ class TestTomlConfigIntegration:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
@@ -533,7 +548,7 @@ class TestTomlConfigIntegration:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
@@ -866,7 +881,7 @@ class TestTomlDefaultsNotFrozenAtImport:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=12345,
                 max_files=7,
@@ -1167,8 +1182,10 @@ class TestRunRecord:
         assert record.pop("duration_seconds") >= 0
         assert record == {
             "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
-            "outcome": "passed", "failure_reason": None, "sessions": 2,
+            "outcome": "passed", "result": "passed", "failure_reason": None, "sessions": 2,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
+            "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
+            "skipped_reason": None, "config_source": "none",
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:

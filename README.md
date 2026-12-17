@@ -54,6 +54,8 @@ jobs:
 The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
 inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs).
+Settings can also go in `answerable.toml` on your default branch; see
+[Configuration](docs/REFERENCE.md#configuration).
 
 ## How it works
 
@@ -89,6 +91,9 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
   Claude call and fails while any finding is still unanswered.
+- **Report:** writes a [job summary](docs/REFERENCE.md#job-summary) and sets
+  [step outputs](docs/REFERENCE.md#action-outputs) such as `result` and
+  `blocking-count`.
 
 ## Security model
 
@@ -113,9 +118,13 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 - **Files in the pull request don't configure the reviewer.** User, project and
   local Claude Code settings aren't loaded, so hooks and permissions in
   `.claude/settings.json` and servers in `.mcp.json` do nothing. The action
-  also ignores an `answerable.toml` in the checkout, and doesn't import Python
-  packages from it. **`CLAUDE.md` isn't loaded either**. Versions up to 0.1.4
-  did all of these. See the reference on
+  doesn't import Python packages from the checkout, and **`CLAUDE.md` isn't
+  loaded either**. Versions up to 0.1.4 did all of these. The action ignores an
+  `answerable.toml` in the checkout. It reads the one on your default branch
+  instead, through the GitHub API at one commit, so a pull request's edits to
+  it apply only after merge; the run shows a notice when a pull request changes
+  it. The input `config: off` reads no settings file, as up to 0.2.0. See the
+  reference on
   [`CLAUDE.md`](docs/REFERENCE.md#claudemd-and-claude-code-settings) and
   [`answerable.toml`](docs/REFERENCE.md#configuration).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
@@ -137,6 +146,8 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   workflow's `github.token` by default; check out with
   `persist-credentials: false` so the write-capable token stays out of git
   config. `mode: replies` needs only `contents: read` and `pull-requests: read`.
+  Every mode needs `contents: read` to read `answerable.toml` from the default
+  branch; without it the run stops.
 - **Pin what holds your secret.** Because the action receives an Anthropic
   credential, pin it to a full commit SHA
   (`uses: thomas-sodon/answerable-ai-review@<commit-sha>`) so a later change to

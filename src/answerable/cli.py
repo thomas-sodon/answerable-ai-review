@@ -3,22 +3,30 @@
 
 Usage:
     answerable --repo owner/repo --pr 42 [--dry-run]
-    answerable --repo owner/repo --pr 42 --require-comment-replies
-    answerable --repo owner/repo --pr 42 --skip-verification
-    answerable --repo owner/repo --pr 42 --skip-dedupe
-    answerable --repo owner/repo --pr 42 --skip-resolve-fixed
+    answerable --repo owner/repo --pr 42 --mode replies
+    answerable --repo owner/repo --pr 42 --no-verify-findings
+    answerable --repo owner/repo --pr 42 --no-dedupe-findings
+    answerable --repo owner/repo --pr 42 --no-resolve-fixed-threads
+    answerable --repo owner/repo --pr 42 --config-source default-branch
+
+Every setting is listed in :mod:`answerable.settings`.  Values come from, in
+order of precedence: the command line, ``ANSWERABLE_<NAME>`` environment
+variables, the settings file, then built-in defaults.  The settings file is
+``ANSWERABLE_CONFIG`` or ``./answerable.toml``, or with ``--config-source
+default-branch`` the repository's default branch's ``answerable.toml``, read
+through the API at one commit (:mod:`answerable.config`).
 
 Findings are adversarially verified before posting: a second agent session,
 fresh and sharing none of the reviewer's context, tries to disprove each one,
-and findings it refutes are dropped. ``--skip-verification`` posts the
-reviewer's findings unverified.
+and findings it refutes are dropped. ``--no-verify-findings`` (alias
+``--skip-verification``) posts the reviewer's findings unverified.
 
 A further fresh session then compares the surviving findings with feedback
 already on the PR — review threads, review summaries, and conversation comments
 from humans, other agents, or earlier runs — and drops any that repeat it. A
 bug that repeats a *resolved* thread is still broken, so that thread gets a
 reply saying the defect persists and is unresolved instead.
-``--skip-dedupe`` turns that pass off.
+``--no-dedupe-findings`` (``--skip-dedupe``) turns that pass off.
 
 Another fresh session checks the reviewer's open review threads against the
 current code. Threads whose defect is gone are resolved, with a reply saying
@@ -34,33 +42,43 @@ affect the exit code, and neither do threads resolved as fixed. Infrastructure f
 exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
 was not given and an answer from Claude that is unusable twice in a row.
 
-With ``--require-comment-replies`` the diff review and posting are skipped
+With ``--mode replies`` (or ``--require-comment-replies``) the diff review and posting are skipped
 entirely: the run becomes a read-only audit that makes no model call and exits
 1 if any of the reviewer's own findings (inline thread or overflow) still lack
 a reply. A gh/GraphQL outage during the audit fails the gate closed (exit 1)
 rather than being mistaken for "all comments replied" — the audit probes
 connectivity first.
 
-``--run-record PATH`` writes a small JSON summary of the run to PATH.
+``--run-record PATH`` writes a small JSON summary of the run to PATH.  Under
+GitHub Actions the run also writes the action outputs and a job summary
+(:mod:`answerable.report`).  :func:`answerable.gate.decide_exit` decides the
+exit code for every mode.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
-import json
 import logging
 import os
 import sys
-import time
 import tomllib
-from datetime import UTC, datetime
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from answerable import __version__
+from answerable import settings as settings_mod
+from answerable.config import (
+    ConfigLoad,
+    changed_trusted_files,
+    load_default_branch_config,
+    toml_error_line,
+)
+from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
+from answerable.github import GitHubClient, GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.report import ReportItem, RunReport, md_code
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
@@ -72,6 +90,8 @@ from answerable.review import (
     PRReviewer,
     _extract_thread_title,
 )
+from answerable.sanitize import safe_log
+from answerable.settings import Settings
 
 # What the reply-coverage gate says about an overflow finding it still counts
 # as unanswered.  One line each and ASCII only: the help is also printed to
@@ -121,7 +141,8 @@ _OVERFLOW_ACK_NOTES = {
 
 # ---------------------------------------------------------------------------
 # Config defaults — optionally loaded from a TOML [review] section and/or
-# ANSWERABLE_* environment variables. CLI arguments always win.
+# ANSWERABLE_* environment variables. CLI arguments always win.  The full
+# table is answerable.settings.SPECS; these are the eight keys read since 0.1.
 # ---------------------------------------------------------------------------
 
 _DEFAULT_MAX_DIFF_CHARS = 80_000
@@ -174,137 +195,111 @@ def _ignore_repo_config() -> bool:
     return os.environ.get(IGNORE_REPO_CONFIG_ENV_VAR) == "1"
 
 
-def _log_ignored_files(log: logging.Logger) -> None:
+def _in_checkout(path: Path) -> bool:
+    """Whether *path* is a file the pull request could have written.
+
+    Under GitHub Actions the working directory is normally the PR's checkout,
+    so a config file whose real path is inside it is the PR's.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return False
+    try:
+        real = Path(os.path.realpath(path))
+        return real.is_relative_to(Path(os.path.realpath(Path.cwd())))
+    except (OSError, ValueError):
+        return True
+
+
+def _log_ignored_files(log: logging.Logger, report: RunReport) -> None:
     """Say which files in the checkout look like reviewer setup but aren't used."""
     cwd = Path.cwd()
     if (
         _ignore_repo_config()
         and not os.environ.get(CONFIG_ENV_VAR)
+        and report.config.source != "default-branch"
         and (cwd / "answerable.toml").is_file()
     ):
         message = (
             "answerable.toml in the checkout is ignored, because the pull request "
-            "can change it. Use the action's inputs instead."
+            "can change it. Use the action's inputs, or leave its config input "
+            "unset to read answerable.toml from the default branch."
         )
         log.warning("%s", message)
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            print(f"::warning title=Answerable::{message}", flush=True)
+        report.annotate("warning", "checkout-config", message)
     if any((cwd / name).is_file() for name in ("CLAUDE.md", ".claude/CLAUDE.md")):
         log.info("CLAUDE.md is not loaded as instructions; the reviewer can only read it as a file")
 
 
-def _load_toml_defaults() -> dict[str, int]:
-    """Load the [review] section from the first config file that has one."""
+def _load_toml_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
+    """Load the [review] section from the first local config file that has one.
+
+    Only the settings present in the file are returned.  A file that does not
+    parse is skipped, as before; with *load*, it and every setting left out
+    (unknown, wrong type, not allowed from a file, or, for a file inside the
+    checkout under GitHub Actions, anything but the eight legacy keys) are
+    listed in ``load.ignored``.
+    """
+    ignored = load.ignored if load is not None else None
     for candidate in _config_candidates():
-        if candidate.is_file():
-            try:
-                data = tomllib.loads(candidate.read_text(encoding="utf-8"))
-                section = data.get("review", {})
-                if isinstance(section, dict) and section:
-                    result: dict[str, int] = {}
-                    for key, default in _CONFIG_KEYS.items():
-                        with contextlib.suppress(TypeError, ValueError):
-                            result[key] = int(section.get(key, default))
-                    return result
-            except Exception:
-                pass
+        if not candidate.is_file():
+            continue
+        try:
+            data = tomllib.loads(candidate.read_text(encoding="utf-8"))
+        except Exception as exc:
+            if ignored is not None:
+                line = toml_error_line(exc) if isinstance(exc, tomllib.TOMLDecodeError) else None
+                where = f", line {line}" if line else ""
+                ignored.append(f"{safe_log(candidate.name)} (does not parse{where})")
+            continue
+        section = data.get("review", {})
+        if isinstance(section, dict) and section:
+            values = settings_mod.values_from_file(
+                section, restricted=_in_checkout(candidate), ignored=ignored,
+            )
+            if load is not None:
+                load.source, load.path, load.found = "local", str(candidate), True
+            logging.getLogger("answerable.cli").info(
+                "Settings file: %s, %d setting(s)", safe_log(str(candidate)), len(values),
+            )
+            return values
     return {}
 
 
-def _load_env_overrides() -> dict[str, int]:
-    """Read ANSWERABLE_<KEY> integer overrides from the environment."""
-    result: dict[str, int] = {}
-    for key in _CONFIG_KEYS:
-        raw = os.environ.get(_ENV_PREFIX + key.upper())
-        if raw is None or not raw.strip():
-            continue
-        with contextlib.suppress(ValueError):
-            result[key] = int(raw.strip())
+def _load_env_overrides(load: ConfigLoad | None = None) -> dict[str, Any]:
+    """Read ANSWERABLE_<NAME> overrides from the environment (present ones only)."""
+    return settings_mod.values_from_env(
+        os.environ, ignored=load.ignored if load is not None else None,
+    )
+
+
+def _load_review_defaults(load: ConfigLoad | None = None) -> dict[str, Any]:
+    """Merge local config-file defaults with environment overrides (env wins)."""
+    result = _load_toml_defaults(load)
+    result.update(_load_env_overrides(load))
     return result
 
 
-def _load_review_defaults() -> dict[str, int]:
-    """Merge config-file defaults with environment overrides (env wins)."""
-    result = _load_toml_defaults()
-    result.update(_load_env_overrides())
-    return result
+def _config_host(repo: str, timeout: int) -> GitHubClient:
+    """The client that reads the settings file from the default branch."""
+    return GitHubClient(repo, timeout=timeout)
 
 
-def main() -> None:
-    toml_defaults = _load_review_defaults()
-
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AI code review for PRs")
-    parser.add_argument("--repo", required=True, help="GitHub repo (owner/repo)")
-    parser.add_argument("--pr", required=True, type=int, help="PR number")
+    parser.add_argument("--repo", help="GitHub repo (owner/repo); required")
+    parser.add_argument("--pr", type=int, help="PR number; required")
     parser.add_argument(
-        "--max-diff-chars", type=int,
-        default=toml_defaults.get("max_diff_chars", _DEFAULT_MAX_DIFF_CHARS),
-    )
-    parser.add_argument(
-        "--max-files", type=int,
-        default=toml_defaults.get("max_files", _DEFAULT_MAX_FILES),
-    )
-    parser.add_argument(
-        "--max-shards", type=int,
-        default=toml_defaults.get("max_shards", _DEFAULT_MAX_SHARDS),
+        "--mode", choices=("review", "replies"),
         help=(
-            "Review a diff too large for one review in up to this many parts, "
-            "each within --max-diff-chars/--max-files, instead of dropping "
-            "its largest files (1 = off)"
+            "'review' reviews the diff and posts findings; 'replies' only checks "
+            "that every reviewer finding has a reply. Given, it wins over "
+            "require_comment_replies from files and the environment"
         ),
-    )
-    parser.add_argument(
-        "--gh-timeout", type=int,
-        default=toml_defaults.get("gh_timeout", _DEFAULT_GH_TIMEOUT),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print review to stdout instead of posting",
-    )
-    parser.add_argument(
-        "--require-comment-replies",
-        action="store_true",
-        default=bool(toml_defaults.get(
-            "require_comment_replies", _DEFAULT_REQUIRE_COMMENT_REPLIES,
-        )),
-        help=(
-            "Check-only: skip the diff review and exit 1 if any of the "
-            "reviewer's own findings (inline or overflow) lack a reply"
-        ),
-    )
-    parser.add_argument(
-        "--skip-verification",
-        action="store_true",
-        default=not toml_defaults.get(
-            "verify_findings", _DEFAULT_VERIFY_FINDINGS,
-        ),
-        help=(
-            "Post the reviewer's findings without the adversarial "
-            "verification pass that drops findings a fresh session refutes"
-        ),
-    )
-    parser.add_argument(
-        "--skip-dedupe",
-        action="store_true",
-        default=not toml_defaults.get(
-            "dedupe_findings", _DEFAULT_DEDUPE_FINDINGS,
-        ),
-        help=(
-            "Skip the session that drops findings repeating feedback already "
-            "on the PR (from humans, other agents, or earlier reviews)"
-        ),
-    )
-    parser.add_argument(
-        "--skip-resolve-fixed",
-        action="store_true",
-        default=not toml_defaults.get(
-            "resolve_fixed_threads", _DEFAULT_RESOLVE_FIXED_THREADS,
-        ),
-        help=(
-            "Skip the session that resolves the reviewer's open threads whose "
-            "defect is no longer in the current code"
-        ),
     )
     parser.add_argument(
         "--run-record", metavar="PATH",
@@ -313,139 +308,207 @@ def main() -> None:
             "counts, cost; no code or finding text) to PATH"
         ),
     )
+    settings_mod.add_arguments(parser)
+    return parser
+
+
+def _record_mode(mode: str, dry_run: bool) -> Mode:
+    """The run's mode as the run record and :func:`decide_exit` name it."""
+    if mode == "replies":
+        return "replies"
+    return "dry-run" if dry_run else "review"
+
+
+def _exit(report: RunReport, decision: ExitDecision, *, always: bool) -> None:
+    """Record *decision*; exit with its code if it fails or *always*.
+
+    A review that passes returns from :func:`main` instead, as it always has.
+    """
+    report.result = decision.result
+    if decision.code or always:
+        sys.exit(decision.code)
+
+
+def _fail(report: RunReport, error: str) -> NoReturn:
+    """End the run as failed by *error* (an exception class name)."""
+    report.failure_reason = error
+    _exit(report, decide_exit(ExitInputs(mode=_as_mode(report.mode), error=error)), always=True)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _as_mode(mode: str) -> Mode:
+    return "replies" if mode == "replies" else "dry-run" if mode == "dry-run" else "review"
+
+
+def _resolve_settings(
+    args: argparse.Namespace,
+    cli_values: Mapping[str, Any],
+    log: logging.Logger,
+    report: RunReport,
+) -> Settings:
+    """Build the run's settings: CLI > env > settings file > defaults.
+
+    With ``--config-source default-branch`` (the action's default) and no
+    ``ANSWERABLE_CONFIG``, the settings file is read from the default branch;
+    a failure to read it, other than its absence, ends the run (exit 1).
+    With ``--mode`` given, ``require_comment_replies`` from the file and the
+    environment is dropped.
+    """
+    load = report.config
+    boot = settings_mod.resolve([("env", _load_env_overrides()), ("cli", cli_values)])
+    report.job_summary = boot.get_bool("job_summary")
+    source = boot.get_str("config_source")
+    path = boot.get_str("config_path")
+    layers: list[tuple[str, Mapping[str, Any]]]
+    if os.environ.get(CONFIG_ENV_VAR):
+        if source == "default-branch":
+            log.info(
+                "Settings file from %s; %s is not read from the default branch",
+                CONFIG_ENV_VAR, path,
+            )
+        layers = [("config", _load_review_defaults(load))]
+    elif source == "default-branch":
+        report.trusted_paths.append(path)
+        try:
+            file_layer = load_default_branch_config(
+                _config_host(args.repo, boot.get_int("gh_timeout")), path, load,
+            )
+        except GitHubError as exc:
+            hint = ""
+            if exc.status in (401, 403) or "Resource not accessible" in str(exc):
+                hint = (
+                    " The token needs contents: read, or set the action's config "
+                    "input to off."
+                )
+            log.error(
+                "Could not read %s from the default branch: %s%s",
+                path, safe_log(str(exc)), hint,
+            )
+            report.annotate(
+                "error", "config",
+                f"Could not read {path} from the default branch, so the run stops "
+                f"rather than use other settings.{hint} See the log.",
+                note=f"Could not read {md_code(path)} from the default branch, so the run stopped.",
+            )
+            _fail(report, type(exc).__name__)
+        layers = [("file", file_layer), ("env", _load_env_overrides(load))]
+        if load.parse_error:
+            message = (
+                f"{path} on the default branch does not parse ({load.parse_error}), "
+                "so this run uses no settings file. Fix it on the default branch."
+            )
+            log.error("%s", message)
+            report.annotate(
+                "error", "config-parse", message,
+                note=(
+                    f"{md_code(path)} on the default branch does not parse "
+                    f"({md_code(load.parse_error, 40)}), so this run used no settings file."
+                ),
+            )
+    else:
+        layers = [("config", _load_review_defaults(load))]
+    if args.mode is not None:
+        layers = [
+            (name, {k: v for k, v in layer.items() if k != "require_comment_replies"})
+            for name, layer in layers
+        ]
+    if load.ignored:
+        message = "Some settings were ignored: " + ", ".join(load.ignored)
+        log.warning("%s", message)
+        report.annotate("warning", "settings", message)
+    return settings_mod.resolve([*layers, ("cli", cli_values)])
+
+
+def main() -> None:
+    parser = _build_parser()
     args = parser.parse_args()
+    if not args.repo:
+        parser.error("--repo is required")
+    if args.pr is None:
+        parser.error("--pr is required")
+    cli_values, problems = settings_mod.values_from_args(args)
+    if problems:
+        parser.error("; ".join(problems))
+    wants_replies = cli_values.get("require_comment_replies")
+    if args.mode == "review" and wants_replies is True:
+        parser.error("--require-comment-replies conflicts with --mode review")
+    if args.mode == "replies" and wants_replies is False:
+        parser.error("--no-require-comment-replies conflicts with --mode replies")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     log = logging.getLogger("answerable.cli")
-    _log_ignored_files(log)
-
-    reviewer = PRReviewer(
-        github_repo=args.repo,
-        max_diff_chars=args.max_diff_chars,
-        max_files=args.max_files,
-        max_shards=args.max_shards,
-        gh_timeout=args.gh_timeout,
-        verify_findings=not args.skip_verification,
-        dedupe_findings=not args.skip_dedupe,
-        resolve_fixed=not args.skip_resolve_fixed,
+    report = RunReport(
+        repo=args.repo, pr=args.pr, version=__version__,
+        mode=_record_mode(args.mode or ("replies" if wants_replies else "review"), args.dry_run),
+        run_record_path=args.run_record,
     )
 
-    # _run fills in the failure reason and findings count as it goes.
-    record: dict[str, Any] = {"failure_reason": None, "findings": None}
-    started = time.time()
     code: object = None
     try:
-        _run(args, reviewer, log, record)
+        settings = _resolve_settings(args, cli_values, log, report)
+        mode = args.mode or ("replies" if settings.get_bool("require_comment_replies") else "review")
+        report.mode = _record_mode(mode, args.dry_run)
+        report.job_summary = settings.get_bool("job_summary")
+        _log_ignored_files(log, report)
+
+        reviewer = PRReviewer(
+            github_repo=args.repo,
+            max_diff_chars=settings.get_int("max_diff_chars"),
+            max_files=settings.get_int("max_files"),
+            max_shards=settings.get_int("max_shards"),
+            gh_timeout=settings.get_int("gh_timeout"),
+            verify_findings=settings.get_bool("verify_findings"),
+            dedupe_findings=settings.get_bool("dedupe_findings"),
+            resolve_fixed=settings.get_bool("resolve_fixed_threads"),
+            settings=settings,
+        )
+        report.stats = reviewer.stats
+        _run(args, reviewer, log, report)
     except SystemExit as exc:
         code = exc.code
         raise
     except BaseException as exc:
         code = 1
-        record["failure_reason"] = type(exc).__name__
+        report.failure_reason = type(exc).__name__
         raise
     finally:
+        report.finish(code)
         if args.run_record:
-            _write_run_record(args, reviewer, log, record, started, failed=bool(code))
-
-
-def _write_run_record(
-    args: argparse.Namespace,
-    reviewer: PRReviewer,
-    log: logging.Logger,
-    record: dict[str, Any],
-    started: float,
-    *,
-    failed: bool,
-) -> None:
-    """Write the run record. A failure is logged and never changes the result.
-
-    Holds counts, names and fixed words only: an exception contributes its
-    class name, not its message, which can quote code or a response.
-    """
-    try:
-        mode = "replies" if args.require_comment_replies else "dry-run" if args.dry_run else "review"
-        stats = reviewer.stats
-        path = Path(args.run_record)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "time": datetime.fromtimestamp(started, UTC).isoformat(timespec="seconds"),
-            "repo": args.repo,
-            "pr": args.pr,
-            "mode": mode,
-            "version": __version__,
-            "outcome": "failed" if failed else "passed",
-            "failure_reason": record["failure_reason"],
-            "sessions": stats.sessions,
-            "tool_counts": dict(stats.tool_counts),
-            "findings": record["findings"],
-            "duration_seconds": round(time.time() - started, 1),
-            "estimated_cost_usd": stats.cost_usd,
-        }, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        log.warning("Could not write the run record", exc_info=True)
+            report.write_run_record(args.run_record, log)
+        report.write_outputs(log)
+        report.write_job_summary(log)
 
 
 def _run(
     args: argparse.Namespace,
     reviewer: PRReviewer,
     log: logging.Logger,
-    record: dict[str, Any],
+    report: RunReport,
 ) -> None:
-    """Run the selected mode, exiting 1 on failure and noting why in *record*."""
-    if args.require_comment_replies:
-        # Check-only mode: skip the diff review and posting entirely. This is a
-        # read-only audit of reply state — it makes no model call and posts
-        # nothing, so reviewer.review / asyncio.run never run.
-        try:
-            report = reviewer.find_unreplied_comments(args.pr)
-        except Exception as exc:
-            record["failure_reason"] = type(exc).__name__
-            log.exception("Reply-coverage check failed")
-            sys.exit(1)  # infrastructure failure — surface in CI
-
-        for thread in report.inline:
-            title = _extract_thread_title(thread.body or "") or "(untitled)"
-            log.error("Unreplied inline comment: %s — %s", thread.path, title)
-        for finding in report.overflow:
-            log.error(
-                "Unreplied overflow comment: %s %s:%d",
-                finding.fingerprint, finding.file, finding.line,
-            )
-            note = _OVERFLOW_ACK_NOTES.get(
-                report.overflow_notes.get(finding.fingerprint, ""),
-            )
-            if note:
-                log.error("  %s: %s", finding.fingerprint, note)
-        if report.overflow:
-            # An overflow finding has no thread, so nothing on the PR shows
-            # what an answer looks like or why one was not counted.
-            log.error("%s", _OVERFLOW_ANSWER_HELP)
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                print(f"::error title=Answerable::{_OVERFLOW_ANSWER_HELP}", flush=True)
-
-        unreplied = len(report.inline) + len(report.overflow)
-        record["findings"] = unreplied
-        if unreplied:
-            record["failure_reason"] = "unanswered_findings"
-            log.error(
-                "Failing review: %d unreplied comment(s) on PR #%d",
-                unreplied, args.pr,
-            )
-            sys.exit(1)
-        log.info("No unreplied comments on PR #%d", args.pr)
-        sys.exit(0)
+    """Run the selected mode, exiting 1 on failure and noting why in *report*."""
+    if report.mode == "replies":
+        _run_replies(args, reviewer, log, report)
+        return
 
     try:
         result = asyncio.run(reviewer.review(args.pr))
     except Exception as exc:
-        record["failure_reason"] = type(exc).__name__
         log.exception("Review failed")
-        sys.exit(1)
+        _fail(report, type(exc).__name__)
 
-    record["findings"] = len(result.findings) + len(result.persisting)
+    report.findings = len(result.findings) + len(result.persisting)
+    for label, count in (
+        ("Refuted by verification", len(result.refuted)),
+        ("Revised by verification", len(result.revised)),
+        ("Already raised on the PR", len(result.duplicates)),
+        ("Still broken on resolved threads", len(result.persisting)),
+        ("Fixed in the current code", len(result.fixed)),
+    ):
+        if count:
+            report.count(label, count)
     if result.unusable:
         # Set first, so posted findings or a posting failure override it.
-        record["failure_reason"] = "unusable_answer"
+        report.failure_reason = "unusable_answer"
         log.error(
             "Failing review: Claude's answer was unusable twice in: %s",
             ", ".join(result.unusable),
@@ -473,77 +536,11 @@ def _run(
             "Fix check found %d open thread(s) fixed in the current code",
             len(result.fixed),
         )
+    _note_trusted_file_edits(result.diff, log, report)
 
     if args.dry_run:
-        # Apply the same filtering as the real run so the exit code matches.
-        # _filter_tracked_findings removes findings already tracked by open
-        # GitHub issues; _categorize_by_thread_state further skips findings
-        # with existing unresolved review threads.  Any finding that survives
-        # both filters (i.e. would actually be posted or cause a reopen)
-        # triggers exit 1, regardless of severity.
-        # Bugs the dedupe matched to a resolved thread would get a reply and
-        # reopen it, so they count too unless an open issue tracks them.
-        persisting = [p.finding for p in result.persisting]
-        try:
-            filtered_findings = reviewer._filter_tracked_findings(result.findings)
-            if filtered_findings:
-                new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
-                    args.pr, filtered_findings,
-                )
-                actioned = new_findings + [f for f, _ in reopen]
-            else:
-                actioned = []
-            if persisting:
-                actioned += reviewer._filter_tracked_findings(persisting)
-        except Exception:
-            log.exception("Dry-run filtering failed; falling back to raw findings")
-            actioned = [*result.findings, *persisting]
-        has_findings = bool(actioned)
-
-        print(f"Summary: {result.summary}")
-        print(f"Findings: {len(result.findings)}")
-        for f in result.findings:
-            print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}")
-        if result.refuted:
-            print(f"Refuted by verification: {len(result.refuted)}")
-            for r in result.refuted:
-                f = r.finding
-                print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {r.reason}")
-        if result.revised:
-            print(f"Revised by verification: {len(result.revised)}")
-            for rv in result.revised:
-                o, n = rv.original, rv.revised
-                print(
-                    f"  [{o.severity}] {o.file}:{o.line} — {o.title} → "
-                    f"[{n.severity}] {n.file}:{n.line} — {n.title}: {rv.reason}"
-                )
-        if result.persisting:
-            print(f"Still broken on resolved threads (would reopen): {len(result.persisting)}")
-            for pf in result.persisting:
-                f = pf.finding
-                print(
-                    f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
-                    f"(reopens {pf.existing}): {pf.reason}"
-                )
-        if result.duplicates:
-            print(f"Already raised on the PR: {len(result.duplicates)}")
-            for d in result.duplicates:
-                f = d.finding
-                print(
-                    f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
-                    f"(repeats {d.existing}): {d.reason}"
-                )
-        if result.fixed:
-            # Resolving a thread posts no finding, so it never fails the run.
-            print(f"Fixed in the current code (would resolve): {len(result.fixed)}")
-            for ft in result.fixed:
-                t = ft.thread
-                where = f"{t.path}:{t.line}" if t.line else t.path
-                title = _extract_thread_title(t.body or "") or "(untitled)"
-                print(f"  {where} — {title}: {ft.reason}")
-        if has_findings:
-            record["failure_reason"] = "findings"
-        sys.exit(1 if has_findings or result.unusable else 0)
+        _finish_dry_run(args, reviewer, report, result)
+        return
 
     try:
         post_result = reviewer.post_review(
@@ -553,15 +550,26 @@ def _run(
             fixed=result.fixed,
         )
     except Exception as exc:
-        record["failure_reason"] = type(exc).__name__
         log.exception("Failed to post review comment")
         # Print to CI log as fallback
         print(f"Summary: {result.summary}")
         for f in result.findings:
             print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {f.description}")
-        sys.exit(1)  # infrastructure failure — surface in CI
+        _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
     actioned = post_result.posted + post_result.reopened
+    report.posted = len(actioned)
+    report.blocking = len(actioned)
+    report.posted_items = [ReportItem.of_finding(f) for f in actioned]
+    for label, count in (
+        ("Tracked by open issues", len(post_result.filtered)),
+        ("Matched an existing thread", len(post_result.skipped)),
+        ("Escalated to an issue", len(post_result.disputed)),
+        ("Threads resolved as fixed", len(post_result.resolved)),
+        ("Fixed threads GitHub refused to resolve", len(post_result.unresolvable)),
+    ):
+        if count:
+            report.count(label, count)
 
     if post_result.disputed:
         log.info(
@@ -591,8 +599,7 @@ def _run(
             "pull-requests: write."
         )
         log.warning("%s", message)
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            print(f"::warning title=Answerable::{message}", flush=True)
+        report.annotate("warning", "unresolvable", message)
 
     if post_result.skipped:
         log.info(
@@ -607,14 +614,182 @@ def _run(
     # (disputed), or matching an existing review thread (skipped) are not
     # freshly produced, so they do not block.
     if actioned:
-        record["failure_reason"] = "findings"
+        report.failure_reason = "findings"
         log.error(
             "Failing review: %d comment(s) posted on PR #%d",
             len(actioned), args.pr,
         )
-        sys.exit(1)
-    if result.unusable:
-        sys.exit(1)
+    _exit(report, decide_exit(ExitInputs(
+        mode="review", unusable=bool(result.unusable), blocking_posted=len(actioned),
+    )), always=False)
+
+
+def _note_trusted_file_edits(diff: object, log: logging.Logger, report: RunReport) -> None:
+    """Say once that the PR's edits to files read from the default branch wait for the merge."""
+    changed = changed_trusted_files(diff if isinstance(diff, str) else None, report.trusted_paths)
+    if not changed:
+        return
+    names = ", ".join(changed)
+    message = (
+        f"Changes to {names} apply after merge; this run read the default "
+        "branch's version."
+    )
+    log.info("%s", safe_log(message))
+    report.annotate(
+        "notice", "trusted-files", message,
+        note=(
+            f"Changes to {', '.join(md_code(name) for name in changed)} apply after "
+            "merge; this run read the default branch's version."
+        ),
+    )
+
+
+def _finish_dry_run(
+    args: argparse.Namespace,
+    reviewer: PRReviewer,
+    report: RunReport,
+    result: Any,
+) -> None:
+    """Print what a real run would post, and exit as it would."""
+    log = logging.getLogger("answerable.cli")
+    # Apply the same filtering as the real run so the exit code matches.
+    # _filter_tracked_findings removes findings already tracked by open
+    # GitHub issues; _categorize_by_thread_state further skips findings
+    # with existing unresolved review threads.  Any finding that survives
+    # both filters (i.e. would actually be posted or cause a reopen)
+    # triggers exit 1, regardless of severity.
+    # Bugs the dedupe matched to a resolved thread would get a reply and
+    # reopen it, so they count too unless an open issue tracks them.
+    persisting = [p.finding for p in result.persisting]
+    try:
+        filtered_findings = reviewer._filter_tracked_findings(result.findings)
+        if filtered_findings:
+            new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
+                args.pr, filtered_findings,
+            )
+            actioned = new_findings + [f for f, _ in reopen]
+        else:
+            actioned = []
+        if persisting:
+            actioned += reviewer._filter_tracked_findings(persisting)
+    except Exception:
+        log.exception("Dry-run filtering failed; falling back to raw findings")
+        actioned = [*result.findings, *persisting]
+    has_findings = bool(actioned)
+
+    print(f"Summary: {result.summary}")
+    print(f"Findings: {len(result.findings)}")
+    for f in result.findings:
+        print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}")
+    if result.refuted:
+        print(f"Refuted by verification: {len(result.refuted)}")
+        for r in result.refuted:
+            f = r.finding
+            print(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {r.reason}")
+    if result.revised:
+        print(f"Revised by verification: {len(result.revised)}")
+        for rv in result.revised:
+            o, n = rv.original, rv.revised
+            print(
+                f"  [{o.severity}] {o.file}:{o.line} — {o.title} → "
+                f"[{n.severity}] {n.file}:{n.line} — {n.title}: {rv.reason}"
+            )
+    if result.persisting:
+        print(f"Still broken on resolved threads (would reopen): {len(result.persisting)}")
+        for pf in result.persisting:
+            f = pf.finding
+            print(
+                f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
+                f"(reopens {pf.existing}): {pf.reason}"
+            )
+    if result.duplicates:
+        print(f"Already raised on the PR: {len(result.duplicates)}")
+        for d in result.duplicates:
+            f = d.finding
+            print(
+                f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
+                f"(repeats {d.existing}): {d.reason}"
+            )
+    if result.fixed:
+        # Resolving a thread posts no finding, so it never fails the run.
+        print(f"Fixed in the current code (would resolve): {len(result.fixed)}")
+        for ft in result.fixed:
+            t = ft.thread
+            where = f"{t.path}:{t.line}" if t.line else t.path
+            title = _extract_thread_title(t.body or "") or "(untitled)"
+            print(f"  {where} — {title}: {ft.reason}")
+    report.posted = 0
+    report.blocking = len(actioned)
+    report.posted_heading = "Would be posted or reopened"
+    report.posted_items = [ReportItem.of_finding(f) for f in actioned]
+    if has_findings:
+        report.failure_reason = "findings"
+    _exit(report, decide_exit(ExitInputs(
+        mode="dry-run", unusable=bool(result.unusable), blocking_posted=len(actioned),
+    )), always=True)
+
+
+def _run_replies(
+    args: argparse.Namespace,
+    reviewer: PRReviewer,
+    log: logging.Logger,
+    report: RunReport,
+) -> None:
+    """The reply-coverage audit: no review, no model call, nothing posted."""
+    # Check-only mode: skip the diff review and posting entirely. This is a
+    # read-only audit of reply state — it makes no model call and posts
+    # nothing, so reviewer.review / asyncio.run never run.
+    try:
+        unreplied_report = reviewer.find_unreplied_comments(args.pr)
+    except Exception as exc:
+        log.exception("Reply-coverage check failed")
+        _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
+
+    for thread in unreplied_report.inline:
+        title = _extract_thread_title(thread.body or "") or "(untitled)"
+        log.error("Unreplied inline comment: %s — %s", thread.path, title)
+        report.unanswered_items.append(ReportItem(
+            label="inline",
+            location=f"{thread.path}:{thread.line}" if thread.line else str(thread.path),
+            title=title,
+        ))
+    for finding in unreplied_report.overflow:
+        log.error(
+            "Unreplied overflow comment: %s %s:%d",
+            finding.fingerprint, finding.file, finding.line,
+        )
+        note = _OVERFLOW_ACK_NOTES.get(
+            unreplied_report.overflow_notes.get(finding.fingerprint, ""),
+        )
+        if note:
+            log.error("  %s: %s", finding.fingerprint, note)
+        report.unanswered_items.append(ReportItem(
+            label="overflow",
+            location=f"{finding.file}:{finding.line}",
+            title=f"{finding.fingerprint} {finding.title}",
+        ))
+    if unreplied_report.overflow:
+        # An overflow finding has no thread, so nothing on the PR shows
+        # what an answer looks like or why one was not counted.
+        log.error("%s", _OVERFLOW_ANSWER_HELP)
+        report.annotate("error", "overflow-help", _OVERFLOW_ANSWER_HELP)
+
+    unreplied = len(unreplied_report.inline) + len(unreplied_report.overflow)
+    report.findings = unreplied
+    report.unanswered = unreplied
+    report.blocking = unreplied
+    report.posted = 0
+    if unreplied:
+        report.failure_reason = "unanswered_findings"
+        log.error(
+            "Failing review: %d unreplied comment(s) on PR #%d",
+            unreplied, args.pr,
+        )
+    else:
+        log.info("No unreplied comments on PR #%d", args.pr)
+    _exit(report, decide_exit(ExitInputs(
+        mode="replies", blocking_unanswered=unreplied,
+    )), always=True)
 
 
 if __name__ == "__main__":

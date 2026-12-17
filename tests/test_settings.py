@@ -1,0 +1,311 @@
+"""The settings table, its loaders and how layers resolve."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from answerable import cli
+from answerable.settings import (
+    ENV_NAMES,
+    LEGACY_KEYS,
+    RESERVED_ENV_NAMES,
+    SPEC_BY_NAME,
+    SPECS,
+    Settings,
+    SettingSpec,
+    add_arguments,
+    coerce,
+    display_key,
+    resolve,
+    split_list,
+    validate_repo_path,
+    values_from_args,
+    values_from_env,
+    values_from_file,
+)
+
+ACTION = Path(__file__).resolve().parent.parent / "action.yml"
+
+
+def _parse(*argv: str) -> dict[str, Any]:
+    parser = argparse.ArgumentParser()
+    add_arguments(parser)
+    values, problems = values_from_args(parser.parse_args(list(argv)))
+    assert problems == []
+    return values
+
+
+class TestTable:
+    def test_no_env_name_clashes_with_the_config_variables(self) -> None:
+        assert {cli.CONFIG_ENV_VAR, cli.IGNORE_REPO_CONFIG_ENV_VAR} == RESERVED_ENV_NAMES
+        assert not RESERVED_ENV_NAMES & set(ENV_NAMES)
+        assert SPEC_BY_NAME["config_source"].env == "ANSWERABLE_CONFIG_SOURCE"
+
+    def test_legacy_keys_are_the_eight_config_keys_with_their_defaults(self) -> None:
+        assert set(LEGACY_KEYS) == set(cli._CONFIG_KEYS)
+        assert len(cli._CONFIG_KEYS) == 8
+        for key, default in cli._CONFIG_KEYS.items():
+            assert SPEC_BY_NAME[key].default == default, key
+            assert SPEC_BY_NAME[key].file_ok
+
+    def test_names_flags_and_env_are_derived(self) -> None:
+        spec = SPEC_BY_NAME["max_diff_chars"]
+        assert (spec.flag, spec.env) == ("--max-diff-chars", "ANSWERABLE_MAX_DIFF_CHARS")
+        assert len(set(ENV_NAMES)) == len(SPECS)
+
+    @pytest.mark.parametrize("name", ["config_source", "config_path"])
+    def test_source_settings_never_come_from_a_file(self, name: str) -> None:
+        assert SPEC_BY_NAME[name].file_ok is False
+
+    def test_every_action_input_is_declared_and_passed(self) -> None:
+        text = ACTION.read_text(encoding="utf-8")
+        for spec in SPECS:
+            if spec.input is None:
+                continue
+            env = "INPUT_" + spec.input.upper().replace("-", "_")
+            assert f"\n  {spec.input}:\n" in text, spec.input
+            assert f"{env}: ${{{{ inputs.{spec.input} }}}}" in text, spec.input
+            assert f'"${env}"' in text, spec.input
+
+    def test_a_bad_table_fails_at_import(self) -> None:
+        from answerable.settings import _check_table
+
+        good = SettingSpec("x_y", "int", 1, help="h")
+        _check_table([good])
+        with pytest.raises(AssertionError, match="duplicate setting name"):
+            _check_table([good, good])
+        with pytest.raises(AssertionError, match="clashes"):
+            _check_table([SettingSpec("config", "str", "", help="h")])
+        with pytest.raises(AssertionError, match="enum"):
+            _check_table([SettingSpec("e", "enum", "a", help="h")])
+        with pytest.raises(ValueError):
+            _check_table([SettingSpec("i", "int", "nope", help="h")])
+
+
+class TestCoerce:
+    BOOL = SPEC_BY_NAME["verify_findings"]
+    INT = SPEC_BY_NAME["max_files"]
+    ENUM = SPEC_BY_NAME["config_source"]
+    LIST = SettingSpec("paths", "list", [], help="h")
+    FLOAT = SettingSpec("cost", "float", 0.0, help="h")
+
+    @pytest.mark.parametrize(("value", "expected"), [(True, True), (False, False), (1, True), (0, False)])
+    def test_toml_bools_and_zero_one_ints(self, value: object, expected: bool) -> None:
+        assert coerce(self.BOOL, value, origin="toml") is expected
+
+    @pytest.mark.parametrize("value", [2, -1, "true", "yes", 1.0, None])
+    def test_other_toml_values_are_not_bools(self, value: object) -> None:
+        with pytest.raises(ValueError, match="not true, false, 1 or 0"):
+            coerce(self.BOOL, value, origin="toml")
+
+    @pytest.mark.parametrize(("raw", "expected"), [("1", True), (" TRUE ", True), ("0", False), ("false", False)])
+    def test_env_bools(self, raw: str, expected: bool) -> None:
+        assert coerce(self.BOOL, raw, origin="env") is expected
+
+    @pytest.mark.parametrize("raw", ["yes", "on", "2", ""])
+    def test_other_env_words_are_refused(self, raw: str) -> None:
+        with pytest.raises(ValueError):
+            coerce(self.BOOL, raw, origin="env")
+
+    def test_ints(self) -> None:
+        assert coerce(self.INT, 7, origin="toml") == 7
+        assert coerce(self.INT, " 9 ", origin="env") == 9
+        assert coerce(self.INT, "12", origin="toml") == 12  # files written for 0.1
+        for bad in (True, 1.5, "lots", None):
+            with pytest.raises(ValueError, match="not an integer"):
+                coerce(self.INT, bad, origin="toml")
+
+    def test_floats(self) -> None:
+        assert coerce(self.FLOAT, 2, origin="toml") == 2.0
+        assert coerce(self.FLOAT, "0.5", origin="env") == 0.5
+        for bad in (True, "x", "nan", "inf"):
+            with pytest.raises(ValueError):
+                coerce(self.FLOAT, bad, origin="env")
+
+    def test_enums(self) -> None:
+        assert coerce(self.ENUM, " default-branch ", origin="env") == "default-branch"
+        with pytest.raises(ValueError, match="not one of local, default-branch"):
+            coerce(self.ENUM, "head", origin="env")
+
+    def test_lists_split_on_newlines_and_commas(self) -> None:
+        assert coerce(self.LIST, "a, b\n\n c,,", origin="env") == ["a", "b", "c"]
+        assert coerce(self.LIST, [" a ", "", "b"], origin="toml") == ["a", "b"]
+        assert split_list(" , \n") == []
+        with pytest.raises(ValueError, match="list of strings"):
+            coerce(self.LIST, [1], origin="toml")
+
+    def test_free_text_is_never_split(self) -> None:
+        text = SettingSpec("notes", "str", "", help="h")
+        assert coerce(text, "a, b\nc", origin="env") == "a, b\nc"
+
+    def test_validators_run(self) -> None:
+        spec = SPEC_BY_NAME["config_path"]
+        assert coerce(spec, "ci/answerable.toml", origin="cli") == "ci/answerable.toml"
+        with pytest.raises(ValueError, match="relative path"):
+            coerce(spec, "/etc/passwd", origin="cli")
+
+
+class TestRepoPath:
+    @pytest.mark.parametrize("path", ["answerable.toml", ".github/answerable/x.toml", "a b/c#d.toml"])
+    def test_plain_relative_paths(self, path: str) -> None:
+        assert validate_repo_path(path) is None
+
+    @pytest.mark.parametrize("path", [
+        "", "/abs", "../up.toml", "a/../b", "a//b", "./a", "a/", "a\\b", "a\nb", "a\x00b", "x" * 1025,
+    ])
+    def test_anything_else(self, path: str) -> None:
+        assert validate_repo_path(path)
+
+
+class TestFileValues:
+    def test_only_present_keys_come_back(self) -> None:
+        assert values_from_file({"max_files": 5}) == {"max_files": 5}
+        assert values_from_file({}) == {}
+
+    def test_unknown_wrong_typed_and_flag_only_keys_are_named_and_left_out(self) -> None:
+        ignored: list[str] = []
+        values = values_from_file(
+            {
+                "max_files": "lots",
+                "max_flies": 3,
+                "config_source": "default-branch",
+                "config_path": "other.toml",
+                "verify_findings": 0,
+                "job_summary": "",
+            },
+            ignored=ignored,
+        )
+        assert values == {"verify_findings": False}
+        assert ignored == [
+            "max_files (not an integer)",
+            "max_flies (unknown setting)",
+            "config_source (only read from flags and the environment)",
+            "config_path (only read from flags and the environment)",
+        ]
+
+    def test_restricted_files_keep_only_the_legacy_keys(self) -> None:
+        ignored: list[str] = []
+        values = values_from_file({"max_files": 0, "job_summary": False}, restricted=True, ignored=ignored)
+        assert values == {"max_files": 0}
+        assert ignored == ["job_summary (the file is in the checkout)"]
+
+    def test_hostile_key_names_are_flattened(self) -> None:
+        ignored: list[str] = []
+        values_from_file({"a\n::error::forged\r": 1, "www.evil.example/x": 1, "k" * 100: 1}, ignored=ignored)
+        assert ignored[0] == "a???error??forged? (unknown setting)"
+        assert ignored[1] == "www?evil?example?x (unknown setting)"
+        assert ignored[2] == "k" * 64 + "... (unknown setting)"
+        assert all("\n" not in item and "::" not in item for item in ignored)
+        assert display_key(3) == "3"
+
+
+class TestEnvValues:
+    def test_present_valid_values_only(self) -> None:
+        ignored: list[str] = []
+        env = {
+            "ANSWERABLE_MAX_FILES": " 7 ",
+            "ANSWERABLE_GH_TIMEOUT": "  ",
+            "ANSWERABLE_MAX_SHARDS": "many",
+            "ANSWERABLE_JOB_SUMMARY": "false",
+            "ANSWERABLE_CONFIG_SOURCE": "default-branch",
+            "ANSWERABLE_UNRELATED": "1",
+        }
+        assert values_from_env(env, ignored=ignored) == {
+            "max_files": 7, "job_summary": False, "config_source": "default-branch",
+        }
+        assert ignored == ["ANSWERABLE_MAX_SHARDS (not an integer)"]
+
+
+class TestArguments:
+    def test_nothing_given_means_nothing_set(self) -> None:
+        assert _parse() == {}
+
+    def test_booleans_have_three_states(self) -> None:
+        assert _parse("--verify-findings") == {"verify_findings": True}
+        assert _parse("--no-verify-findings") == {"verify_findings": False}
+        assert _parse("--no-job-summary") == {"job_summary": False}
+
+    @pytest.mark.parametrize(("alias", "name"), [
+        ("--skip-verification", "verify_findings"),
+        ("--skip-dedupe", "dedupe_findings"),
+        ("--skip-resolve-fixed", "resolve_fixed_threads"),
+    ])
+    def test_old_skip_flags_are_aliases_of_the_no_forms(self, alias: str, name: str) -> None:
+        assert _parse(alias) == {name: False}
+
+    def test_values_are_typed(self) -> None:
+        assert _parse("--max-files", "3", "--config-source", "default-branch", "--config-path", "x.toml") == {
+            "max_files": 3, "config_source": "default-branch", "config_path": "x.toml",
+        }
+
+    def test_invalid_values_are_reported(self) -> None:
+        parser = argparse.ArgumentParser()
+        add_arguments(parser)
+        values, problems = values_from_args(parser.parse_args(["--config-path", "../x"]))
+        assert values == {}
+        assert problems == ["--config-path: has an empty, '.' or '..' part"]
+
+    def test_bad_enum_is_a_usage_error(self) -> None:
+        parser = argparse.ArgumentParser()
+        add_arguments(parser)
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["--config-source", "head"])
+        assert exc.value.code == 2
+
+
+class TestResolve:
+    def test_defaults(self) -> None:
+        settings = Settings()
+        assert settings.max_files == 50
+        assert settings.get_bool("verify_findings") is True
+        assert settings.get_str("config_source") == "local"
+        assert settings.source("max_files") == "default"
+        assert settings == Settings.defaults()
+
+    def test_precedence_cli_env_file_profile_default(self) -> None:
+        settings = resolve([
+            ("profile", {"max_files": 1, "max_shards": 1, "gh_timeout": 1, "max_diff_chars": 1}),
+            ("file", {"max_files": 2, "max_shards": 2, "gh_timeout": 2}),
+            ("env", {"max_files": 3, "max_shards": 3}),
+            ("cli", {"max_files": 4}),
+        ])
+        assert (settings.max_files, settings.max_shards, settings.gh_timeout, settings.max_diff_chars) == (4, 3, 2, 1)
+        assert [settings.source(n) for n in ("max_files", "max_shards", "gh_timeout", "max_diff_chars")] == [
+            "cli", "env", "file", "profile",
+        ]
+        assert settings.source("max_files") == "cli"
+        assert settings.source("dedupe_findings") == "default"
+
+    def test_a_profile_loses_to_the_file(self) -> None:
+        settings = resolve([("profile", {"max_files": 9}), ("file", {"max_files": 2}), ("cli", {})])
+        assert settings.max_files == 2
+
+    def test_layer_values_are_coerced(self) -> None:
+        settings = resolve([("config", {"verify_findings": 0, "require_comment_replies": 1})])
+        assert settings.verify_findings is False
+        assert settings.require_comment_replies is True
+
+    def test_typed_getters_check_the_type(self) -> None:
+        settings = Settings()
+        with pytest.raises(TypeError):
+            settings.get_int("verify_findings")
+        with pytest.raises(KeyError):
+            settings.get_int("nope")
+        with pytest.raises(AttributeError):
+            _ = settings.nope
+        with pytest.raises(KeyError):
+            Settings({"nope": 1})
+        with pytest.raises(AttributeError):
+            settings.max_files = 3  # type: ignore[misc]
+
+    def test_replace(self) -> None:
+        settings = Settings().replace(max_files=3)
+        assert settings.max_files == 3
+        assert settings.source("max_files") == "override"
+        assert Settings().max_files == 50
+        assert "max_files" in repr(settings)
+        assert settings.as_dict()["max_files"] == 3

@@ -1,0 +1,519 @@
+"""Every setting Answerable reads, and how the layers of values combine.
+
+One table, :data:`SPECS`, declares each setting: its type and default, the
+command-line flag, the ``ANSWERABLE_<NAME>`` environment variable, the
+GitHub Action input, and whether a config file may set it (``file_ok``).
+Adding a setting is one :class:`SettingSpec` entry; the CLI, the loaders and
+:class:`Settings` pick it up from there.
+
+Values come in layers, highest first: command line, environment, config file,
+profile preset, built-in default (:func:`resolve`).  Every loader returns only
+the keys actually present, so a lower layer shows through wherever a higher
+one is silent.
+
+Some settings decide where the reviewer reads from or writes to, or whom it
+trusts.  Those are never read from a config file (``file_ok=False``): a file
+can come from a branch the pull request controls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+SettingType = Literal["int", "bool", "float", "str", "enum", "list"]
+
+ENV_PREFIX = "ANSWERABLE_"
+# Environment variables with a meaning of their own, which no setting may take.
+RESERVED_ENV_NAMES = frozenset({"ANSWERABLE_CONFIG", "ANSWERABLE_IGNORE_REPO_CONFIG"})
+
+_TRUE_WORDS = frozenset({"1", "true"})
+_FALSE_WORDS = frozenset({"0", "false"})
+
+
+def validate_repo_path(value: str) -> str | None:
+    """Return why *value* is not a plain relative path in a repository, or ``None``."""
+    if not value or len(value) > 1024:
+        return "not a path of 1 to 1024 characters"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "contains a control character"
+    if value.startswith("/") or "\\" in value:
+        return "not a relative path with forward slashes"
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        return "has an empty, '.' or '..' part"
+    return None
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    """One setting.
+
+    ``name`` is the TOML key under ``[review]`` and the attribute of
+    :class:`Settings`.  ``input`` is the GitHub Action input that sets it,
+    if any.  ``legacy`` marks the eight integer keys read since 0.1, the only
+    ones honoured from a config file inside the checkout under GitHub
+    Actions.  ``aliases`` are extra flags that set a fixed value, such as
+    ``--skip-verification`` for ``--no-verify-findings``.
+    """
+
+    name: str
+    type: SettingType
+    default: Any
+    help: str
+    file_ok: bool = True
+    input: str | None = None
+    choices: tuple[str, ...] = ()
+    aliases: tuple[tuple[str, Any], ...] = ()
+    legacy: bool = False
+    validate: Callable[[Any], str | None] | None = None
+    metavar: str | None = None
+
+    @property
+    def flag(self) -> str:
+        return "--" + self.name.replace("_", "-")
+
+    @property
+    def env(self) -> str:
+        return ENV_PREFIX + self.name.upper()
+
+
+SPECS: tuple[SettingSpec, ...] = (
+    # -- The eight legacy keys (answerable.toml [review] since 0.1) ----------
+    SettingSpec(
+        "max_diff_chars", "int", 80_000, legacy=True, input="max-diff-chars",
+        help="Diff characters sent to the model before truncation",
+    ),
+    SettingSpec(
+        "max_files", "int", 50, legacy=True, input="max-files",
+        help="Files included from the diff",
+    ),
+    SettingSpec(
+        "max_shards", "int", 1, legacy=True, input="max-shards",
+        help=(
+            "Review a diff too large for one review in up to this many parts, "
+            "each within --max-diff-chars/--max-files, instead of dropping "
+            "its largest files (1 = off)"
+        ),
+    ),
+    SettingSpec(
+        "gh_timeout", "int", 30, legacy=True, input="gh-timeout",
+        help="Timeout in seconds for each gh call",
+    ),
+    SettingSpec(
+        "require_comment_replies", "bool", False, legacy=True,
+        help=(
+            "Check-only: skip the diff review and exit 1 if any of the "
+            "reviewer's own findings (inline or overflow) lack a reply. "
+            "Ignored from files and the environment when --mode is given"
+        ),
+    ),
+    SettingSpec(
+        "verify_findings", "bool", True, legacy=True, input="verify-findings",
+        aliases=(("--skip-verification", False),),
+        help=(
+            "Run the adversarial verification pass that drops findings a "
+            "fresh session refutes (--skip-verification = --no-verify-findings)"
+        ),
+    ),
+    SettingSpec(
+        "dedupe_findings", "bool", True, legacy=True, input="dedupe-findings",
+        aliases=(("--skip-dedupe", False),),
+        help=(
+            "Run the session that drops findings repeating feedback already "
+            "on the PR (--skip-dedupe = --no-dedupe-findings)"
+        ),
+    ),
+    SettingSpec(
+        "resolve_fixed_threads", "bool", True, legacy=True, input="resolve-fixed-threads",
+        aliases=(("--skip-resolve-fixed", False),),
+        help=(
+            "Run the session that resolves the reviewer's open threads whose "
+            "defect is no longer in the current code "
+            "(--skip-resolve-fixed = --no-resolve-fixed-threads)"
+        ),
+    ),
+    # -- Config sources (flags and environment only) --------------------------
+    SettingSpec(
+        "config_source", "enum", "local", file_ok=False, input="config",
+        choices=("local", "default-branch"),
+        help=(
+            "Where the settings file comes from: 'local' (ANSWERABLE_CONFIG, "
+            "else ./answerable.toml) or 'default-branch' (--config-path read "
+            "from the repository's default branch at one commit)"
+        ),
+    ),
+    SettingSpec(
+        "config_path", "str", "answerable.toml", file_ok=False, input="config-path",
+        validate=validate_repo_path, metavar="PATH",
+        help="Path of the settings file on the default branch",
+    ),
+    # -- Report ---------------------------------------------------------------
+    SettingSpec(
+        "job_summary", "bool", True, input="job-summary",
+        help="Write a summary of the run to $GITHUB_STEP_SUMMARY when it is set",
+    ),
+)
+
+SPEC_BY_NAME: dict[str, SettingSpec] = {spec.name: spec for spec in SPECS}
+LEGACY_KEYS: tuple[str, ...] = tuple(spec.name for spec in SPECS if spec.legacy)
+# Every ANSWERABLE_* variable a setting reads (tests clear them all).
+ENV_NAMES: tuple[str, ...] = tuple(spec.env for spec in SPECS)
+
+
+def _check_table(specs: Sequence[SettingSpec]) -> None:
+    """Fail at import if the table is inconsistent."""
+    names = [spec.name for spec in specs]
+    if len(set(names)) != len(names):
+        raise AssertionError("duplicate setting name")
+    flags = [spec.flag for spec in specs] + [alias for spec in specs for alias, _ in spec.aliases]
+    if len(set(flags)) != len(flags):
+        raise AssertionError("duplicate setting flag")
+    clash = RESERVED_ENV_NAMES & {spec.env for spec in specs}
+    if clash:
+        raise AssertionError(f"setting env name clashes with {sorted(clash)}")
+    for spec in specs:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", spec.name):
+            raise AssertionError(f"bad setting name {spec.name!r}")
+        if (spec.type == "enum") != bool(spec.choices):
+            raise AssertionError(f"{spec.name}: choices go with enum settings only")
+        coerce(spec, spec.default, origin="python")
+
+
+# ---------------------------------------------------------------------------
+# Values
+# ---------------------------------------------------------------------------
+
+
+def split_list(raw: str) -> list[str]:
+    """Split a raw list value on newlines and commas; strip; drop blanks."""
+    return [item.strip() for item in re.split(r"[\n,]", raw) if item.strip()]
+
+
+def coerce(spec: SettingSpec, value: Any, *, origin: str) -> Any:
+    """Return *value* as *spec*'s type, or raise :class:`ValueError` saying why not.
+
+    *origin* is ``"toml"``, ``"env"``, ``"cli"`` or ``"python"``.  Strings
+    from the environment and the command line are parsed; TOML and Python
+    values must already have the right type, except that an integer setting
+    takes a numeric string and a boolean takes 0 or 1, as files written for
+    0.1 do.  The reason never quotes the value.
+    """
+    kind = spec.type
+    result: Any
+    if kind == "bool":
+        if isinstance(value, bool):
+            result = value
+        elif isinstance(value, int) and value in (0, 1):
+            result = bool(value)
+        elif isinstance(value, str) and origin in ("env", "cli"):
+            word = value.strip().lower()
+            if word in _TRUE_WORDS:
+                result = True
+            elif word in _FALSE_WORDS:
+                result = False
+            else:
+                raise ValueError("not true, false, 1 or 0")
+        else:
+            raise ValueError("not true, false, 1 or 0")
+    elif kind == "int":
+        if isinstance(value, bool):
+            raise ValueError("not an integer")
+        if isinstance(value, int):
+            result = value
+        elif isinstance(value, str):
+            try:
+                result = int(value.strip())
+            except ValueError:
+                raise ValueError("not an integer") from None
+        else:
+            raise ValueError("not an integer")
+    elif kind == "float":
+        if isinstance(value, bool):
+            raise ValueError("not a number")
+        if isinstance(value, int | float):
+            result = float(value)
+        elif isinstance(value, str):
+            try:
+                result = float(value.strip())
+            except ValueError:
+                raise ValueError("not a number") from None
+        else:
+            raise ValueError("not a number")
+        if not math.isfinite(result):
+            raise ValueError("not a finite number")
+    elif kind in ("str", "enum"):
+        if not isinstance(value, str):
+            raise ValueError("not text")
+        result = value.strip()
+        if kind == "enum" and result not in spec.choices:
+            raise ValueError("not one of " + ", ".join(spec.choices))
+    elif kind == "list":
+        if isinstance(value, str):
+            result = split_list(value)
+        elif isinstance(value, list | tuple) and all(isinstance(item, str) for item in value):
+            result = [item.strip() for item in value if item.strip()]
+        else:
+            raise ValueError("not a list of strings")
+    else:  # pragma: no cover - the table is checked at import
+        raise ValueError(f"unknown type {kind}")
+    if spec.validate is not None:
+        problem = spec.validate(result)
+        if problem:
+            raise ValueError(problem)
+    return result
+
+
+def _is_blank(value: Any) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def display_key(key: object) -> str:
+    """A config key as it may appear in a log line, annotation or summary:
+    letters, digits, ``_`` and ``-`` only (no dot, so never a link), at most
+    64 characters."""
+    text = re.sub(r"[^A-Za-z0-9_\-]", "?", str(key))
+    return text[:64] + ("..." if len(text) > 64 else "")
+
+
+def values_from_file(
+    section: Mapping[str, Any],
+    *,
+    restricted: bool = False,
+    ignored: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return the settings present in a config file's ``[review]`` table.
+
+    Unknown keys, values of the wrong type, keys a file may not set
+    (``file_ok=False``) and, with *restricted* (a file inside the checkout
+    under GitHub Actions), every key but the legacy eight are left out and
+    named in *ignored*.  A blank string counts as absent.
+    """
+    result: dict[str, Any] = {}
+    for key, raw in section.items():
+        spec = SPEC_BY_NAME.get(key) if isinstance(key, str) else None
+        reason: str | None = None
+        if spec is None:
+            reason = "unknown setting"
+        elif not spec.file_ok:
+            reason = "only read from flags and the environment"
+        elif restricted and not spec.legacy:
+            reason = "the file is in the checkout"
+        elif _is_blank(raw):
+            continue
+        else:
+            try:
+                result[spec.name] = coerce(spec, raw, origin="toml")
+            except ValueError as exc:
+                reason = str(exc)
+        if reason and ignored is not None:
+            ignored.append(f"{display_key(key)} ({reason})")
+    return result
+
+
+def values_from_env(
+    environ: Mapping[str, str],
+    *,
+    ignored: list[str] | None = None,
+) -> dict[str, Any]:
+    """Return the settings present in ``ANSWERABLE_<NAME>`` variables.
+
+    Blank values count as absent; invalid ones are left out and named in
+    *ignored*.
+    """
+    result: dict[str, Any] = {}
+    for spec in SPECS:
+        raw = environ.get(spec.env)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            result[spec.name] = coerce(spec, raw, origin="env")
+        except ValueError as exc:
+            if ignored is not None:
+                ignored.append(f"{spec.env} ({exc})")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add one flag per setting (and its aliases), every default ``None``.
+
+    ``None`` means "not given", so the lower layers show through.  Booleans
+    get ``--name/--no-name``; lists take one raw string, split later.
+    """
+    for spec in SPECS:
+        if spec.type == "bool":
+            parser.add_argument(
+                spec.flag, dest=spec.name, default=None,
+                action=argparse.BooleanOptionalAction, help=spec.help,
+            )
+        elif spec.type == "enum":
+            parser.add_argument(
+                spec.flag, dest=spec.name, default=None, choices=spec.choices, help=spec.help,
+            )
+        else:
+            parser.add_argument(
+                spec.flag, dest=spec.name, default=None, metavar=spec.metavar,
+                type=int if spec.type == "int" else str, help=spec.help,
+            )
+        for alias, value in spec.aliases:
+            parser.add_argument(
+                alias, dest=spec.name, default=None, action="store_const", const=value,
+                help=argparse.SUPPRESS,
+            )
+
+
+def values_from_args(namespace: argparse.Namespace) -> tuple[dict[str, Any], list[str]]:
+    """Return ``(values, problems)`` for the settings given on the command line.
+
+    *problems* are ``"--flag: reason"`` lines for values that fail
+    validation; the caller turns them into a usage error.
+    """
+    values: dict[str, Any] = {}
+    problems: list[str] = []
+    for spec in SPECS:
+        raw = getattr(namespace, spec.name, None)
+        if raw is None or _is_blank(raw):
+            continue
+        try:
+            values[spec.name] = coerce(spec, raw, origin="cli")
+        except ValueError as exc:
+            problems.append(f"{spec.flag}: {exc}")
+    return values, problems
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+class Settings:
+    """Resolved values for every setting in :data:`SPECS`.
+
+    Read a value as an attribute (``settings.max_files``) or with a typed
+    getter (``settings.get_int("max_files")``), which also checks that the
+    setting has that type.  :meth:`source` says which layer gave it:
+    ``"cli"``, ``"env"``, ``"file"``, ``"config"`` (file or environment,
+    from a loader that merges both), ``"profile"``, ``"default"`` or
+    ``"override"`` (set in Python).
+    """
+
+    __slots__ = ("_sources", "_values")
+    _values: dict[str, Any]
+    _sources: dict[str, str]
+
+    def __init__(
+        self,
+        values: Mapping[str, Any] | None = None,
+        sources: Mapping[str, str] | None = None,
+    ) -> None:
+        resolved: dict[str, Any] = {}
+        origin: dict[str, str] = {}
+        for spec in SPECS:
+            default = spec.default
+            resolved[spec.name] = list(default) if isinstance(default, list) else default
+            origin[spec.name] = "default"
+        for name, value in (values or {}).items():
+            known = SPEC_BY_NAME.get(name)
+            if known is None:
+                raise KeyError(f"unknown setting {name!r}")
+            resolved[name] = coerce(known, value, origin="python")
+            origin[name] = (sources or {}).get(name, "override")
+        object.__setattr__(self, "_values", resolved)
+        object.__setattr__(self, "_sources", origin)
+
+    @classmethod
+    def defaults(cls) -> Settings:
+        return cls()
+
+    def replace(self, **values: Any) -> Settings:
+        """A copy with *values* set (source ``"override"``)."""
+        merged = dict(self._values)
+        sources = dict(self._sources)
+        for name, value in values.items():
+            merged[name] = value
+            sources[name] = "override"
+        return Settings(merged, sources)
+
+    def __getattr__(self, name: str) -> Any:
+        values = object.__getattribute__(self, "_values")
+        if name in values:
+            return values[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("Settings is read-only; use replace()")
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Settings) and self._values == other._values
+
+    def __hash__(self) -> int:
+        return hash(tuple(sorted((k, repr(v)) for k, v in self._values.items())))
+
+    def __repr__(self) -> str:
+        changed = {k: v for k, v in self._values.items() if self._sources[k] != "default"}
+        return f"Settings({changed!r})"
+
+    def get(self, name: str) -> Any:
+        if name not in self._values:
+            raise KeyError(f"unknown setting {name!r}")
+        return self._values[name]
+
+    def source(self, name: str) -> str:
+        if name not in self._sources:
+            raise KeyError(f"unknown setting {name!r}")
+        return self._sources[name]
+
+    def _typed(self, name: str, *kinds: SettingType) -> Any:
+        spec = SPEC_BY_NAME.get(name)
+        if spec is None:
+            raise KeyError(f"unknown setting {name!r}")
+        if spec.type not in kinds:
+            raise TypeError(f"setting {name!r} is {spec.type}, not {'/'.join(kinds)}")
+        return self._values[name]
+
+    def get_int(self, name: str) -> int:
+        return int(self._typed(name, "int"))
+
+    def get_bool(self, name: str) -> bool:
+        return bool(self._typed(name, "bool"))
+
+    def get_float(self, name: str) -> float:
+        return float(self._typed(name, "float"))
+
+    def get_str(self, name: str) -> str:
+        return str(self._typed(name, "str", "enum"))
+
+    def get_list(self, name: str) -> list[str]:
+        return list(self._typed(name, "list"))
+
+    def as_dict(self) -> dict[str, Any]:
+        return dict(self._values)
+
+
+def resolve(layers: Iterable[tuple[str, Mapping[str, Any] | None]]) -> Settings:
+    """Combine *layers*, given lowest first, over the built-in defaults.
+
+    Each layer is ``(source name, values)``; a later layer wins wherever it
+    has a key.  The usual order is ``profile``, ``file``, ``env``, ``cli``
+    (a loader that merges file and environment passes one ``config`` layer).
+    A profile preset therefore loses to a value set in the file, even when
+    the profile itself was chosen on the command line.
+    """
+    values: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for source, layer in layers:
+        for name, value in (layer or {}).items():
+            values[name] = value
+            sources[name] = source
+    return Settings(values, sources)
+
+
+_check_table(SPECS)

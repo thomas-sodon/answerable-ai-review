@@ -6,17 +6,65 @@ inline review comments, managing review threads, and listing issues.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
+import re
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import quote
+
+from answerable.settings import validate_repo_path
 
 logger = logging.getLogger("answerable")
 
 
 class GitHubError(Exception):
-    """Raised when a GitHub CLI operation fails."""
+    """Raised when a GitHub CLI operation fails.
+
+    ``status`` is the HTTP status gh reported (``gh: Not Found (HTTP 404)``),
+    or ``None`` when there was none, as for a timeout.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+_HTTP_STATUS_RE = re.compile(r"\(HTTP (\d{3})\)")
+# A commit ID: SHA-1 (40 hex digits) or SHA-256 (64).
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+@dataclass(frozen=True)
+class BranchHead:
+    """A branch and the commit it pointed at when read."""
+
+    name: str
+    sha: str
+
+
+@dataclass(frozen=True)
+class PRMeta:
+    """A pull request's metadata, from one ``gh pr view`` call.
+
+    Text fields are as GitHub returns them (``""`` when absent).
+    ``author_login`` is gh's login, which for an app is ``app/<slug>``.
+    """
+
+    title: str = ""
+    body: str = ""
+    is_draft: bool = False
+    labels: tuple[str, ...] = field(default_factory=tuple)
+    author_login: str = ""
+    author_is_bot: bool = False
+    base_ref: str = ""
+    head_sha: str = ""
+    head_ref: str = ""
+    is_cross_repository: bool = False
 
 
 # GitHub refuses ``resolveReviewThread`` and ``unresolveReviewThread`` with
@@ -86,6 +134,23 @@ class CodeHost(Protocol):
 
     def get_pr_base_branch(self, pr_number: int) -> str | None: ...
 
+    def get_default_branch_sha(self) -> BranchHead: ...
+
+    def get_file_text(
+        self, path: str, sha: str, *, max_bytes: int = ...,
+    ) -> str | None: ...
+
+    def get_pr_meta(self, pr_number: int) -> PRMeta: ...
+
+
+# Largest file get_file_text returns by default.
+DEFAULT_MAX_FILE_BYTES = 64 * 1024
+
+
+def quote_path(path: str) -> str:
+    """URL-encode each ``/``-separated part of *path* for a REST endpoint."""
+    return "/".join(quote(part, safe="") for part in path.split("/"))
+
 
 class GitHubClient:
     """GitHub CLI (``gh``) client for code review operations."""
@@ -131,7 +196,10 @@ class GitHubClient:
                 parts.append(f"stderr: {stderr.strip()}")
             if stdout.strip():
                 parts.append(f"stdout: {stdout.strip()}")
-            raise GitHubError("\n".join(parts)) from exc
+            match = _HTTP_STATUS_RE.search(stderr)
+            raise GitHubError(
+                "\n".join(parts), status=int(match.group(1)) if match else None,
+            ) from exc
         except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
             raise GitHubError(str(exc)) from exc
 
@@ -237,6 +305,120 @@ class GitHubClient:
         except (GitHubError, json.JSONDecodeError):
             logger.warning("Failed to fetch PR base branch", exc_info=True)
         return None
+
+    def _require_repo(self) -> str:
+        if self._valid_repo_parts() is None or self._repo is None:
+            raise GitHubError("No valid owner/repo configured")
+        return self._repo
+
+    def _api_json(self, endpoint: str) -> Any:
+        """GET *endpoint* and return its JSON, raising :class:`GitHubError`."""
+        result = self._run(["gh", "api", endpoint])
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise GitHubError(f"gh api {endpoint} returned invalid JSON") from exc
+
+    def get_default_branch_sha(self) -> BranchHead:
+        """Return the repository's default branch and the commit it points at.
+
+        Read once per run, so every trusted file comes from the same commit.
+        The branch is resolved as ``heads/<name>``, never as a bare name that
+        a tag could shadow.  Raises :class:`GitHubError` on any failure.
+        """
+        repo = self._require_repo()
+        data = self._api_json(f"repos/{repo}")
+        branch = data.get("default_branch") if isinstance(data, dict) else None
+        if not isinstance(branch, str) or not branch or len(branch) > 255 or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in branch
+        ):
+            raise GitHubError(f"Could not read the default branch of {repo}")
+        result = self._run([
+            "gh", "api",
+            "-H", "Accept: application/vnd.github.sha",
+            f"repos/{repo}/commits/heads/{quote_path(branch)}",
+        ])
+        sha = result.stdout.strip()
+        if not _COMMIT_SHA_RE.fullmatch(sha):
+            raise GitHubError(f"Could not read the head commit of {repo}'s default branch")
+        return BranchHead(name=branch, sha=sha)
+
+    def get_file_text(
+        self, path: str, sha: str, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    ) -> str | None:
+        """Return the UTF-8 text of *path* at commit *sha*, or ``None`` if absent.
+
+        Only a 404 means absent; call it after a read of the repository has
+        succeeded, so a 404 is the file's.  Anything but a plain file (a
+        directory, symlink or submodule), a file over *max_bytes*, content that
+        is not base64 or not UTF-8, and any other error raise
+        :class:`GitHubError`.
+        """
+        repo = self._require_repo()
+        problem = validate_repo_path(path)
+        if problem:
+            raise GitHubError(f"Not a repository path ({problem})")
+        if not _COMMIT_SHA_RE.fullmatch(sha):
+            raise GitHubError("Not a commit ID")
+        endpoint = f"repos/{repo}/contents/{quote_path(path)}?ref={sha}"
+        try:
+            data = self._api_json(endpoint)
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(data, dict) or data.get("type") != "file":
+            raise GitHubError(f"{path} is not a file")
+        size = data.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise GitHubError(f"{path} has no size")
+        if size > max_bytes:
+            raise GitHubError(f"{path} is {size} bytes, over the {max_bytes}-byte limit")
+        content = data.get("content")
+        if data.get("encoding") != "base64" or not isinstance(content, str):
+            raise GitHubError(f"{path} did not come back as base64")
+        try:
+            raw = base64.b64decode("".join(content.split()), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise GitHubError(f"{path} did not come back as base64") from exc
+        if len(raw) > max_bytes:
+            raise GitHubError(f"{path} is over the {max_bytes}-byte limit")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GitHubError(f"{path} is not UTF-8 text") from exc
+
+    def get_pr_meta(self, pr_number: int) -> PRMeta:
+        """Return the PR's metadata (never its files), raising on failure."""
+        data = self._view_pr(
+            pr_number,
+            "title,body,isDraft,labels,author,baseRefName,headRefOid,"
+            "headRefName,isCrossRepository",
+        )
+
+        def text(key: str) -> str:
+            value = data.get(key)
+            return value if isinstance(value, str) else ""
+
+        author = data.get("author")
+        author = author if isinstance(author, dict) else {}
+        login = author.get("login")
+        labels = data.get("labels")
+        return PRMeta(
+            title=text("title"),
+            body=text("body"),
+            is_draft=data.get("isDraft") is True,
+            labels=tuple(
+                label["name"] for label in (labels if isinstance(labels, list) else [])
+                if isinstance(label, dict) and isinstance(label.get("name"), str)
+            ),
+            author_login=login if isinstance(login, str) else "",
+            author_is_bot=author.get("is_bot") is True,
+            base_ref=text("baseRefName"),
+            head_sha=text("headRefOid"),
+            head_ref=text("headRefName"),
+            is_cross_repository=data.get("isCrossRepository") is True,
+        )
 
     def _valid_repo_parts(self) -> tuple[str, str] | None:
         """Split repo into (owner, name). Returns None if format is invalid."""

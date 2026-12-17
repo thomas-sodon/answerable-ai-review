@@ -30,6 +30,7 @@ from answerable.sdk import (
     RunStats,
     query,
 )
+from answerable.settings import Settings
 from answerable.shard import (
     ShardPlan,
     is_noise_chunk,
@@ -944,25 +945,45 @@ class PRReviewer:
         self,
         github_repo: str,
         *,
-        gh_timeout: int = 30,
-        max_diff_chars: int = 80_000,
-        max_files: int = 50,
-        max_shards: int = 1,
+        gh_timeout: int | None = None,
+        max_diff_chars: int | None = None,
+        max_files: int | None = None,
+        max_shards: int | None = None,
         code_host: CodeHost | None = None,
-        verify_findings: bool = True,
-        dedupe_findings: bool = True,
-        resolve_fixed: bool = True,
+        verify_findings: bool | None = None,
+        dedupe_findings: bool | None = None,
+        resolve_fixed: bool | None = None,
+        settings: Settings | None = None,
     ) -> None:
+        """Set up a reviewer for *github_repo*.
+
+        *settings* holds every setting (:mod:`answerable.settings`); the
+        legacy keyword arguments, where given, override it.  Without either,
+        each setting has its built-in default.
+        """
+        overrides = {
+            name: value for name, value in (
+                ("gh_timeout", gh_timeout),
+                ("max_diff_chars", max_diff_chars),
+                ("max_files", max_files),
+                ("max_shards", max_shards),
+                ("verify_findings", verify_findings),
+                ("dedupe_findings", dedupe_findings),
+                ("resolve_fixed_threads", resolve_fixed),
+            ) if value is not None
+        }
+        base = settings if settings is not None else Settings()
+        self.settings = base.replace(**overrides) if overrides else base
         self._repo = github_repo
         self.stats = RunStats()
-        self._verify_findings = verify_findings
-        self._dedupe_findings = dedupe_findings
-        self._resolve_fixed = resolve_fixed
-        self._max_diff_chars = max_diff_chars
-        self._max_files = max_files
-        self._max_shards = max_shards
+        self._verify_findings = self.settings.get_bool("verify_findings")
+        self._dedupe_findings = self.settings.get_bool("dedupe_findings")
+        self._resolve_fixed = self.settings.get_bool("resolve_fixed_threads")
+        self._max_diff_chars = self.settings.get_int("max_diff_chars")
+        self._max_files = self.settings.get_int("max_files")
+        self._max_shards = self.settings.get_int("max_shards")
         self._host = code_host or GitHubClient(
-            github_repo, timeout=gh_timeout,
+            github_repo, timeout=self.settings.get_int("gh_timeout"),
         )
 
     # ------------------------------------------------------------------
