@@ -1,0 +1,1317 @@
+"""The gate policy: what fails a run, what may relax it, and whose answers count.
+
+Attack cases: someone other than the reviewer writes, edits or answers a
+finding to lower its severity, mark it pre-existing or answer it; an error
+tries to pass for one ``on-error: warn`` allows; another pull request at the
+same head commit hides behind this one's passing check.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from claude_agent_sdk import ProcessError, ResultError
+from hosts import (
+    HEAD_SHA,
+    MAINTAINER,
+    OUTSIDER,
+    PR_AUTHOR,
+    REVIEWER,
+    actor_node,
+    comment_node,
+    pr_meta,
+    trusted,
+    written,
+)
+
+from answerable import cli
+from answerable.answers import MAX_PERMISSION_LOOKUPS, AnswerAuthors, is_tracked_reply
+from answerable.caps import SessionCapError
+from answerable.gate import ExitInputs, Result, decide_exit
+from answerable.github import (
+    BranchHead,
+    CommentRecord,
+    DiffTooLargeError,
+    GitHubClient,
+    GitHubError,
+    PRMeta,
+    ReviewRecord,
+)
+from answerable.identity import UNKNOWN_AUTHORSHIP, Actor, Authorship
+from answerable.markers import (
+    _AUTO_RESOLVED_MARKER,
+    _DEFECT_PERSISTS_MARKER,
+    MAX_PRE_HANDLES,
+    MAX_REVIEW_MARKER_BYTES,
+    REVIEW_MARKER,
+    ReviewStamp,
+    finding_marker,
+    parse_marker,
+    pre_handles,
+    pre_handles_value,
+)
+from answerable.onerror import allowed_error
+from answerable.pinning import HeadMovedError
+from answerable.policy import DEFAULT_FOOTER, GatePolicy, gate_severity, stricter_severity
+from answerable.review import (
+    _OVERFLOW_ACK_SENTINEL,
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
+    ACK_AUTHOR,
+    MAX_SAME_HEAD_PRS,
+    AnswerError,
+    PostReviewResult,
+    PRReviewer,
+    ReviewFinding,
+    ReviewThread,
+    UnrepliedComments,
+    _overflow_fingerprint,
+    _parse_overflow_findings,
+)
+from answerable.sdk import DisallowedToolError, RunStats
+from answerable.settings import Settings, validate_login, values_from_env, values_from_file
+
+TITLE = "Division by zero in parser"
+ICON = {"bug": "\U0001f41b", "suggestion": "\U0001f4a1", "nit": "\u270f\ufe0f"}
+HELPER_BOT = Actor("helper[bot]", True)
+SHA = "e" * 40
+DIFF = """\
+diff --git a/a.py b/a.py
+index 1111111..2222222 100644
+--- a/a.py
++++ b/a.py
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+"""
+_UNSET = object()
+
+
+# -- Settings ---------------------------------------------------------------------------------------
+
+
+class TestSettings:
+    @pytest.mark.parametrize("settings", [Settings(), None, MagicMock()])
+    def test_the_defaults_are_the_old_gate(self, settings: object) -> None:
+        policy = GatePolicy.from_settings(settings)
+        assert policy == GatePolicy()
+        assert (policy.fail_on, policy.fail_on_new_findings, policy.observe, policy.on_error) == (
+            "nit", True, False, "fail",
+        )
+        assert (policy.fail_on_incomplete, policy.resolvers, policy.answer_authors) == (
+            False, "any", "any",
+        )
+        assert policy.bot_login is None
+
+    def test_values(self) -> None:
+        settings = Settings().replace(
+            fail_on="bug", fail_on_new_findings=False, observe=True, on_error="warn",
+            fail_on_incomplete=True, resolvers="has-reply", answer_authors="write-access",
+            pre_existing="non-blocking", bot_login="Helper[bot]",
+        )
+        assert GatePolicy.from_settings(settings) == GatePolicy(
+            fail_on="bug", fail_on_new_findings=False, observe=True, on_error="warn",
+            fail_on_incomplete=True, resolvers="has-reply", answer_authors="write-access",
+            pre_existing="non-blocking", bot_login=HELPER_BOT,
+        )
+
+    @pytest.mark.parametrize(("name", "value"), [
+        ("fail_on", "critical"), ("on_error", "ignore"), ("resolvers", "nobody"),
+        ("answer_authors", "bots"), ("bot_login", "not a login"),
+    ])
+    def test_odd_values_are_refused(self, name: str, value: str) -> None:
+        with pytest.raises(ValueError):
+            Settings().replace(**{name: value})
+
+    def test_bot_login_is_never_read_from_a_settings_file(self) -> None:
+        ignored: list[str] = []
+        values = values_from_file({"bot_login": "helper[bot]", "fail_on": "bug"}, ignored=ignored)
+        assert values == {"fail_on": "bug"}
+        assert ignored == ["bot_login (only read from flags and the environment)"]
+
+    def test_the_gate_settings_come_from_the_environment(self) -> None:
+        env = {
+            "ANSWERABLE_FAIL_ON": "suggestion", "ANSWERABLE_OBSERVE": "true",
+            "ANSWERABLE_ON_ERROR": "warn", "ANSWERABLE_BOT_LOGIN": "helper[bot]",
+        }
+        assert values_from_env(env) == {
+            "fail_on": "suggestion", "observe": True, "on_error": "warn", "bot_login": "helper[bot]",
+        }
+
+    @pytest.mark.parametrize(("value", "ok"), [
+        ("", True), ("helper[bot]", True), ("octocat", True), ("app/helper", True),
+        ("not a login", False), ("x" * 200, False), ("bad[bot]name", False),
+    ])
+    def test_bot_login_is_one_login(self, value: str, ok: bool) -> None:
+        assert (validate_login(value) is None) is ok
+
+
+# -- What blocks ------------------------------------------------------------------------------------
+
+
+class TestBlocks:
+    @pytest.mark.parametrize(("fail_on", "severity", "blocks"), [
+        ("nit", "nit", True), ("nit", "suggestion", True), ("nit", "bug", True),
+        ("suggestion", "nit", False), ("suggestion", "suggestion", True), ("suggestion", "bug", True),
+        ("bug", "nit", False), ("bug", "suggestion", False), ("bug", "bug", True),
+    ])
+    def test_at_fail_on_or_above(self, fail_on: str, severity: str, blocks: bool) -> None:
+        assert GatePolicy(fail_on=fail_on).blocks(severity) is blocks
+
+    @pytest.mark.parametrize("severity", [None, "", "critical", "BUG", 3, MagicMock()])
+    def test_an_unknown_severity_blocks_at_every_fail_on(self, severity: object) -> None:
+        assert GatePolicy(fail_on="bug").blocks(severity) is True
+
+    def test_pre_existing_only_under_non_blocking(self) -> None:
+        relaxed = GatePolicy(fail_on="nit", pre_existing="non-blocking")
+        assert relaxed.blocks("bug", pre_existing=True) is False
+        assert relaxed.blocks(None, pre_existing=True) is False
+        assert GatePolicy().blocks("nit", pre_existing=True) is True
+        for odd in (1, "1", "true", MagicMock()):
+            assert relaxed.blocks("bug", pre_existing=odd) is True
+
+    def test_a_revised_finding_is_judged_by_the_higher_severity(self) -> None:
+        lowered = _finding(severity="nit", reported_severity="bug")
+        raised = _finding(severity="bug", reported_severity="nit")
+        plain = _finding(severity="nit")
+        assert (gate_severity(lowered), gate_severity(raised), gate_severity(plain)) == ("bug", "bug", "nit")
+        policy = GatePolicy(fail_on="bug")
+        assert policy.blocks_finding(lowered) is True
+        assert policy.blocks_finding(raised) is True
+        assert policy.blocks_finding(plain) is False
+
+    def test_stricter_severity(self) -> None:
+        assert stricter_severity("nit", "") == "nit"
+        assert stricter_severity("nit", "suggestion", "nit") == "suggestion"
+        assert stricter_severity("nit", "bogus") is None
+        assert stricter_severity() is None
+
+    def test_the_default_footer_is_the_old_text(self) -> None:
+        assert DEFAULT_FOOTER == "\n\n---\n*AI-generated review by Answerable — new findings fail this check*"
+        assert GatePolicy().footer() == DEFAULT_FOOTER
+        assert GatePolicy(fail_on="nit", on_error="warn", answer_authors="humans").footer() == DEFAULT_FOOTER
+
+    @pytest.mark.parametrize(("policy", "tail"), [
+        (GatePolicy(fail_on="bug"), "new bugs fail this check"),
+        (GatePolicy(fail_on="suggestion"), "new bugs and suggestions fail this check"),
+        (GatePolicy(fail_on_new_findings=False, fail_on="bug"), "new findings do not fail this check"),
+        (GatePolicy(observe=True, fail_on_new_findings=False), "observe mode: findings do not fail this check"),
+    ])
+    def test_the_footer_says_what_fails(self, policy: GatePolicy, tail: str) -> None:
+        assert policy.footer() == f"\n\n---\n*AI-generated review by Answerable — {tail}*"
+
+
+# -- decide_exit ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("inputs", "code", "result"), [
+    # An allowed error passes a review, and nothing else.
+    (ExitInputs(mode="review", error="ResultError", error_allowed=True), 0, Result.ERROR_ALLOWED),
+    (ExitInputs(mode="review", error="ResultError", error_allowed=True, blocking_posted=1), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="review", error="ResultError", error_allowed=True, unusable=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="review", unusable=True, error_allowed=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="dry-run", error="GitHubError", error_allowed=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="replies", error="GitHubError", error_allowed=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="review", error="GitHubError"), 1, Result.FAILED_ERROR),
+    # Errors fail under observe.
+    (ExitInputs(mode="review", error="GitHubError", observe=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="replies", tampered=True, observe=True), 1, Result.FAILED_ERROR),
+    # Findings.
+    (ExitInputs(mode="review", blocking_posted=2), 1, Result.FAILED_FINDINGS),
+    (ExitInputs(mode="review", blocking_posted=2, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
+    (ExitInputs(mode="review", blocking_posted=2, fail_on_new_findings=False), 0, Result.PASSED),
+    (ExitInputs(mode="dry-run", blocking_posted=2, fail_on_new_findings=False), 0, Result.PASSED),
+    # Incomplete.
+    (ExitInputs(mode="review", incomplete=True), 0, Result.PASSED),
+    (ExitInputs(mode="review", incomplete=True, fail_on_incomplete=True), 1, Result.FAILED_INCOMPLETE),
+    (ExitInputs(mode="review", incomplete=True, fail_on_incomplete=True, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
+    (ExitInputs(mode="review", blocking_posted=1, incomplete=True, fail_on_incomplete=True), 1, Result.FAILED_FINDINGS),
+    (ExitInputs(mode="review", blocking_posted=1, fail_on_new_findings=False, incomplete=True,
+                fail_on_incomplete=True), 1, Result.FAILED_INCOMPLETE),
+    (ExitInputs(mode="review", skipped=True, incomplete=True, fail_on_incomplete=True), 0, Result.SKIPPED),
+    # Replies mode.
+    (ExitInputs(mode="replies", blocking_unanswered=1), 1, Result.FAILED_UNANSWERED),
+    (ExitInputs(mode="replies", blocking_unanswered=1, fail_on_new_findings=False), 1, Result.FAILED_UNANSWERED),
+    (ExitInputs(mode="replies", blocking_unanswered=1, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
+    (ExitInputs(mode="replies", withheld=1), 1, Result.WITHHELD),
+    (ExitInputs(mode="replies", withheld=1, blocking_unanswered=1), 1, Result.FAILED_UNANSWERED),
+    (ExitInputs(mode="replies", withheld=1, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
+    (ExitInputs(mode="replies", incomplete=True, fail_on_incomplete=True), 0, Result.PASSED),
+])
+def test_decide_exit(inputs: ExitInputs, code: int, result: Result) -> None:
+    assert decide_exit(inputs) == (code, result)
+
+
+# -- Markers ----------------------------------------------------------------------------------------
+
+
+class TestMarkers:
+    def test_was_is_written_only_when_verification_changed_the_severity(self) -> None:
+        assert finding_marker("nit", "logic", False, reported="bug") == (
+            "<!-- answerable:finding v=1 sev=nit cat=logic pre=0 was=bug -->"
+        )
+        assert "was=" not in finding_marker("nit", reported="nit")
+        assert "was=" not in finding_marker("nit")
+        assert "was=" not in finding_marker("nit", reported="not a value!")
+
+    def test_the_review_marker_lists_pre_existing_handles(self) -> None:
+        stamp = ReviewStamp(sha=HEAD_SHA)
+        line = stamp.line(
+            inline=0, overflow=2, body_above="",
+            pre=["of-0000000b", "of-0000000a", "of-0000000a", "nope", "of-ZZZZZZZZ", "of-1"],
+        )
+        marker = parse_marker(line, REVIEW_MARKER)
+        assert marker is not None and marker.get("pre") == "of-0000000a,of-0000000b"
+        assert pre_handles(marker) == {"of-0000000a", "of-0000000b"}
+        assert "pre=" not in stamp.line(inline=0, overflow=0, body_above="")
+
+    def test_the_pre_list_is_capped_and_fits_the_marker_room(self) -> None:
+        handles = [f"of-{n:08x}" for n in range(MAX_PRE_HANDLES + 5)]
+        assert len(pre_handles_value(handles).split(",")) == MAX_PRE_HANDLES
+        line = ReviewStamp(
+            sha="f" * 64, patch="f" * 64, merge_base="f" * 64, cfg="f" * 64, complete=True, key="k",
+        ).line(inline=999_999_999, overflow=999_999_999, body_above="", pre=handles)
+        assert len(line) <= MAX_REVIEW_MARKER_BYTES
+        assert parse_marker(line, REVIEW_MARKER) is not None
+
+    def test_pre_handles_reads_only_handles(self) -> None:
+        marker = parse_marker("<!-- answerable:review v=1 pre=of-0000000a,evil,of-0000000b -->", REVIEW_MARKER)
+        assert pre_handles(marker) == {"of-0000000a", "of-0000000b"}
+        assert pre_handles(None) == frozenset()
+        assert pre_handles(parse_marker("<!-- answerable:review v=1 -->", REVIEW_MARKER)) == frozenset()
+
+
+# -- on-error: warn ---------------------------------------------------------------------------------
+
+
+def _result_error(
+    status: object = None, *, errors: tuple[str, ...] = (), result: str | None = None,
+    reason: str | None = None, subtype: str = "success",
+) -> ResultError:
+    data: dict[str, Any] = {"subtype": subtype, "is_error": True}
+    if status is not None:
+        data["api_error_status"] = status
+    if errors:
+        data["errors"] = list(errors)
+    if result is not None:
+        data["result"] = result
+    if reason is not None:
+        data["terminal_reason"] = reason
+    return ResultError("Command failed with exit code 1", data, exit_code=1)
+
+
+def _gh_error(stderr: str = "", stdout: str = "", status: int | None = None) -> GitHubError:
+    parts = ["gh command failed (exit 1): ['gh', 'pr', 'diff', '1']"]
+    if stderr:
+        parts.append(f"stderr: {stderr}")
+    if stdout:
+        parts.append(f"stdout: {stdout}")
+    return GitHubError("\n".join(parts), status=status)
+
+
+def _caused(error: GitHubError, cause: BaseException) -> GitHubError:
+    error.__cause__ = cause
+    return error
+
+
+class TestAllowedErrors:
+    @pytest.mark.parametrize("exc", [
+        _result_error(401, reason="api_error", result="API Error: 401 invalid x-api-key"),
+        _result_error(403),
+        _result_error(429, reason="api_error"),
+        _result_error(reason="api_error", result="API Error: Your credit balance is too low to access the API."),
+        _result_error(errors=("Invalid API key · Please run /login",)),
+        _result_error(errors=("OAuth token has expired",)),
+        ProcessError("Command failed with exit code 1", exit_code=1, stderr="Error: Invalid API key"),
+    ])
+    def test_claude_without_a_credential_credit_or_quota(self, exc: BaseException) -> None:
+        for stage in ("start", "fetch", "review"):
+            assert allowed_error(exc, stage=stage) == "anthropic"
+
+    @pytest.mark.parametrize("exc", [
+        _result_error(500, reason="api_error", result="API Error: 500 internal"),
+        _result_error(529, reason="api_error", result="API Error: overloaded"),
+        _result_error(400, reason="api_error", result="API Error: prompt is too long"),
+        _result_error(True),
+        # The result text of a run that did not end on an API error is the model's.
+        _result_error(result="Your credit balance is too low", reason="completed"),
+        _result_error(result="Invalid API key"),
+        _result_error(subtype="error_max_turns"),
+        ProcessError("Command failed with exit code 1", exit_code=1, stderr="Segmentation fault"),
+        RuntimeError("Invalid API key"),
+        ValueError("credit balance is too low"),
+        SessionCapError("turns", "credit balance is too low"),
+        DisallowedToolError("Invalid API key"),
+        AnswerError("unusable answer: Invalid API key"),
+        TimeoutError(),
+        GitHubError("credit balance is too low"),
+    ])
+    def test_nothing_else_from_claude(self, exc: BaseException) -> None:
+        assert allowed_error(exc, stage="review") is None
+
+    @pytest.mark.parametrize("exc", [
+        GitHubError("x", status=500),
+        GitHubError("x", status=502),
+        GitHubError("x", status=503),
+        _gh_error("HTTP 502: Bad Gateway (https://api.github.com/graphql)"),
+        _gh_error("error connecting to api.github.com"),
+        _gh_error("Post \"https://api.github.com/graphql\": dial tcp: i/o timeout"),
+        _caused(GitHubError("Command timed out"), subprocess.TimeoutExpired("gh", 30)),
+    ])
+    def test_github_failing_while_the_pull_request_is_read(self, exc: GitHubError) -> None:
+        assert allowed_error(exc, stage="fetch") == "github"
+        for stage in ("start", "review", "done", None, MagicMock()):
+            assert allowed_error(exc, stage=stage) is None
+
+    @pytest.mark.parametrize("exc", [
+        GitHubError("x", status=404),
+        GitHubError("x", status=403),
+        GitHubError("x", status=422),
+        GitHubError("x", status=406),
+        GitHubError("x", status=499),
+        GitHubError("x", status=600),
+        DiffTooLargeError("too large", status=406),
+        HeadMovedError("the head moved", status=502),
+        GitHubError("HTTP 502"),
+        _gh_error(stdout="HTTP 502 error connecting to"),
+        _gh_error("gh: Not Found (HTTP 404)"),
+        _caused(GitHubError("No such file"), FileNotFoundError("gh")),
+    ])
+    def test_nothing_else_from_github(self, exc: GitHubError) -> None:
+        assert allowed_error(exc, stage="fetch") is None
+
+
+# -- Whose answers count ----------------------------------------------------------------------------
+
+
+class TestAnswerAuthors:
+    def test_any_counts_everyone(self) -> None:
+        authors = AnswerAuthors("any")
+        for by in (UNKNOWN_AUTHORSHIP, written(HELPER_BOT), written(PR_AUTHOR, edited_by=OUTSIDER)):
+            assert authors.counts(by) is True
+
+    @pytest.mark.parametrize(("by", "counts"), [
+        (written(PR_AUTHOR), True),
+        (written(PR_AUTHOR, edited_by=OUTSIDER), True),
+        (written(PR_AUTHOR, edited_by=PR_AUTHOR), True),
+        (written(HELPER_BOT), False),
+        (written(REVIEWER), False),
+        (written(PR_AUTHOR, edited_by=HELPER_BOT), False),
+        (Authorship(author=PR_AUTHOR, edited=True, editor=None), False),
+        (UNKNOWN_AUTHORSHIP, False),
+        (written(None), False),
+    ])
+    def test_humans(self, by: Authorship, counts: bool) -> None:
+        assert AnswerAuthors("humans").counts(by) is counts
+
+    def test_write_access_people(self) -> None:
+        has_push = MagicMock(side_effect=lambda login: login == "maintainer")
+        authors = AnswerAuthors("write-access", has_push=has_push)
+        assert authors.counts(written(MAINTAINER)) is True
+        assert authors.counts(written(PR_AUTHOR)) is False
+        assert authors.counts(written(MAINTAINER, edited_by=PR_AUTHOR)) is False
+        assert authors.counts(written(PR_AUTHOR, edited_by=MAINTAINER)) is False
+        assert authors.counts(UNKNOWN_AUTHORSHIP) is False
+        assert authors.counts(written(MAINTAINER)) is True
+        assert sorted(c.args[0] for c in has_push.call_args_list) == ["maintainer", "pr-author"]
+
+    def test_write_access_bots_only_the_bot_login(self) -> None:
+        has_push = MagicMock(return_value=True)
+        assert AnswerAuthors("write-access", bot=HELPER_BOT, has_push=has_push).counts(written(HELPER_BOT))
+        for bot in (None, Actor("other[bot]", True), Actor("helper", False)):
+            authors = AnswerAuthors("write-access", bot=bot, has_push=has_push)
+            assert authors.counts(written(HELPER_BOT)) is False
+            assert authors.counts(written(REVIEWER)) is False
+        has_push.assert_not_called()
+
+    @pytest.mark.parametrize("answer", [MagicMock(), "true", 1, None, GitHubError("HTTP 502")])
+    def test_anything_but_true_is_no_push_access(self, answer: object) -> None:
+        has_push = MagicMock()
+        if isinstance(answer, BaseException):
+            has_push.side_effect = answer
+        else:
+            has_push.return_value = answer
+        authors = AnswerAuthors("write-access", has_push=has_push)
+        assert authors.counts(written(MAINTAINER)) is False
+        assert authors.counts(written(MAINTAINER)) is False
+        has_push.assert_called_once()
+
+    def test_permission_reads_are_capped(self) -> None:
+        has_push = MagicMock(return_value=True)
+        authors = AnswerAuthors("write-access", has_push=has_push)
+        people = [Actor(f"person-{n}", False) for n in range(MAX_PERMISSION_LOOKUPS + 3)]
+        counted = [authors.counts(written(p)) for p in people]
+        assert counted == [True] * MAX_PERMISSION_LOOKUPS + [False] * 3
+        assert has_push.call_count == MAX_PERMISSION_LOOKUPS
+
+    def test_an_unknown_mode_is_the_strictest(self) -> None:
+        authors = AnswerAuthors("bogus", has_push=lambda login: False)
+        assert authors.mode == "write-access"
+        assert authors.counts(written(PR_AUTHOR)) is False
+
+    def test_tracked_reply(self) -> None:
+        assert is_tracked_reply("Tracked in #12 — this finding was disputed")
+        for body in ("tracked in #12", " Tracked in #12", None, MagicMock()):
+            assert not is_tracked_reply(body)
+
+
+# -- The replies check: helpers ---------------------------------------------------------------------
+
+
+def _finding(**kw: Any) -> ReviewFinding:
+    values: dict[str, Any] = {
+        "file": "a.py", "line": 2, "severity": "bug", "title": TITLE,
+        "description": "y divides by zero", "fix_plan": "guard",
+    }
+    values.update(kw)
+    return ReviewFinding(**values)
+
+
+def _root(
+    sev: str = "bug", *, marker: str | None = "", by: Actor = REVIEWER, edited_by: Actor | None = None,
+    title: str = TITLE,
+) -> dict[str, Any]:
+    """A finding comment: *sev*'s icon and the title, then the marker line
+    Answerable writes for *sev* (*marker* ``""``), *marker* itself, or none."""
+    body = f"{ICON[sev]} **{title}**\n\ny divides by zero"
+    line = finding_marker(sev) if marker == "" else marker
+    if line:
+        body += "\n\n" + line
+    return comment_node(body, by=by, edited_by=edited_by, databaseId=100, path="a.py", line=2)
+
+
+def _reply(body: str = "Fixed in 1a2b3c4", *, by: Actor = PR_AUTHOR, edited_by: Actor | None = None) -> dict[str, Any]:
+    return comment_node(body, by=by, edited_by=edited_by, databaseId=101)
+
+
+_DP = _DEFECT_PERSISTS_MARKER + " (still divides)"
+_AR = _AUTO_RESOLVED_MARKER + " in 1a2b3c4"
+
+
+def _thread(
+    *comments: dict[str, Any], resolved: bool = False, outdated: bool = False,
+    resolved_by: object = _UNSET, tid: str = "PRRT_1",
+) -> dict[str, Any]:
+    node: dict[str, Any] = {
+        "id": tid, "isResolved": resolved, "isOutdated": outdated,
+        "comments": {"nodes": list(comments), "pageInfo": {"hasNextPage": False, "endCursor": None}},
+    }
+    if resolved_by is not _UNSET:
+        node["resolvedBy"] = actor_node(resolved_by) if isinstance(resolved_by, Actor) else resolved_by
+    return node
+
+
+def _host(
+    threads: list[dict[str, Any]] | None = None,
+    *,
+    reviews: list[ReviewRecord] | None = None,
+    comments: list[CommentRecord] | None = None,
+    push: object = True,
+) -> MagicMock:
+    host = MagicMock()
+    host.get_pr_review_threads.return_value = threads or []
+    trusted(host)
+    host.get_pr_reviews.side_effect = None
+    host.get_pr_reviews.return_value = reviews or []
+    host.get_pr_issue_comments.side_effect = None
+    host.get_pr_issue_comments.return_value = comments or []
+    if callable(push):
+        host.get_push_permission.side_effect = push
+    else:
+        host.get_push_permission.return_value = push
+    return host
+
+
+def _reviewer(host: MagicMock, **values: Any) -> PRReviewer:
+    return PRReviewer(
+        "o/r", code_host=host, settings=Settings().replace(**values),
+        verify_findings=False, dedupe_findings=False, resolve_fixed=False,
+    )
+
+
+def _audit(host: MagicMock, **values: Any) -> UnrepliedComments:
+    return _reviewer(host, **values).find_unreplied_comments(1)
+
+
+def _counts(audit: UnrepliedComments) -> tuple[int, int, int, int]:
+    """(blocking inline, non-blocking inline, blocking overflow, non-blocking overflow)."""
+    return (
+        len(audit.inline), len(audit.non_blocking_inline),
+        len(audit.overflow), len(audit.non_blocking_overflow),
+    )
+
+
+# -- The replies check: severity --------------------------------------------------------------------
+
+
+class TestRepliesSeverity:
+    def test_a_trusted_nit_does_not_block_at_fail_on_bug(self) -> None:
+        host = _host([_thread(_root("nit"))])
+        assert _counts(_audit(host, fail_on="bug")) == (0, 1, 0, 0)
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+
+    @pytest.mark.parametrize(("sev", "fail_on", "blocks"), [
+        ("suggestion", "suggestion", True), ("suggestion", "bug", False),
+        ("nit", "suggestion", False), ("bug", "bug", True),
+    ])
+    def test_by_the_trusted_marker(self, sev: str, fail_on: str, blocks: bool) -> None:
+        audit = _audit(_host([_thread(_root(sev))]), fail_on=fail_on)
+        assert _counts(audit) == ((1, 0, 0, 0) if blocks else (0, 1, 0, 0))
+
+    def test_edited_by_the_reviewer_itself_stays_trusted(self) -> None:
+        audit = _audit(_host([_thread(_root("nit", edited_by=REVIEWER))]), fail_on="bug")
+        assert _counts(audit) == (0, 1, 0, 0)
+
+    def test_the_icon_when_there_is_no_marker(self) -> None:
+        assert _counts(_audit(_host([_thread(_root("nit", marker=None))]), fail_on="bug")) == (0, 1, 0, 0)
+        assert _counts(_audit(_host([_thread(_root("bug", marker=None))]), fail_on="bug")) == (1, 0, 0, 0)
+
+    @pytest.mark.parametrize("root", [
+        pytest.param(_root("nit", edited_by=PR_AUTHOR), id="edited-by-the-pr-author"),
+        pytest.param(_root("nit", edited_by=OUTSIDER), id="edited-by-someone-else"),
+        pytest.param(_root("nit", by=PR_AUTHOR), id="written-by-the-pr-author"),
+        pytest.param(_root("nit", marker=None, by=PR_AUTHOR), id="pr-author-icon-only"),
+    ])
+    def test_untrusted_roots_block_at_every_fail_on(self, root: dict[str, Any]) -> None:
+        assert _counts(_audit(_host([_thread(root)]), fail_on="bug")) == (1, 0, 0, 0)
+
+    def test_a_trusted_marker_wins_over_the_icon(self) -> None:
+        root = _root("bug", marker=finding_marker("nit"))
+        assert _counts(_audit(_host([_thread(root)]), fail_on="bug")) == (0, 1, 0, 0)
+
+    def test_an_unknown_reviewer_blocks(self) -> None:
+        host = _host([_thread(_root("nit"))])
+        host.get_viewer.side_effect = GitHubError("no viewer")
+        assert _counts(_audit(host, fail_on="bug")) == (1, 0, 0, 0)
+
+    @pytest.mark.parametrize(("marker", "blocks"), [
+        ("<!-- answerable:finding v=1 sev=nit cat=other pre=0 was=bug -->", True),
+        ("<!-- answerable:finding v=1 sev=nit cat=other pre=0 was=suggestion -->", False),
+        ("<!-- answerable:finding v=1 sev=nit cat=other pre=0 was=bogus -->", True),
+        ("<!-- answerable:finding v=1 sev=bogus cat=other pre=0 -->", True),
+        ("<!-- answerable:finding v=1 cat=other pre=0 -->", True),
+    ])
+    def test_was_and_odd_markers(self, marker: str, blocks: bool) -> None:
+        audit = _audit(_host([_thread(_root("nit", marker=marker))]), fail_on="bug")
+        assert _counts(audit) == ((1, 0, 0, 0) if blocks else (0, 1, 0, 0))
+
+    def test_a_defect_that_persists_is_a_bug(self) -> None:
+        host = _host([_thread(_root("nit"), _reply(), _reply(_DP, by=REVIEWER))])
+        assert _counts(_audit(host, fail_on="bug")) == (1, 0, 0, 0)
+
+    def test_pre_existing_only_from_a_trusted_marker(self) -> None:
+        pre = finding_marker("bug", pre_existing=True)
+        trusted_pre = _host([_thread(_root("bug", marker=pre))])
+        assert _counts(_audit(trusted_pre, pre_existing="non-blocking")) == (0, 1, 0, 0)
+        assert _counts(_audit(trusted_pre)) == (1, 0, 0, 0)
+        edited = _host([_thread(_root("bug", marker=pre, edited_by=PR_AUTHOR))])
+        assert _counts(_audit(edited, pre_existing="non-blocking")) == (1, 0, 0, 0)
+        forged = _host([_thread(_root("bug", marker=pre, by=PR_AUTHOR))])
+        assert _counts(_audit(forged, pre_existing="non-blocking")) == (1, 0, 0, 0)
+
+    def test_answered_findings_are_in_neither_list(self) -> None:
+        assert _counts(_audit(_host([_thread(_root("nit"), _reply())]), fail_on="bug")) == (0, 0, 0, 0)
+
+
+# -- The replies check: which threads are answered ---------------------------------------------------
+
+
+_REPLY_SHAPES: list[list[tuple[str, Authorship]]] = [
+    [],
+    [("Fixed in 1a2b3c4", written(PR_AUTHOR))],
+    [(_DP, written(REVIEWER))],
+    [(_AR, written(REVIEWER))],
+    [("Fixed in 1a2b3c4", written(PR_AUTHOR)), (_DP, written(REVIEWER))],
+    [(_DP, written(REVIEWER)), ("Still fixed", UNKNOWN_AUTHORSHIP)],
+    [(_AR, written(REVIEWER)), ("Why?", written(HELPER_BOT))],
+    [("Tracked in #12 — disputed", written(REVIEWER))],
+    [(_DP, written(PR_AUTHOR))],
+]
+
+
+def _thread_object(body: str, replies: list[tuple[str, Authorship]], *, resolved: bool, outdated: bool) -> ReviewThread:
+    return ReviewThread(
+        thread_id="PRRT_1", comment_id=100, path="a.py", body=body, all_bodies=body,
+        reply_bodies=[b for b, _ in replies], reply_by=[by for _, by in replies],
+        is_resolved=resolved, is_outdated=outdated, root_by=written(REVIEWER),
+    )
+
+
+def test_the_defaults_answer_as_the_gate_always_has() -> None:
+    reviewer = _reviewer(_host())
+    ctx = reviewer._trust_context(1)
+    authors = reviewer._answer_authors()
+    roots = [f"{ICON['bug']} **{TITLE}**\n\nwhy", "A question about the design"]
+    for root, replies, resolved, outdated in itertools.product(roots, _REPLY_SHAPES, (False, True), (False, True)):
+        thread = _thread_object(root, replies, resolved=resolved, outdated=outdated)
+        assert reviewer._thread_unanswered(thread, ctx, authors) is PRReviewer._is_unreplied_ai_thread(thread), (
+            root, replies, resolved, outdated,
+        )
+
+
+class TestResolvers:
+    def test_a_resolved_thread_needs_a_reply_under_has_reply(self) -> None:
+        host = _host([_thread(_root(), resolved=True, resolved_by=PR_AUTHOR)])
+        assert _counts(_audit(host)) == (0, 0, 0, 0)
+        assert _counts(_audit(host, resolvers="has-reply")) == (1, 0, 0, 0)
+
+    def test_a_reply_answers_it(self) -> None:
+        host = _host([_thread(_root(), _reply(), resolved=True, resolved_by=PR_AUTHOR)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
+
+    def test_the_reply_must_follow_the_reviewers_last_marker_reply(self) -> None:
+        host = _host([_thread(_root(), _reply(), _reply(_DP, by=REVIEWER), resolved=True, resolved_by=PR_AUTHOR)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (1, 0, 0, 0)
+        host = _host([_thread(_root(), _reply(_DP, by=REVIEWER), _reply(), resolved=True)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
+
+    @pytest.mark.parametrize("resolved_by", [REVIEWER, None, _UNSET])
+    def test_resolved_as_fixed_by_the_reviewer(self, resolved_by: object) -> None:
+        host = _host([_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True, resolved_by=resolved_by)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
+
+    @pytest.mark.parametrize("thread", [
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True, resolved_by=PR_AUTHOR),
+                     id="resolved-by-the-pr-author"),
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True,
+                             resolved_by={"login": "answerable-reviewer"}),
+                     id="resolver-that-cannot-be-told"),
+        pytest.param(_thread(_root(), _reply(_AR, by=PR_AUTHOR), resolved=True), id="forged-auto-resolved-reply"),
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER, edited_by=PR_AUTHOR), resolved=True),
+                     id="edited-auto-resolved-reply"),
+    ])
+    def test_not_resolved_as_fixed_by_the_reviewer(self, thread: dict[str, Any]) -> None:
+        assert _counts(_audit(_host([thread]), resolvers="has-reply")) == (1, 0, 0, 0)
+
+    def test_an_outdated_thread_needs_a_reply_under_has_reply(self) -> None:
+        host = _host([_thread(_root(), outdated=True)])
+        assert _counts(_audit(host)) == (0, 0, 0, 0)
+        assert _counts(_audit(host, resolvers="has-reply")) == (1, 0, 0, 0)
+        answered = _host([_thread(_root(), _reply(), outdated=True)])
+        assert _counts(_audit(answered, resolvers="has-reply")) == (0, 0, 0, 0)
+
+    def test_a_resolved_thread_that_is_not_a_finding_is_left_alone(self) -> None:
+        host = _host([_thread(comment_node("A question", by=MAINTAINER), resolved=True)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
+
+    def test_the_answer_must_count_under_answer_authors(self) -> None:
+        host = _host([_thread(_root(), _reply(by=HELPER_BOT), resolved=True, resolved_by=PR_AUTHOR)])
+        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
+        assert _counts(_audit(host, resolvers="has-reply", answer_authors="humans")) == (1, 0, 0, 0)
+
+
+class TestAnswerAuthorsOnThreads:
+    def test_humans(self) -> None:
+        bot = _host([_thread(_root(), _reply(by=HELPER_BOT))])
+        assert _counts(_audit(bot)) == (0, 0, 0, 0)
+        assert _counts(_audit(bot, answer_authors="humans")) == (1, 0, 0, 0)
+        person = _host([_thread(_root(), _reply(by=PR_AUTHOR))])
+        assert _counts(_audit(person, answer_authors="humans")) == (0, 0, 0, 0)
+
+    def test_write_access(self) -> None:
+        push = lambda login: login == "maintainer"  # noqa: E731
+        assert _counts(_audit(_host([_thread(_root(), _reply(by=MAINTAINER))], push=push),
+                              answer_authors="write-access")) == (0, 0, 0, 0)
+        assert _counts(_audit(_host([_thread(_root(), _reply(by=PR_AUTHOR))], push=push),
+                              answer_authors="write-access")) == (1, 0, 0, 0)
+        edited = _host([_thread(_root(), _reply(by=MAINTAINER, edited_by=PR_AUTHOR))], push=push)
+        assert _counts(_audit(edited, answer_authors="write-access")) == (1, 0, 0, 0)
+
+    def test_write_access_counts_only_the_bot_login_bot(self) -> None:
+        host = _host([_thread(_root(), _reply(by=HELPER_BOT))])
+        assert _counts(_audit(host, answer_authors="write-access")) == (1, 0, 0, 0)
+        assert _counts(_audit(host, answer_authors="write-access", bot_login="helper[bot]")) == (0, 0, 0, 0)
+        assert _counts(_audit(host, answer_authors="write-access", bot_login="other[bot]")) == (1, 0, 0, 0)
+
+    def test_a_later_reply_that_does_not_count_does_not_undo_an_answer(self) -> None:
+        host = _host([_thread(_root(), _reply(by=PR_AUTHOR), _reply("me too", by=HELPER_BOT))])
+        assert _counts(_audit(host, answer_authors="humans")) == (0, 0, 0, 0)
+
+    def test_an_answer_before_the_reviewers_marker_reply_does_not_count(self) -> None:
+        host = _host([_thread(_root(), _reply(by=PR_AUTHOR), _reply(_DP, by=REVIEWER), _reply(by=HELPER_BOT))])
+        assert _counts(_audit(host, answer_authors="humans")) == (1, 0, 0, 0)
+
+    @pytest.mark.parametrize("mode", ["any", "humans", "write-access"])
+    def test_the_reviewers_tracked_reply_answers_under_every_mode(self, mode: str) -> None:
+        host = _host([_thread(_root(), _reply("Tracked in #12 — disputed", by=REVIEWER))], push=False)
+        assert _counts(_audit(host, answer_authors=mode)) == (0, 0, 0, 0)
+
+    def test_a_forged_tracked_reply_counts_only_as_its_authors_reply(self) -> None:
+        host = _host([_thread(_root(), _reply("Tracked in #12", by=PR_AUTHOR))], push=False)
+        assert _counts(_audit(host, answer_authors="write-access")) == (1, 0, 0, 0)
+        assert _counts(_audit(host, answer_authors="humans")) == (0, 0, 0, 0)
+        bot = _host([_thread(_root(), _reply("Tracked in #12", by=HELPER_BOT))])
+        assert _counts(_audit(bot, answer_authors="humans")) == (1, 0, 0, 0)
+
+    def test_the_reviewers_marker_replies_never_answer(self) -> None:
+        host = _host([_thread(_root(), _reply(_DP, by=PR_AUTHOR))])
+        for mode in ("any", "humans"):
+            assert _counts(_audit(host, answer_authors=mode)) == (1, 0, 0, 0)
+
+
+# -- The replies check: overflow findings ------------------------------------------------------------
+
+
+def _handle(severity: str, line: int) -> str:
+    return _overflow_fingerprint(_finding(severity=severity, line=line))
+
+
+def _overflow_line(severity: str, line: int, *, handle: str | None = None) -> str:
+    return f"- {handle or _handle(severity, line)} **a.py:{line}** [{severity}] — Stale cache: boom"
+
+
+def _review_body(*lines: str, pre: tuple[str, ...] = ()) -> str:
+    above = (
+        "Summary.\n\n" + _OVERFLOW_SENTINEL_OPEN + "\n" + "\n".join(lines) + "\n"
+        + _OVERFLOW_SENTINEL_CLOSE
+    )
+    marker = ReviewStamp(sha=HEAD_SHA).line(inline=0, overflow=len(lines), body_above=above, pre=pre)
+    return f"{above}\n\n{marker}{DEFAULT_FOOTER}"
+
+
+def _review(body: str, by: Authorship | None = None, database_id: int = 1) -> ReviewRecord:
+    return ReviewRecord(body=body, by=by if by is not None else written(REVIEWER), database_id=database_id)
+
+
+def _ack(handle: str, by: Actor = PR_AUTHOR) -> CommentRecord:
+    return CommentRecord(body=f"{_OVERFLOW_ACK_SENTINEL}\n- {handle} — Fixed in 1a2b3c4", by=written(by))
+
+
+class TestRepliesOverflow:
+    def test_a_trusted_nit_line_does_not_block_at_fail_on_bug(self) -> None:
+        host = _host(reviews=[_review(_review_body(_overflow_line("nit", 7)))])
+        assert _counts(_audit(host, fail_on="bug")) == (0, 0, 0, 1)
+        assert _counts(_audit(host)) == (0, 0, 1, 0)
+
+    @pytest.mark.parametrize("by", [
+        pytest.param(written(REVIEWER, edited_by=PR_AUTHOR), id="edited-by-the-pr-author"),
+        pytest.param(written(PR_AUTHOR), id="written-by-the-pr-author"),
+        pytest.param(UNKNOWN_AUTHORSHIP, id="unknown"),
+    ])
+    def test_an_untrusted_body_blocks(self, by: Authorship) -> None:
+        host = _host(reviews=[_review(_review_body(_overflow_line("nit", 7)), by)])
+        assert _counts(_audit(host, fail_on="bug")) == (0, 0, 1, 0)
+
+    def test_a_forged_lower_line_does_not_hide_the_reviewers_bug(self) -> None:
+        bug = _handle("bug", 7)
+        reviews = [
+            _review(_review_body(_overflow_line("bug", 7)), database_id=1),
+            _review(_review_body(_overflow_line("nit", 7, handle=bug), _overflow_line("nit", 7)),
+                    written(PR_AUTHOR), database_id=2),
+        ]
+        audit = _audit(_host(reviews=reviews), fail_on="bug")
+        assert sorted(f.severity for f in audit.overflow) == ["bug", "nit", "nit"]
+        assert audit.non_blocking_overflow == []
+
+    def test_a_forged_copy_of_the_line_takes_the_strict_side(self) -> None:
+        line = _overflow_line("nit", 7)
+        reviews = [
+            _review(_review_body(line), database_id=1),
+            _review(_review_body(line), written(PR_AUTHOR), database_id=2),
+        ]
+        assert _counts(_audit(_host(reviews=reviews), fail_on="bug")) == (0, 0, 1, 0)
+
+    def test_pre_existing_only_from_the_trusted_marker(self) -> None:
+        handle = _handle("bug", 7)
+        body = _review_body(_overflow_line("bug", 7), _overflow_line("bug", 9), pre=(handle,))
+        host = _host(reviews=[_review(body)])
+        audit = _audit(host, pre_existing="non-blocking")
+        assert [f.fingerprint for f in audit.non_blocking_overflow] == [handle]
+        assert [f.line for f in audit.overflow] == [9]
+        assert _counts(_audit(host)) == (0, 0, 2, 0)
+        edited = _host(reviews=[_review(body, written(REVIEWER, edited_by=PR_AUTHOR))])
+        assert _counts(_audit(edited, pre_existing="non-blocking")) == (0, 0, 2, 0)
+
+    def test_an_acknowledgement_counts_only_from_an_author_who_counts(self) -> None:
+        handle = _handle("bug", 7)
+        reviews = [_review(_review_body(_overflow_line("bug", 7)))]
+        host = _host(reviews=reviews, comments=[_ack(handle, PR_AUTHOR)], push=False)
+        assert _counts(_audit(host)) == (0, 0, 0, 0)
+        audit = _audit(host, answer_authors="write-access")
+        assert _counts(audit) == (0, 0, 1, 0)
+        assert audit.overflow_notes == {handle: ACK_AUTHOR}
+        maintainer = _host(reviews=reviews, comments=[_ack(handle, MAINTAINER)], push=True)
+        assert _counts(_audit(maintainer, answer_authors="write-access")) == (0, 0, 0, 0)
+
+
+# -- The same-head-commit guard -----------------------------------------------------------------------
+
+
+def _same_head_host(by_pr: dict[int, list[dict[str, Any]]], open_prs: object) -> MagicMock:
+    host = _host()
+    host.get_pr_review_threads.side_effect = lambda pr: by_pr.get(pr, [])
+    host.get_open_prs_for_commit.return_value = open_prs
+    return host
+
+
+class TestSameHeadGuard:
+    def test_another_pr_with_blocking_unanswered_findings_is_withheld(self) -> None:
+        host = _same_head_host({2: [_thread(_root())], 3: [_thread(_root(), _reply())]}, [1, 2, 3])
+        audit = _audit(host)
+        assert (audit.inline, audit.withheld) == ([], [2])
+        host.get_open_prs_for_commit.assert_called_once_with(HEAD_SHA)
+
+    def test_only_blocking_findings_withhold(self) -> None:
+        host = _same_head_host({2: [_thread(_root("nit"))]}, [2])
+        assert _audit(host, fail_on="bug").withheld == []
+        assert _audit(host).withheld == [2]
+
+    def test_alone_at_the_commit(self) -> None:
+        host = _same_head_host({1: [_thread(_root())]}, [1])
+        audit = _audit(host)
+        assert (len(audit.inline), audit.withheld) == (1, [])
+        assert [c.args[0] for c in host.get_pr_review_threads.call_args_list] == [1]
+
+    @pytest.mark.parametrize("value", [
+        MagicMock(), None, "2", [2, "3"], [True], [0], [-4], (2,),
+    ])
+    def test_an_odd_list_fails_closed(self, value: object) -> None:
+        with pytest.raises(GitHubError):
+            _audit(_same_head_host({}, value))
+
+    def test_a_failed_read_fails_closed(self) -> None:
+        host = _same_head_host({}, [])
+        host.get_open_prs_for_commit.side_effect = GitHubError("HTTP 502")
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+    def test_a_failed_read_of_the_other_pr_fails_closed(self) -> None:
+        host = _same_head_host({}, [1, 2])
+
+        def threads(pr: int) -> list[Any]:
+            if pr == 2:
+                raise GitHubError("HTTP 502")
+            return []
+
+        host.get_pr_review_threads.side_effect = threads
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+    @pytest.mark.parametrize("meta", [pr_meta(head_sha=""), pr_meta(head_sha="abc"), MagicMock()])
+    def test_an_unknown_head_fails_closed(self, meta: object) -> None:
+        host = _same_head_host({}, [])
+        host.get_pr_meta.return_value = meta
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+    def test_too_many_other_prs_fail_closed(self) -> None:
+        host = _same_head_host({}, list(range(1, MAX_SAME_HEAD_PRS + 3)))
+        with pytest.raises(GitHubError, match="share the head commit"):
+            _audit(host)
+        ok = _same_head_host({}, list(range(1, MAX_SAME_HEAD_PRS + 2)))
+        assert _audit(ok).withheld == []
+
+
+class TestOpenPrsForCommit:
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def _client(self, payload: object) -> tuple[GitHubClient, MagicMock]:
+        client = GitHubClient(repo="o/r")
+        result = MagicMock()
+        result.stdout = json.dumps(payload)
+        run = MagicMock(return_value=result)
+        client._run = run  # type: ignore[method-assign]
+        return client, run
+
+    def test_the_open_prs_whose_head_it_is(self) -> None:
+        other = "f" * 40
+        client, run = self._client([
+            {"number": 1, "state": "open", "head": {"sha": self.SHA}},
+            {"number": 2, "state": "closed", "head": {"sha": self.SHA}},
+            {"number": 3, "state": "open", "head": {"sha": other}},
+            {"number": 4, "state": "open", "head": {"sha": self.SHA}},
+        ])
+        assert client.get_open_prs_for_commit(self.SHA) == [1, 4]
+        assert run.call_args.args[0] == ["gh", "api", f"repos/o/r/commits/{self.SHA}/pulls?per_page=100"]
+
+    @pytest.mark.parametrize("payload", [
+        {"number": 1},
+        [{"number": "1", "state": "open", "head": {"sha": SHA}}],
+        [{"number": True, "state": "open", "head": {"sha": SHA}}],
+        [{"number": 1, "state": "open", "head": None}],
+        [{"number": 1, "state": None, "head": {"sha": SHA}}],
+        ["1"],
+        [{"number": n, "state": "closed", "head": {}} for n in range(1, 101)],
+    ])
+    def test_a_malformed_or_full_page_fails_closed(self, payload: object) -> None:
+        client, _ = self._client(payload)
+        with pytest.raises(GitHubError):
+            client.get_open_prs_for_commit(self.SHA)
+
+    @pytest.mark.parametrize("sha", ["", "abc", "A" * 40, "g" * 40, "../pulls"])
+    def test_not_a_commit_id(self, sha: str) -> None:
+        client, run = self._client([])
+        with pytest.raises(GitHubError):
+            client.get_open_prs_for_commit(sha)
+        run.assert_not_called()
+
+    def test_a_failed_read_raises(self) -> None:
+        client, run = self._client([])
+        run.side_effect = GitHubError("HTTP 502", status=502)
+        with pytest.raises(GitHubError):
+            client.get_open_prs_for_commit(self.SHA)
+
+
+# -- What the reviewer posts --------------------------------------------------------------------------
+
+
+def _post_host() -> MagicMock:
+    host = MagicMock()
+    host.get_pr_diff.return_value = DIFF
+    host.get_pr_info.return_value = {"title": "T", "body": ""}
+    host.get_pr_head_sha.return_value = SHA
+    host.get_pr_review_threads.return_value = []
+    host.list_issues.return_value = []
+    host.get_pr_review_bodies.return_value = []
+    host.get_pr_comment_bodies.return_value = []
+    trusted(host)
+    return host
+
+
+def _posted_bodies(host: MagicMock) -> list[dict[str, Any]]:
+    return [c.args[1] for c in host.post_pr_review.call_args_list]
+
+
+class TestPosting:
+    def test_the_footer_follows_the_policy(self) -> None:
+        host = _post_host()
+        _reviewer(host).post_review(1, [_finding()], "Summary", diff=DIFF, head_sha=SHA)
+        assert _posted_bodies(host)[0]["body"].endswith(DEFAULT_FOOTER)
+        host = _post_host()
+        _reviewer(host, fail_on="bug").post_review(1, [_finding()], "Summary", diff=DIFF, head_sha=SHA)
+        assert _posted_bodies(host)[0]["body"].endswith("new bugs fail this check*")
+
+    def test_a_revised_finding_keeps_the_reported_severity(self) -> None:
+        host = _post_host()
+        inline = _finding(severity="nit", reported_severity="bug")
+        overflow = _finding(severity="nit", reported_severity="bug", line=50, title="Stale cache")
+        _reviewer(host).post_review(1, [inline, overflow], "Summary", diff=DIFF, head_sha=SHA)
+        (payload,) = _posted_bodies(host)
+        (comment,) = payload["comments"]
+        assert comment["body"].splitlines()[-1] == (
+            "<!-- answerable:finding v=1 sev=nit cat=other pre=0 was=bug -->"
+        )
+        # The overflow line shows the severity the gate judges it by.
+        (line,) = _parse_overflow_findings(payload["body"])
+        assert (line.severity, line.fingerprint) == ("bug", _handle("bug", 50))
+        # Read back, both block at fail_on = "bug".
+        thread = _thread(comment_node(comment["body"], databaseId=100, path="a.py", line=2))
+        host = _host([thread], reviews=[_review(payload["body"])])
+        assert _counts(_audit(host, fail_on="bug")) == (1, 0, 1, 0)
+
+    def test_the_review_marker_lists_pre_existing_overflow_findings(self) -> None:
+        host = _post_host()
+        old = _finding(line=50, title="Old cache bug", pre_existing=True)
+        new = _finding(line=60, title="New cache bug")
+        shared_old = _finding(line=70, title="Old one", pre_existing=True)
+        shared_new = _finding(line=70, title="New one")
+        _reviewer(host).post_review(1, [old, new, shared_old, shared_new], "Summary", diff=DIFF, head_sha=SHA)
+        (payload,) = _posted_bodies(host)
+        marker = parse_marker(payload["body"], REVIEW_MARKER)
+        assert pre_handles(marker) == {_handle("bug", 50)}
+        host = _host(reviews=[_review(payload["body"])])
+        audit = _audit(host, pre_existing="non-blocking")
+        assert [f.line for f in audit.non_blocking_overflow] == [50]
+        assert sorted(f.line for f in audit.overflow) == [60, 70, 70]
+
+    def test_no_pre_list_without_pre_existing_overflow_findings(self) -> None:
+        host = _post_host()
+        _reviewer(host).post_review(1, [_finding(line=50)], "Summary", diff=DIFF, head_sha=SHA)
+        marker = parse_marker(_posted_bodies(host)[0]["body"], REVIEW_MARKER)
+        assert marker is not None and marker.get("pre") is None
+
+
+class TestDisputes:
+    def _host(self, by: Actor) -> MagicMock:
+        root = _root("suggestion", title="Unused import detected")
+        root["path"], root["line"] = "a.py", 2
+        host = _host([_thread(root, _reply("Could not prove this defect.", by=by))])
+        host.create_issue.return_value = 99
+        return host
+
+    def test_a_dispute_counts_only_from_an_author_who_counts(self) -> None:
+        finding = _finding(severity="suggestion", title="Unused import detected")
+        host = self._host(HELPER_BOT)
+        _, escalated = _reviewer(host, answer_authors="humans")._handle_disagreements(1, [finding])
+        assert escalated == []
+        host.create_issue.assert_not_called()
+        host = self._host(PR_AUTHOR)
+        _, escalated = _reviewer(host, answer_authors="humans")._handle_disagreements(1, [finding])
+        assert escalated == [finding]
+        host = self._host(HELPER_BOT)
+        _, escalated = _reviewer(host)._handle_disagreements(1, [finding])
+        assert escalated == [finding]
+
+
+# -- The CLI ----------------------------------------------------------------------------------------
+
+
+BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
+
+
+@dataclass
+class FakeResult:
+    summary: str = "s"
+    findings: list[object] = field(default_factory=list)
+    diff: str | None = None
+    refuted: list[object] = field(default_factory=list)
+    revised: list[object] = field(default_factory=list)
+    duplicates: list[object] = field(default_factory=list)
+    persisting: list[object] = field(default_factory=list)
+    fixed: list[object] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
+    coverage: object = None
+    complete: bool = True
+
+
+class FakeBranchHost:
+    def get_default_branch_sha(self) -> BranchHead:
+        return BranchHead(name="main", sha=SHA)
+
+    def get_file_text(self, path: str, sha: str, *, max_bytes: int = 0) -> str | None:
+        return None
+
+
+@dataclass
+class Run:
+    code: int
+    record: dict[str, Any]
+    reviewer: MagicMock
+    out: str
+    summary: str
+
+
+def _main(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *argv: str,
+    result: FakeResult | None = None,
+    review_error: BaseException | None = None,
+    posted: list[Any] | None = None,
+    reopened: list[Any] | None = None,
+    post_error: BaseException | None = None,
+    unreplied: UnrepliedComments | None = None,
+    replies_error: BaseException | None = None,
+    findings_seen: bool = False,
+    stage: str = "review",
+    env: dict[str, str] | None = None,
+) -> Run:
+    record = tmp_path / "run.json"
+    outputs = tmp_path / "outputs"
+    summary = tmp_path / "summary.md"
+    outputs.write_text("")
+    summary.write_text("")
+    reviewer = MagicMock(stats=RunStats())
+    reviewer.findings_seen = findings_seen
+    reviewer.stage = stage
+    reviewer.review = AsyncMock(return_value=result or FakeResult(), side_effect=review_error)
+    if post_error is not None:
+        reviewer.post_review.side_effect = post_error
+    else:
+        reviewer.post_review.return_value = PostReviewResult(
+            posted=posted or [], reopened=reopened or [], filtered=[], skipped=[],
+        )
+    if replies_error is not None:
+        reviewer.find_unreplied_comments.side_effect = replies_error
+    else:
+        reviewer.find_unreplied_comments.return_value = unreplied or UnrepliedComments()
+    reviewer.check_tampering.return_value = []
+    pr_host = MagicMock()
+    pr_host.get_pr_meta.return_value = PRMeta(author_login="pr-author", base_ref="main")
+    pr_host.get_pr_commits.return_value = []
+    environ = {
+        "GITHUB_ACTIONS": "true", "GITHUB_OUTPUT": str(outputs), "GITHUB_STEP_SUMMARY": str(summary),
+        **(env or {}),
+    }
+    with (
+        patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(record), *argv]),
+        patch.dict("os.environ", environ),
+        patch("answerable.cli._load_review_defaults", return_value={}),
+        patch("answerable.cli._config_host", return_value=FakeBranchHost()),
+        patch("answerable.cli._pr_host", return_value=pr_host),
+        patch("answerable.cli.PRReviewer", return_value=reviewer),
+    ):
+        try:
+            cli.main()
+            code = 0
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    out = capsys.readouterr().out
+    return Run(code, json.loads(record.read_text()), reviewer, out, summary.read_text())
+
+
+def _outcome(run: Run) -> tuple[int, str, object]:
+    return run.code, run.record["result"], run.record["failure_reason"]
+
+
+class TestCliReview:
+    def test_fail_on_bug_passes_a_posted_nit(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        nit = _finding(severity="nit")
+        run = _main(tmp_path, capsys, "--fail-on", "bug", posted=[nit])
+        assert _outcome(run) == (0, "passed", None)
+        assert (run.record["posted"], run.record["blocking"]) == (1, 0)
+        run = _main(tmp_path, capsys, posted=[nit])
+        assert _outcome(run) == (1, "failed-findings", "findings")
+
+    @pytest.mark.parametrize(("flags", "posted", "blocking"), [
+        (("--fail-on", "bug"), [_finding(severity="bug")], 1),
+        (("--fail-on", "bug"), [_finding(severity="nit", reported_severity="bug")], 1),
+        (("--fail-on", "suggestion"), [_finding(severity="nit"), _finding(severity="suggestion")], 1),
+    ])
+    def test_blocking_findings_fail(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...],
+        posted: list[ReviewFinding], blocking: int,
+    ) -> None:
+        run = _main(tmp_path, capsys, *flags, posted=posted)
+        assert _outcome(run) == (1, "failed-findings", "findings")
+        assert run.record["blocking"] == blocking
+
+    def test_a_reopened_thread_fails_at_every_fail_on(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--fail-on", "bug", reopened=[_finding(severity="nit")])
+        assert _outcome(run) == (1, "failed-findings", "findings")
+
+    def test_observe(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--observe", posted=[_finding()])
+        assert _outcome(run) == (0, "observe-would-fail", "findings")
+        assert "passed (observe mode; would have failed)" in run.summary
+        assert "result=observe-would-fail\n" in (tmp_path / "outputs").read_text()
+
+    def test_fail_on_new_findings_off(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--no-fail-on-new-findings", posted=[_finding()])
+        assert _outcome(run) == (0, "passed", None)
+        assert run.record["blocking"] == 1
+
+    def test_fail_on_incomplete(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        incomplete = FakeResult(complete=False)
+        assert _outcome(_main(tmp_path, capsys, result=incomplete)) == (0, "passed", None)
+        run = _main(tmp_path, capsys, "--fail-on-incomplete", result=incomplete)
+        assert _outcome(run) == (1, "failed-incomplete", "incomplete")
+        assert _outcome(_main(tmp_path, capsys, "--fail-on-incomplete")) == (0, "passed", None)
+        run = _main(tmp_path, capsys, "--fail-on-incomplete", "--observe", result=incomplete)
+        assert _outcome(run) == (0, "observe-would-fail", "incomplete")
+        run = _main(tmp_path, capsys, "--fail-on-incomplete", result=FakeResult(incomplete=["verification"]))
+        assert _outcome(run)[:2] == (1, "failed-incomplete")
+
+    def test_incomplete_after_findings_with_fail_on_new_findings_off(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, capsys, "--no-fail-on-new-findings", "--fail-on-incomplete",
+                    result=FakeResult(complete=False), posted=[_finding()])
+        assert run.code == 1 and run.record["result"] == "failed-incomplete"
+
+    def test_an_unusable_answer_fails_under_warn_and_observe(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", "--observe", result=FakeResult(unusable=["dedupe"]))
+        assert run.code == 1 and run.record["result"] == "failed-error"
+
+
+class TestCliOnError:
+    def test_a_credential_error_is_allowed(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", review_error=_result_error(401))
+        assert _outcome(run) == (0, "error-allowed", "ResultError")
+        assert run.record["error_allowed"] == "anthropic"
+        assert "::warning title=Answerable::Review did not run" in run.out
+        assert "> **Review did not run.** Claude could not be reached" in run.summary
+        assert "result=error-allowed\n" in (tmp_path / "outputs").read_text()
+
+    def test_not_by_default(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, review_error=_result_error(401))
+        assert _outcome(run) == (1, "failed-error", "ResultError")
+        assert run.record["error_allowed"] is None
+
+    @pytest.mark.parametrize(("flags", "kw"), [
+        pytest.param((), {"findings_seen": True}, id="after-a-finding"),
+        pytest.param((), {"env": {"GITHUB_EVENT_NAME": "merge_group"}}, id="merge-queue"),
+        pytest.param(("--dry-run",), {}, id="dry-run"),
+        pytest.param((), {"findings_seen": MagicMock()}, id="findings-seen-unknown"),
+    ])
+    def test_not_allowed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], flags: tuple[str, ...], kw: dict[str, Any],
+    ) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", *flags, review_error=_result_error(401), **kw)
+        assert run.code == 1 and run.record["result"] == "failed-error"
+        assert run.record["error_allowed"] is None
+
+    def test_github_only_while_the_pull_request_is_read(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        error = GitHubError("HTTP 502", status=502)
+        run = _main(tmp_path, capsys, "--on-error", "warn", review_error=error, stage="fetch")
+        assert _outcome(run) == (0, "error-allowed", "GitHubError")
+        assert run.record["error_allowed"] == "github"
+        run = _main(tmp_path, capsys, "--on-error", "warn", review_error=error, stage="review")
+        assert run.code == 1
+
+    @pytest.mark.parametrize("error", [
+        DiffTooLargeError("too large", status=406),
+        HeadMovedError("moved"),
+        DisallowedToolError("Bash"),
+        AnswerError("unusable"),
+        SessionCapError("turns"),
+        _result_error(400, reason="api_error", result="prompt is too long"),
+    ])
+    def test_other_errors_fail(self, tmp_path: Path, capsys: pytest.CaptureFixture[str], error: BaseException) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", review_error=error, stage="fetch")
+        assert run.code == 1 and run.record["result"] == "failed-error"
+
+    def test_a_failed_post_fails(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", result=FakeResult(findings=[_finding()]),
+                    post_error=GitHubError("HTTP 502", status=502), stage="done")
+        assert run.code == 1 and run.record["result"] == "failed-error"
+
+    def test_a_missing_credential(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--on-error", "warn", "--missing-anthropic-credential")
+        assert _outcome(run) == (0, "error-allowed", "setup")
+        assert run.record["error_allowed"] == "credential"
+        assert "No Anthropic credential was given" in run.summary
+        run = _main(tmp_path, capsys, "--on-error", "warn", "--missing-anthropic-credential", "--dry-run")
+        assert run.code == 1
+        run = _main(tmp_path, capsys, "--missing-anthropic-credential")
+        assert run.code == 1
+
+
+def _review_thread(title: str = TITLE) -> ReviewThread:
+    body = f"{ICON['nit']} **{title}**\n\nwhy"
+    return ReviewThread(thread_id="T", comment_id=1, path="a.py", body=body, all_bodies=body, line=2)
+
+
+class TestCliReplies:
+    def test_a_github_error_fails_under_warn(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", "--on-error", "warn",
+                    replies_error=GitHubError("HTTP 502", status=502))
+        assert _outcome(run) == (1, "failed-error", "GitHubError")
+
+    def test_non_blocking_findings_are_listed(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", "--fail-on", "bug",
+                    unreplied=UnrepliedComments(non_blocking_inline=[_review_thread("A quiet nit")]))
+        assert _outcome(run) == (0, "passed", None)
+        assert (run.record["unanswered"], run.record["blocking"], run.record["non_blocking_unanswered"]) == (1, 0, 1)
+        assert "### Unanswered, not blocking (1)" in run.summary
+        assert "A quiet nit" in run.summary
+
+    def test_withheld(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(withheld=[7]))
+        assert _outcome(run) == (1, "withheld", "withheld")
+        assert run.record["withheld"] == 1
+        assert "Other open pull requests at this commit have blocking unanswered findings: #7." in run.summary
+
+    def test_observe(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", "--observe",
+                    unreplied=UnrepliedComments(inline=[_review_thread()], withheld=[7]))
+        assert (run.code, run.record["result"]) == (0, "observe-would-fail")
+
+    def test_fail_on_new_findings_does_not_apply(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", "--no-fail-on-new-findings",
+                    unreplied=UnrepliedComments(inline=[_review_thread()]))
+        assert _outcome(run) == (1, "failed-unanswered", "unanswered_findings")

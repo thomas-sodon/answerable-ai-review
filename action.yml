@@ -194,6 +194,38 @@ inputs:
     description: "What replies mode does when someone else edited or deleted Answerable's own reviews or comments: warn or fail (empty = the settings file, else warn)."
     required: false
     default: ""
+  fail-on:
+    description: "Lowest severity that fails the check: nit, suggestion or bug. In review mode it applies to the findings posted, in replies mode to the unanswered ones (empty = the settings file, else nit)."
+    required: false
+    default: ""
+  fail-on-new-findings:
+    description: "'false' lets the review pass after it posts blocking findings; errors still fail it. Empty means the settings file decides, else true."
+    required: false
+    default: ""
+  observe:
+    description: "'true' never fails the check on findings or an incomplete review, in either mode; the result is observe-would-fail instead. Errors still fail. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  on-error:
+    description: "'warn' lets a review pass, with a warning, when it could not run because of an Anthropic credential, credit or quota error, or because GitHub failed while the pull request was read; 'fail' does not. Never in replies mode (empty = the settings file, else fail)."
+    required: false
+    default: ""
+  fail-on-incomplete:
+    description: "'true' fails the review when it did not read the whole diff or a pass after it stopped at a cap. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  resolvers:
+    description: "'has-reply' counts a resolved or outdated finding thread as answered only with a reply; 'any' counts resolving it (empty = the settings file, else any)."
+    required: false
+    default: ""
+  answer-authors:
+    description: "Whose replies and acknowledgements answer a finding: any, humans (no bots), or write-access (people with push access, and the bot-login bot). Empty means the settings file decides, else any."
+    required: false
+    default: ""
+  bot-login:
+    description: The one bot, such as my-app[bot], whose replies count under answer-authors write-access. Never read from the settings file. Empty means none.
+    required: false
+    default: ""
   review-instructions:
     description: The team's review instructions, for the review and verification sessions. Free text, up to 20 KB. Empty means the settings file decides, else none.
     required: false
@@ -252,7 +284,7 @@ outputs:
     description: "'passed' (the step exited 0) or 'failed'."
     value: ${{ steps.answerable.outputs.outcome }}
   result:
-    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error or skipped."
+    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error, failed-incomplete, observe-would-fail, error-allowed, withheld or skipped."
     value: ${{ steps.answerable.outputs.result }}
   findings-count:
     description: Findings left after verification and dedupe (review), or unanswered findings (replies). Empty if the run ended first.
@@ -348,6 +380,14 @@ runs:
         INPUT_GITHUB_HOST: ${{ inputs.github-host }}
         INPUT_MARKER_KEY: ${{ inputs.marker-key }}
         INPUT_TAMPER_CHECK: ${{ inputs.tamper-check }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_NEW_FINDINGS: ${{ inputs.fail-on-new-findings }}
+        INPUT_OBSERVE: ${{ inputs.observe }}
+        INPUT_ON_ERROR: ${{ inputs.on-error }}
+        INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
+        INPUT_RESOLVERS: ${{ inputs.resolvers }}
+        INPUT_ANSWER_AUTHORS: ${{ inputs.answer-authors }}
+        INPUT_BOT_LOGIN: ${{ inputs.bot-login }}
         INPUT_REVIEW_INSTRUCTIONS: ${{ inputs.review-instructions }}
         INPUT_INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}
         INPUT_LEARNINGS_FILE: ${{ inputs.learnings-file }}
@@ -467,6 +507,14 @@ runs:
         # A secret: passed in the environment, never on the command line.
         [ -n "$INPUT_MARKER_KEY" ] && export ANSWERABLE_MARKER_KEY="$INPUT_MARKER_KEY"
         [ -n "$INPUT_TAMPER_CHECK" ] && args+=(--tamper-check "$INPUT_TAMPER_CHECK")
+        [ -n "$INPUT_FAIL_ON" ] && args+=(--fail-on "$INPUT_FAIL_ON")
+        bool_arg fail-on-new-findings "$INPUT_FAIL_ON_NEW_FINDINGS"
+        bool_arg observe "$INPUT_OBSERVE"
+        [ -n "$INPUT_ON_ERROR" ] && args+=(--on-error "$INPUT_ON_ERROR")
+        bool_arg fail-on-incomplete "$INPUT_FAIL_ON_INCOMPLETE"
+        [ -n "$INPUT_RESOLVERS" ] && args+=(--resolvers "$INPUT_RESOLVERS")
+        [ -n "$INPUT_ANSWER_AUTHORS" ] && args+=(--answer-authors "$INPUT_ANSWER_AUTHORS")
+        [ -n "$INPUT_BOT_LOGIN" ] && args+=(--bot-login "$INPUT_BOT_LOGIN")
         # Free text: --flag=value keeps a value that starts with '-' a value.
         [ -n "$INPUT_REVIEW_INSTRUCTIONS" ] && args+=(--review-instructions="$INPUT_REVIEW_INSTRUCTIONS")
         [ -n "$INPUT_INSTRUCTIONS_FILE" ] && args+=(--instructions-file="$INPUT_INSTRUCTIONS_FILE")

@@ -69,6 +69,10 @@ CATEGORIES = (
 CONFIDENCES = ("low", "medium", "high")
 # What the review does with a finding in code the pull request does not change.
 PRE_EXISTING_POLICIES = ("block", "non-blocking", "omit")
+# The gate policy's choices (answerable.policy).
+ON_ERROR_POLICIES = ("fail", "warn")
+RESOLVERS = ("any", "has-reply")
+ANSWER_AUTHORS = ("any", "humans", "write-access")
 
 # The values each ``profile`` sets.  A preset sits below the settings file in
 # :func:`resolve`: any layer that sets one of these keys wins over it.
@@ -142,6 +146,13 @@ def validate_logins(values: list[str]) -> str | None:
     for value in values:
         if login_actor(value) is None:
             return "has an entry that is not a login such as dependabot[bot] or octocat"
+    return None
+
+
+def validate_login(value: str) -> str | None:
+    """Return why *value* is not empty or one GitHub login, or ``None``."""
+    if value and login_actor(value) is None:
+        return "is not a login such as my-app[bot] or octocat"
     return None
 
 
@@ -558,6 +569,65 @@ SPECS: tuple[SettingSpec, ...] = (
         help=(
             "What the replies check does when the reviewer's reviews or comments were "
             "edited by someone else or its findings deleted: 'warn' (once) or 'fail'"
+        ),
+    ),
+    # -- Gate policy (answerable.policy) ----------------------------------------
+    SettingSpec(
+        "fail_on", "enum", "nit", input="fail-on", choices=SEVERITIES,
+        help=(
+            "Lowest severity that fails the check: of a finding the review posts, and "
+            "of an unanswered finding in replies mode"
+        ),
+    ),
+    SettingSpec(
+        "fail_on_new_findings", "bool", True, input="fail-on-new-findings",
+        help=(
+            "Fail the review when it posts a blocking finding. Off: the review passes "
+            "after posting; errors still fail it"
+        ),
+    ),
+    SettingSpec(
+        "observe", "bool", False, input="observe",
+        help=(
+            "Never fail on findings or an incomplete review, in any mode; the result "
+            "says observe-would-fail instead. Errors still fail"
+        ),
+    ),
+    SettingSpec(
+        "on_error", "enum", "fail", input="on-error", choices=ON_ERROR_POLICIES,
+        help=(
+            "'warn': a review that could not run because of an Anthropic credential, "
+            "credit or quota error, or because GitHub failed while the pull request "
+            "was read, passes with a warning. Never in replies mode"
+        ),
+    ),
+    SettingSpec(
+        "fail_on_incomplete", "bool", False, input="fail-on-incomplete",
+        help=(
+            "Fail the review when it did not read the whole diff or a pass after it "
+            "stopped at a cap"
+        ),
+    ),
+    SettingSpec(
+        "resolvers", "enum", "any", input="resolvers", choices=RESOLVERS,
+        help=(
+            "'has-reply': a resolved or outdated finding thread counts as answered "
+            "only with a reply; 'any': resolving it is enough"
+        ),
+    ),
+    SettingSpec(
+        "answer_authors", "enum", "any", input="answer-authors", choices=ANSWER_AUTHORS,
+        help=(
+            "Whose replies and acknowledgements answer a finding: 'any', 'humans' (no "
+            "bots), or 'write-access' (people with push access, and the bot-login bot)"
+        ),
+    ),
+    SettingSpec(
+        "bot_login", "str", "", file_ok=False, input="bot-login", validate=validate_login,
+        metavar="LOGIN",
+        help=(
+            "The one bot (such as my-app[bot]) whose replies count under "
+            "answer-authors write-access"
         ),
     ),
     # -- Team instructions and context (answerable.instructions) --------------

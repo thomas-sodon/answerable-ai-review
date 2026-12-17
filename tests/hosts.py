@@ -17,6 +17,8 @@ still set those afterwards:
 * review bodies are the reviewer's, conversation comments and issues
   :data:`MAINTAINER`'s, who has push access.  An issue without a number
   gets one from 1000 up.
+* the pull request's head is :data:`HEAD_SHA`, and no other open pull
+  request shares it (the replies check's same-head-commit guard).
 
 Tests of the strict paths build their nodes and records explicitly.
 """
@@ -32,6 +34,7 @@ from answerable.identity import Actor, Authorship
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
 
 REVIEWER = Actor("answerable-reviewer[bot]", True)
+HEAD_SHA = "1234567890abcdef1234567890abcdef12345678"
 PR_AUTHOR = Actor("pr-author", False)
 MAINTAINER = Actor("maintainer", False)
 OUTSIDER = Actor("outsider", False)
@@ -66,6 +69,7 @@ def comment_node(
 
 def pr_meta(author: Actor = PR_AUTHOR, **fields: Any) -> PRMeta:
     login = f"app/{author.login.removesuffix('[bot]')}" if author.is_bot else author.login
+    fields.setdefault("head_sha", HEAD_SHA)
     return PRMeta(author_login=login, author_is_bot=author.is_bot, **fields)
 
 
@@ -184,4 +188,7 @@ def trusted(
             if isinstance(i, dict)
         ]
         host.get_push_permission.return_value = push
+    lister = host.get_open_prs_for_commit
+    if lister.side_effect is None and not isinstance(lister.return_value, list):
+        lister.return_value = []
     return host

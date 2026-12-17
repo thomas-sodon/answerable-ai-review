@@ -80,7 +80,7 @@ from answerable.config import (
 )
 from answerable.contextdirs import ContextPathError, resolve_context_dirs
 from answerable.credentials import find_exposed_credentials
-from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
+from answerable.gate import ExitDecision, ExitInputs, Mode, Result, decide_exit
 from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
 from answerable.github import CommitRecord, GitHubClient, GitHubError, PRMeta
 from answerable.instructions import (
@@ -92,19 +92,24 @@ from answerable.instructions import (
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.noise import CAPPED_REASON, SUPPRESS_REASONS, NoisePolicy
 from answerable.noise import REASON_TEXT as NOISE_REASON_TEXT
+from answerable.onerror import allowed_error
 from answerable.output import OutputPolicy
 from answerable.pinning import is_commit_sha
+from answerable.policy import GatePolicy
 from answerable.provider import base_url_host
 from answerable.report import ReportItem, RunReport, md_code
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
+    ACK_AUTHOR,
     ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
     ACK_PASTED_FINDING,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
+    OverflowFinding,
     PRReviewer,
+    ReviewThread,
     _extract_thread_title,
 )
 from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
@@ -128,6 +133,10 @@ _OVERFLOW_ANSWER_HELP = (
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
+    ACK_AUTHOR: (
+        "an acknowledgement for this handle was written by someone whose answers "
+        "do not count under the answer-authors setting, so it was not counted"
+    ),
     ACK_PASTED_FINDING: (
         "an acknowledgement comment lists this handle on a line copied from the "
         "review, which reads as the finding itself, so nothing on that line "
@@ -374,11 +383,50 @@ def _exit(report: RunReport, decision: ExitDecision, *, always: bool) -> None:
         sys.exit(decision.code)
 
 
-def _fail(report: RunReport, error: str) -> NoReturn:
-    """End the run as failed by *error* (an exception class name)."""
+def _fail(report: RunReport, error: str, *, allowed: bool = False) -> NoReturn:
+    """End the run as failed by *error* (an exception class name).
+
+    With *allowed* (:func:`_allow_error`) a review passes with result
+    ``error-allowed`` instead.
+    """
     report.failure_reason = error
-    _exit(report, decide_exit(ExitInputs(mode=_as_mode(report.mode), error=error)), always=True)
+    _exit(report, decide_exit(ExitInputs(
+        mode=_as_mode(report.mode), error=error, error_allowed=allowed,
+    )), always=True)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+# What each error on-error: warn allows was, for the log and the annotation.
+_ALLOWED_ERROR_LOG = {
+    "anthropic": "Claude could not be reached for want of a working credential, credit or quota",
+    "github": "GitHub failed or could not be reached while the pull request was read",
+    "credential": "no Anthropic credential was given",
+}
+
+
+def _allow_error(
+    settings: Settings | None, report: RunReport, log: logging.Logger, kind: str | None,
+) -> bool:
+    """Whether ``on-error: warn`` lets the run pass with an error of *kind*.
+
+    Only a review (never a dry run, the replies check or a merge queue run),
+    and only *kind*s :func:`answerable.onerror.allowed_error` or the missing
+    credential give.  When it does, a warning says the review did not run.
+    """
+    if kind not in _ALLOWED_ERROR_LOG or report.mode != "review":
+        return False
+    if GatePolicy.from_settings(settings).on_error != "warn":
+        return False
+    if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+        return False
+    message = (
+        f"Review did not run: {_ALLOWED_ERROR_LOG[kind]}. on-error is warn, so the "
+        "check passes; fix the cause and run it again."
+    )
+    log.warning("%s", message)
+    report.error_allowed = kind
+    report.annotate("warning", "error-allowed", message)
+    return True
 
 
 def _as_mode(mode: str) -> Mode:
@@ -595,7 +643,7 @@ def _check_session_setup(
     if missing_credential:
         log.error("%s", _MISSING_CREDENTIAL)
         report.annotate("error", "setup", _MISSING_CREDENTIAL)
-        _fail(report, "setup")
+        _fail(report, "setup", allowed=_allow_error(settings, report, log, "credential"))
     problems = setup_problems(settings)
     if problems:
         message = "Claude sessions cannot start: " + "; ".join(problems) + "."
@@ -924,7 +972,12 @@ def _run(
         _fail_cap(exc, log, report)
     except Exception as exc:
         log.exception("Review failed")
-        _fail(report, type(exc).__name__)
+        # on-error: warn allows an error only before any session answered with
+        # a finding (answerable.onerror).
+        kind = None
+        if getattr(reviewer, "findings_seen", True) is False:
+            kind = allowed_error(exc, stage=getattr(reviewer, "stage", None))
+        _fail(report, type(exc).__name__, allowed=_allow_error(settings, report, log, kind))
 
     head_sha = getattr(result, "head_sha", None)
     if is_commit_sha(head_sha):
@@ -1003,9 +1056,10 @@ def _run(
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
     actioned = post_result.posted + post_result.reopened
-    # A reopened thread always blocks; a posted pre-existing finding does
-    # not when pre_existing = "non-blocking".
-    blocking = [*NoisePolicy.from_settings(settings).blocking(post_result.posted), *post_result.reopened]
+    # A reopened thread is a bug, which always blocks; a posted finding blocks
+    # at fail_on or above, unless it is pre-existing under
+    # pre_existing = "non-blocking".
+    blocking = _blocking(settings, post_result.posted, post_result.reopened)
     report.posted = len(actioned)
     report.blocking = len(blocking)
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
@@ -1057,27 +1111,86 @@ def _run(
         )
     _check_tampering(reviewer, args.pr, log, report)
 
-    # Fail whenever the reviewer produced a comment: any finding of any
-    # severity that was newly posted, or a bug flagged as persisting on a
-    # resolved thread, must be addressed before the PR proceeds. Findings
-    # already tracked by open issues (filtered), escalated to issues
+    # Fail when the reviewer produced a blocking comment: a finding at
+    # fail_on or above that was newly posted, or a bug flagged as persisting
+    # on a resolved thread, must be addressed before the PR proceeds.
+    # Findings already tracked by open issues (filtered), escalated to issues
     # (disputed), or matching an existing review thread (skipped) are not
     # freshly produced, so they do not block.  Nor does a pre-existing
     # finding under pre_existing = "non-blocking".
     if len(actioned) > len(blocking):
         log.info(
-            "%d posted finding(s) are pre-existing and do not block (pre-existing: non-blocking)",
+            "%d posted finding(s) do not block (below fail-on, or pre-existing under "
+            "pre-existing: non-blocking)",
             len(actioned) - len(blocking),
         )
-    if blocking:
-        report.failure_reason = "findings"
+    decision = decide_exit(_exit_inputs(
+        "review", settings, report, result, unusable=bool(result.unusable),
+        blocking_posted=len(blocking),
+    ))
+    _note_failure(report, decision, len(blocking))
+    if blocking and decision.result is Result.FAILED_FINDINGS:
         log.error(
             "Failing review: %d comment(s) posted on PR #%d",
             len(blocking), args.pr,
         )
-    _exit(report, decide_exit(ExitInputs(
-        mode="review", unusable=bool(result.unusable), blocking_posted=len(blocking),
-    )), always=False)
+    elif blocking and not decision.code:
+        log.warning(
+            "%d blocking comment(s) posted on PR #%d; %s, so the review passes",
+            len(blocking), args.pr, _why_not_failing(settings),
+        )
+    _exit(report, decision, always=False)
+
+
+def _note_failure(report: RunReport, decision: ExitDecision, blocking: int) -> None:
+    """Name why a finished review fails, or would fail under observe.
+
+    Blocking findings win over an unusable answer, as they always have.
+    """
+    if blocking and decision.result in (
+        Result.FAILED_FINDINGS, Result.FAILED_ERROR, Result.OBSERVE_WOULD_FAIL,
+    ):
+        report.failure_reason = "findings"
+    elif report.failure_reason is not None:
+        return
+    elif decision.result is Result.FAILED_INCOMPLETE or decision.result is Result.OBSERVE_WOULD_FAIL:
+        report.failure_reason = "incomplete"
+
+
+def _blocking(settings: Settings | None, posted: list[Any], reopened: list[Any]) -> list[Any]:
+    """The *posted* findings that block (:class:`GatePolicy`), and every *reopened* one.
+
+    Only a bug reopens a thread, and a bug blocks at every ``fail_on``.
+    """
+    gate = GatePolicy.from_settings(settings)
+    noise = NoisePolicy.from_settings(settings if isinstance(settings, Settings) else Settings())
+    return [*(f for f in noise.blocking(posted) if gate.blocks_finding(f)), *reopened]
+
+
+def _why_not_failing(settings: Settings | None) -> str:
+    gate = GatePolicy.from_settings(settings)
+    return "observe is on" if gate.observe else "fail-on-new-findings is off"
+
+
+def _exit_inputs(
+    mode: Mode, settings: Settings | None, report: RunReport, result: Any, **facts: Any,
+) -> ExitInputs:
+    """:class:`ExitInputs` for a review or dry run that finished, with the gate policy."""
+    gate = GatePolicy.from_settings(settings)
+    incomplete = (
+        getattr(result, "complete", False) is not True
+        or report.coverage_complete is False or bool(report.incomplete)
+    )
+    if incomplete and gate.fail_on_incomplete:
+        logging.getLogger("answerable.cli").log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "The review is incomplete and fail-on-incomplete is on",
+        )
+    return ExitInputs(
+        mode=mode, incomplete=incomplete, observe=gate.observe,
+        fail_on_new_findings=gate.fail_on_new_findings,
+        fail_on_incomplete=gate.fail_on_incomplete, **facts,
+    )
 
 
 def _suppressed(result: Any) -> list[tuple[Any, str]]:
@@ -1274,7 +1387,7 @@ def _finish_dry_run(
         log.exception("Dry-run filtering failed; falling back to raw findings")
         new_findings, reopened, capped = list(result.findings), list(persisting), []
     actioned = [*new_findings, *reopened]
-    blocking = [*noise.blocking(new_findings), *reopened]
+    blocking = _blocking(settings, new_findings, reopened)
 
     _say(f"Summary: {result.summary}")
     _say_coverage(getattr(result, "coverage", None))
@@ -1330,11 +1443,12 @@ def _finish_dry_run(
     report.posted_heading = "Would be posted or reopened"
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(capped, log, report)
-    if blocking:
-        report.failure_reason = "findings"
-    _exit(report, decide_exit(ExitInputs(
-        mode="dry-run", unusable=bool(result.unusable), blocking_posted=len(blocking),
-    )), always=True)
+    decision = decide_exit(_exit_inputs(
+        "dry-run", settings, report, result, unusable=bool(result.unusable),
+        blocking_posted=len(blocking),
+    ))
+    _note_failure(report, decision, len(blocking))
+    _exit(report, decision, always=True)
 
 
 def _check_tampering(
@@ -1427,20 +1541,34 @@ def _run_replies(
         # what an answer looks like or why one was not counted.
         log.error("%s", _OVERFLOW_ANSWER_HELP)
         report.annotate("error", "overflow-help", _OVERFLOW_ANSWER_HELP)
+    quiet = _note_non_blocking(unreplied_report, log, report)
+    withheld = _items(getattr(unreplied_report, "withheld", []), int)
+    report.withheld_prs = withheld
 
+    gate = GatePolicy.from_settings(settings)
     unreplied = len(unreplied_report.inline) + len(unreplied_report.overflow)
-    report.findings = unreplied
-    report.unanswered = unreplied
+    report.findings = unreplied + quiet
+    report.unanswered = unreplied + quiet
     report.blocking = unreplied
     report.posted = 0
     if unreplied:
         report.failure_reason = "unanswered_findings"
-        log.error(
-            "Failing review: %d unreplied comment(s) on PR #%d",
+        log.log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "%s: %d unreplied comment(s) on PR #%d",
+            "Would fail (observe is on)" if gate.observe else "Failing review",
             unreplied, args.pr,
         )
     else:
-        log.info("No unreplied comments on PR #%d", args.pr)
+        log.info("No blocking unreplied comments on PR #%d", args.pr)
+    if withheld:
+        if not unreplied:
+            report.failure_reason = "withheld"
+        log.log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "Other open pull requests at this head commit have blocking unanswered "
+            "findings: %s", ", ".join(f"#{n}" for n in withheld),
+        )
     tampered = _note_tampering(getattr(unreplied_report, "tampering", False), log, report)
     fail_on_tamper = (
         isinstance(settings, Settings) and settings.get_str("tamper_check") == "fail"
@@ -1456,7 +1584,37 @@ def _run_replies(
         )
     _exit(report, decide_exit(ExitInputs(
         mode="replies", blocking_unanswered=unreplied, tampered=fail_on_tamper,
+        withheld=len(withheld), observe=gate.observe,
     )), always=True)
+
+
+def _items(value: object, kind: type) -> list[Any]:
+    """The entries of *value* that are *kind*, or ``[]`` when it is no list."""
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, kind) and not isinstance(v, bool)]
+
+
+def _note_non_blocking(unreplied_report: Any, log: logging.Logger, report: RunReport) -> int:
+    """List the unanswered findings that do not block; return how many there are."""
+    threads = _items(getattr(unreplied_report, "non_blocking_inline", []), ReviewThread)
+    overflow = _items(getattr(unreplied_report, "non_blocking_overflow", []), OverflowFinding)
+    for thread in threads:
+        title = _extract_thread_title(thread.body or "") or "(untitled)"
+        log.info("Unanswered, not blocking: %s — %s", thread.path, title)
+        report.non_blocking_items.append(ReportItem(
+            label="inline",
+            location=f"{thread.path}:{thread.line}" if thread.line else str(thread.path),
+            title=title,
+        ))
+    for finding in overflow:
+        log.info("Unanswered, not blocking: %s %s:%d", finding.fingerprint, finding.file, finding.line)
+        report.non_blocking_items.append(ReportItem(
+            label="overflow",
+            location=f"{finding.file}:{finding.line}",
+            title=f"{finding.fingerprint} {finding.title}",
+        ))
+    return len(threads) + len(overflow)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,12 @@ import asyncio
 import hashlib
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
+from answerable.answers import AnswerAuthors, is_tracked_reply
 from answerable.bodies import (
     MAX_BODY_BYTES,
     FittedReview,
@@ -41,7 +42,9 @@ from answerable.identity import (
     UNKNOWN_AUTHORSHIP,
     Actor,
     Authorship,
+    actor_of,
     authorship_of,
+    same_actor,
 )
 from answerable.instructions import ReviewContext
 from answerable.markers import (
@@ -49,10 +52,13 @@ from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
     _DEFECT_PERSISTS_MARKER,
     _DISAGREEMENT_MARKER,
+    FINDING_MARKER,
     MAX_REVIEW_MARKER_BYTES,
+    REVIEW_MARKER,
     ReviewStamp,
     diff_hash,
     finding_marker,
+    pre_handles,
     strip_markers,
 )
 from answerable.noise import (
@@ -68,6 +74,13 @@ from answerable.pinning import (
     fetch_pinned_diff,
     is_commit_sha,
     refused_commit,
+)
+from answerable.policy import (
+    DEFAULT_FOOTER,
+    GatePolicy,
+    gate_severity,
+    known_severity,
+    stricter_severity,
 )
 from answerable.prompt import (
     dedupe_prompt,
@@ -405,6 +418,7 @@ ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are re
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
 ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
 ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
+ACK_AUTHOR = "author"  # written by someone the answer_authors setting does not count
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -769,6 +783,55 @@ def _parse_overflow_ack_unmarked(comment_bodies: list[str]) -> set[str]:
     return unmarked
 
 
+_Tag = TypeVar("_Tag")
+
+
+def _merge_overflow_blocks(
+    sources: Iterable[tuple[str, _Tag]],
+) -> list[tuple[OverflowFinding, _Tag]]:
+    """The union of the overflow findings in each ``(body, tag)`` of *sources*.
+
+    The rules of :meth:`PRReviewer._union_overflow_findings`: per merge key
+    (:func:`_overflow_merge_key`), the body carrying the most occurrences
+    wins, the later one on a tie, and each finding keeps the tag of the body
+    it came from.  Sorted by site, so the audit's output is stable however
+    many reviews carried the block.
+    """
+    merged: dict[str, tuple[list[OverflowFinding], _Tag]] = {}
+    for body, tag in sources:
+        if _extract_overflow_block(body) is None:
+            continue
+        per_body: dict[str, list[OverflowFinding]] = {}
+        for finding in _parse_overflow_findings(body):
+            per_body.setdefault(_overflow_merge_key(finding), []).append(finding)
+        for key, occurrences in per_body.items():
+            if key not in merged or len(occurrences) >= len(merged[key][0]):
+                merged[key] = (occurrences, tag)
+    pairs = [(f, tag) for occurrences, tag in merged.values() for f in occurrences]
+    return sorted(pairs, key=lambda pair: (pair[0].file, pair[0].line, pair[0].fingerprint, pair[0].title))
+
+
+def _as_gated(finding: ReviewFinding) -> ReviewFinding:
+    """*finding* with the severity the gate judges it by
+    (:func:`~answerable.policy.gate_severity`), for its overflow line: a
+    verifier's revision never lowers what the line, and so the replies
+    check, reads."""
+    severity = gate_severity(finding)
+    if severity is None or severity == finding.severity:
+        return finding
+    return replace(finding, severity=severity)
+
+
+def _icon_severity(body: str) -> str | None:
+    """The severity a finding comment's icon shows, or ``None`` for none."""
+    if _AI_FINDING_RE.match(body or "") is None:
+        return None
+    for icon, severity in (("\U0001f41b", "bug"), ("\U0001f4a1", "suggestion"), ("\u270f\ufe0f", "nit")):
+        if body.startswith(icon):
+            return severity
+    return None
+
+
 def _extract_thread_title(body: str) -> str | None:
     """Return the first markdown bold block in *body*, or ``None``."""
     match = _THREAD_TITLE_RE.search(body)
@@ -805,7 +868,12 @@ _ISSUE_TITLE_CHARS = 256
 _POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
 # Checkouts the fix check may judge threads against ("unchecked": none given).
 _FIX_CHECK_CHECKOUTS = frozenset({"head", "merge", "unchecked"})
-_REVIEW_FOOTER = "\n\n---\n*AI-generated review by Answerable — new findings fail this check*"
+# The reviewer's own replies that reopen a finding rather than answer it.
+_REVIEWER_REPLY_MARKERS = (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)
+# Most other open pull requests at one head commit the replies check reads.
+MAX_SAME_HEAD_PRS = 10
+# The footer under the default settings; :meth:`GatePolicy.footer` builds each run's.
+_REVIEW_FOOTER = DEFAULT_FOOTER
 # Room a review body keeps for its marker line and the blank line after it.
 _MARKER_ROOM = MAX_REVIEW_MARKER_BYTES + 2
 
@@ -924,24 +992,31 @@ def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any
     return payload
 
 
-def _stamped(body: str, stamp: ReviewStamp, *, inline: int) -> str:
-    """*body* with its review marker line just before the footer.
+def _stamped(
+    body: str, stamp: ReviewStamp, *, inline: int, footer: str = _REVIEW_FOOTER,
+    pre: Iterable[str] = (),
+) -> str:
+    """*body* with its review marker line just before *footer*.
 
     The marker counts *inline* comments and the overflow lines *body*
-    holds, and is signed over everything above it when *stamp* has a key.
-    A body that does not end with the footer is a bug: it raises
-    :class:`UnsafeOutputError`.
+    holds, lists those of the *pre* handles among them (overflow findings
+    that are all pre-existing), and is signed over everything above it when
+    *stamp* has a key.  A body that does not end with *footer* is a bug: it
+    raises :class:`UnsafeOutputError`.
     """
-    if body.endswith(_REVIEW_FOOTER):
-        above = body[: -len(_REVIEW_FOOTER)] + "\n\n"
-    elif body == _REVIEW_FOOTER.lstrip("\n"):
+    if body.endswith(footer):
+        above = body[: -len(footer)] + "\n\n"
+    elif body == footer.lstrip("\n"):
         above = ""
     else:
         raise UnsafeOutputError("A review body lost its footer; nothing more was posted")
+    lines = _parse_overflow_findings(body)
+    wanted = set(pre)
     line = stamp.line(
-        inline=inline, overflow=len(_parse_overflow_findings(body)), body_above=above,
+        inline=inline, overflow=len(lines), body_above=above,
+        pre=[f.fingerprint for f in lines if f.fingerprint in wanted],
     )
-    return above + line + _REVIEW_FOOTER
+    return above + line + footer
 
 
 def _check_postable(body: object) -> None:
@@ -966,7 +1041,10 @@ class ReviewFinding:
     where :class:`~answerable.noise.DiffFacts` confirms the code is not the
     pull request's; ``trigger`` is one cleaned line; ``rule`` names one of
     the run's team rules that covers the file; ``confidence`` is the
-    verifier's (``None``: not verified).
+    verifier's (``None``: not verified).  ``reported_severity`` is the
+    severity the review first reported, set when the verifier revised the
+    finding (``""`` otherwise); the gate judges the higher of the two
+    (:func:`~answerable.policy.gate_severity`).
     """
 
     file: str
@@ -981,6 +1059,7 @@ class ReviewFinding:
     trigger: str = ""
     rule: str | None = None
     confidence: str | None = None
+    reported_severity: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -1130,6 +1209,7 @@ class ReviewThread:
     root_by: Authorship = UNKNOWN_AUTHORSHIP
     reply_by: list[Authorship] = field(default_factory=list)
     resolved_by: str = ""    # Login that resolved it ("" when open or unknown)
+    resolver: Actor | None = None  # Who resolved it, when GitHub said and it can be told
 
     def reply_authorship(self, index: int) -> Authorship:
         """Who wrote ``reply_bodies[index]``; unknown when not recorded."""
@@ -1170,11 +1250,11 @@ class PostReviewResult:
 class UnrepliedComments:
     """The reviewer's own findings still lacking a reply.
 
-    Produced by :meth:`PRReviewer.find_unreplied_comments`.  ``inline`` holds open
-    AI review threads (root matches :data:`_AI_FINDING_RE`, neither resolved nor
-    outdated, no reply, or last reply is the reviewer's own); ``overflow`` holds overflow findings whose ``of-<hash>``
+    Produced by :meth:`PRReviewer.find_unreplied_comments`.  ``inline`` holds
+    unanswered AI review threads (:meth:`PRReviewer._thread_unanswered`) that
+    block; ``overflow`` holds blocking overflow findings whose ``of-<hash>``
     fingerprint is absent from the acknowledgement roll-up.  Both lists empty
-    means every posted finding has been answered.  ``overflow_notes`` explains,
+    means every blocking finding has been answered.  ``overflow_notes`` explains,
     for the overflow findings someone did try to acknowledge, why the attempt
     did not count; it never changes which findings are reported.
     """
@@ -1189,6 +1269,14 @@ class UnrepliedComments:
     # (:func:`answerable.trust.find_tampering`); ``None`` when it could not
     # be checked (the reviewer's identity is unknown).
     tampering: list[Tampering] | None = None
+    # Unanswered findings that do not block (fail_on, or a trusted
+    # pre-existing fact under pre_existing = "non-blocking"); ``inline`` and
+    # ``overflow`` hold the blocking ones.
+    non_blocking_inline: list[ReviewThread] = field(default_factory=list)
+    non_blocking_overflow: list[OverflowFinding] = field(default_factory=list)
+    # Other open pull requests at the same head commit that have blocking
+    # unanswered findings (the same-head-commit guard).
+    withheld: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -1340,10 +1428,16 @@ class PRReviewer:
         self.scope = DiffScope.from_settings(self.settings, gitattributes)
         self.output_policy = OutputPolicy.from_settings(self.settings)
         self.noise = NoisePolicy.from_settings(self.settings)
+        self.gate = GatePolicy.from_settings(self.settings)
         self.context = context if context is not None else ReviewContext.from_settings(self.settings)
+        # For on-error (answerable.onerror): what the review is doing, and
+        # whether any session has answered with a finding yet.
+        self.stage = "start"
+        self.findings_seen = False
         # One nonce for every prompt of the run (rule S4).
         self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
+        self._authors: AnswerAuthors | None = None
         self._said_unsigned = False
 
     @property
@@ -1621,6 +1715,7 @@ class PRReviewer:
                 resolved_by=(
                     str(resolved_by.get("login") or "") if isinstance(resolved_by, dict) else ""
                 ),
+                resolver=actor_of(resolved_by),
             ))
         return threads
 
@@ -1962,6 +2057,8 @@ class PRReviewer:
                 data = None
             problem = _answer_problem(data, key)
             if problem is None:
+                if key == "findings" and data.get("findings"):
+                    self.findings_seen = True
                 return data  # type: ignore[no-any-return]
             logger.warning(
                 "Claude's answer is not the %s JSON asked for (attempt %d of 2): %s",
@@ -1991,6 +2088,7 @@ class PRReviewer:
         files (:class:`~answerable.diffsource.DiffReader`); ``result.coverage``
         records the files that left out, and those the scope rules left out.
         """
+        self.stage = "fetch"
         reader = DiffReader(self._host)
         diff, head_sha = fetch_pinned_diff(self._host, pr_number, read=reader.read)
         checkout = self._check_checkout(head_sha)
@@ -2006,6 +2104,7 @@ class PRReviewer:
             )
         else:
             result = ReviewResult(summary="No changes to review.", whole_diff=True)
+        self.stage = "done"
         result.head_sha = head_sha
         result.checkout = checkout
         return result
@@ -2041,6 +2140,8 @@ class PRReviewer:
                 diff=diff, coverage=coverage, whole_diff=coverage.complete,
             )
         info = self.get_pr_info(pr_number)
+        # Past the pull request's metadata and diff (answerable.onerror).
+        self.stage = "review"
         issues, elsewhere = self._linked_issues(pr_number)
         if self._max_shards > 1:
             plan = plan_shards(
@@ -3263,7 +3364,10 @@ class PRReviewer:
                     )
                     kept.append(self._judged(finding, verdict))
                     continue
-                revised = replace(revised, confidence=verdict.confidence)
+                revised = replace(
+                    revised, confidence=verdict.confidence,
+                    reported_severity=finding.reported_severity or finding.severity,
+                )
                 logger.info(
                     "Verifier revised %s '%s' in %s:%d → %s '%s' in %s:%d — %s",
                     finding.severity, finding.title, finding.file, finding.line,
@@ -3327,10 +3431,12 @@ class PRReviewer:
         """
         policy = policy or OutputPolicy()
         noise = noise or NoisePolicy()
+        reported = getattr(finding, "reported_severity", "")
         marker = "\n" + finding_marker(
             finding.severity,
             normalize_category(getattr(finding, "category", None)),
             getattr(finding, "pre_existing", False) is True,
+            reported=reported if reported in ("bug", "suggestion", "nit") else "",
         )
         max_bytes -= utf8_len(marker)
         icon = {"bug": "\U0001f41b", "suggestion": "\U0001f4a1", "nit": "\u270f\ufe0f"}.get(
@@ -3392,11 +3498,14 @@ class PRReviewer:
     def _overflow_item(self, finding: ReviewFinding) -> OverflowItem:
         """*finding* as an overflow line: handle, place and severity, then its text.
 
+        The severity is the one the gate judges it by (:func:`_as_gated`).
+
         Its key is the one the reply-coverage gate merges the rendered line
         under (:func:`_overflow_merge_key`), so continuation bodies keep the
         lines that share one together.
         """
         policy = self.output_policy
+        finding = _as_gated(finding)
         head = (
             f"- {_overflow_fingerprint(finding)} "
             f"**{_shown_path(finding.file)}:{finding.line}** [{finding.severity}] — "
@@ -3454,10 +3563,31 @@ class PRReviewer:
                 f"\n\n**Findings already covered by open issues** ({len(filtered)} skipped):"
             ),
             filtered=filtered_lines,
-            footer=_REVIEW_FOOTER,
+            footer=self.gate.footer(),
             coverage=coverage,
         )
         return comments, parts
+
+    @staticmethod
+    def _pre_existing_handles(
+        findings: list[ReviewFinding], valid_lines: dict[str, set[int]],
+    ) -> frozenset[str]:
+        """The handles of overflow findings that are all pre-existing.
+
+        For the review marker's ``pre`` list: a handle that a finding which
+        is not pre-existing shares is left out.
+        """
+        pre: set[str] = set()
+        other: set[str] = set()
+        for finding in findings:
+            if finding.line > 0 and finding.line in valid_lines.get(finding.file, set()):
+                continue
+            try:
+                handle = _overflow_fingerprint(_as_gated(finding))
+            except ValueError:
+                continue
+            (pre if finding.pre_existing is True else other).add(handle)
+        return frozenset(pre - other)
 
     def _review_payloads(
         self,
@@ -3484,7 +3614,10 @@ class PRReviewer:
         fitted = fit_review_bodies(
             parts, self.output_policy.reclean, max_bytes=max_bytes - _MARKER_ROOM,
         )
-        body = _stamped(fitted.main, stamp or ReviewStamp(), inline=len(comments))
+        body = _stamped(
+            fitted.main, stamp or ReviewStamp(), inline=len(comments), footer=parts.footer,
+            pre=self._pre_existing_handles(findings, valid_lines),
+        )
         payload = _with_commit({"event": "COMMENT", "body": body, "comments": comments}, head_sha)
         return payload, parts, fitted
 
@@ -3572,8 +3705,12 @@ class PRReviewer:
                 stamp=stamp, coverage=coverage,
             )
             self._send_review(pr_number, payload)
+        pre = self._pre_existing_handles(findings, valid_lines)
         for lines in fitted.continuations:
-            body = _stamped(continuation_body(parts, list(lines)), stamp, inline=0)
+            body = _stamped(
+                continuation_body(parts, list(lines)), stamp, inline=0, footer=parts.footer,
+                pre=pre,
+            )
             try:
                 self._send_review(pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha))
             except GitHubError as exc:
@@ -3583,9 +3720,10 @@ class PRReviewer:
                 for piece in continuation_bodies(
                     parts, list(lines), max_bytes=limit // 2 - _MARKER_ROOM,
                 ):
-                    self._send_review(pr_number, _with_commit(
-                        {"event": "COMMENT", "body": _stamped(piece, stamp, inline=0)}, head_sha,
-                    ))
+                    self._send_review(pr_number, _with_commit({
+                        "event": "COMMENT",
+                        "body": _stamped(piece, stamp, inline=0, footer=parts.footer, pre=pre),
+                    }, head_sha))
 
     # ------------------------------------------------------------------
     # Disputed finding → issue escalation
@@ -3607,6 +3745,15 @@ class PRReviewer:
             return False
         last = thread.reply_bodies[-1]
         return any(marker in last for marker in cls._DISAGREEMENT_MARKERS)
+
+    def _dispute_counts(self, thread: ReviewThread) -> bool:
+        """Whether *thread*'s last reply disputes its finding
+        (:meth:`_thread_disputes_finding`) and its author counts
+        (``answer_authors``, :class:`~answerable.answers.AnswerAuthors`)."""
+        if not self._thread_disputes_finding(thread):
+            return False
+        by = thread.reply_authorship(len(thread.reply_bodies or []) - 1)
+        return self._answer_authors().counts(by)
 
     def _create_issue_for_disputed_finding(
         self,
@@ -3705,7 +3852,7 @@ class PRReviewer:
                 thread is None
                 or thread.is_resolved
                 or thread.is_outdated
-                or not self._thread_disputes_finding(thread)
+                or not self._dispute_counts(thread)
                 or self._thread_has_issue_link(thread, ctx)
             ):
                 remaining.append(finding)
@@ -4090,27 +4237,9 @@ class PRReviewer:
         handle — re-minted each review — collapses onto the current coarse
         handle rather than surviving once per legacy review.
         """
-        merged: dict[str, list[OverflowFinding]] = {}
         if review_bodies is None:
             review_bodies = [r.body for r in self._gate_reviews(pr_number)]
-        for body in review_bodies:
-            if _extract_overflow_block(body) is None:
-                continue
-            per_body: dict[str, list[OverflowFinding]] = {}
-            for finding in _parse_overflow_findings(body):
-                per_body.setdefault(
-                    _overflow_merge_key(finding), [],
-                ).append(finding)
-            for key, occurrences in per_body.items():
-                if len(occurrences) >= len(merged.get(key, ())):
-                    merged[key] = occurrences
-        # Sorted by site rather than left in oldest-block-first insertion order,
-        # so the audit's output is stable across runs regardless of how many
-        # reviews happened to carry the block.
-        return sorted(
-            (f for occurrences in merged.values() for f in occurrences),
-            key=lambda f: (f.file, f.line, f.fingerprint, f.title),
-        )
+        return [f for f, _ in _merge_overflow_blocks((body, None) for body in review_bodies)]
 
     def _gate_reviews(self, pr_number: int) -> list[ReviewRecord]:
         """The PR's reviews for the gate; anything but a list raises :class:`GitHubError`."""
@@ -4127,51 +4256,240 @@ class PRReviewer:
         return [r for r in records if isinstance(r, CommentRecord) and isinstance(r.body, str)]
 
     def find_unreplied_comments(self, pr_number: int) -> UnrepliedComments:
-        """Audit which of the reviewer's own findings still lack a reply.
+        """Audit which of the reviewer's own findings still lack an answer.
 
         Read-only: inspects the PR's current comment state and reports every
         finding the reviewer is responsible for — inline thread or overflow —
-        that is still open and unanswered.  Makes no model call and posts
-        nothing.
+        that is still unanswered, split into the ones that block and the ones
+        that do not (:class:`~answerable.policy.GatePolicy`).  Makes no model
+        call and posts nothing.
 
-        * **Inline** — AI review threads accepted by
-          :meth:`_is_unreplied_ai_thread`.
+        * **Inline** — AI review threads :meth:`_thread_unanswered` accepts,
+          judged by :meth:`_thread_gate_facts`.
         * **Overflow** — the union of findings across every review body carrying
-          an overflow block (:meth:`_union_overflow_findings`) whose
+          an overflow block (:func:`_merge_overflow_blocks`) whose
           ``of-<hash>`` fingerprint — current or legacy, per
           :func:`_acking_handles` — is absent from the acknowledgement roll-up
-          (:func:`_parse_overflow_ack` over the PR's comment bodies).
+          (:func:`_parse_overflow_ack` over the PR comments whose authors count,
+          :class:`~answerable.answers.AnswerAuthors`).
 
         It also lists tampering with the reviewer's own reviews and comments
-        (:meth:`_tampering`).
+        (:meth:`_tampering`), and the other open pull requests at the same
+        head commit that have blocking unanswered findings
+        (:meth:`_same_head_withheld`).
 
         :meth:`CodeHost.check_connectivity` is probed first, and it and every
         read raise :class:`~answerable.github.GitHubError` on failure, so the
         gate fails closed rather than pass falsely.
         """
         self._host.check_connectivity(pr_number)
+        audit = self._audit_replies(pr_number, details=True)
+        audit.withheld = self._same_head_withheld(pr_number)
+        return audit
+
+    def _audit_replies(self, pr_number: int, *, details: bool) -> UnrepliedComments:
+        """:meth:`find_unreplied_comments` for one pull request.
+
+        Without *details*, no acknowledgement notes and no tampering check:
+        only which findings are unanswered.
+        """
+        ctx = self._trust_context(pr_number)
+        authors = self._answer_authors()
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
-        inline = [t for t in threads if self._is_unreplied_ai_thread(t)]
+        audit = UnrepliedComments()
+        for thread in threads:
+            if not self._thread_unanswered(thread, ctx, authors):
+                continue
+            severity, pre = self._thread_gate_facts(thread, ctx)
+            if self.gate.blocks(severity, pre_existing=pre):
+                audit.inline.append(thread)
+            else:
+                audit.non_blocking_inline.append(thread)
 
         reviews = self._gate_reviews(pr_number)
         comments = self._gate_comments(pr_number)
-        comment_bodies = [c.body for c in comments]
-        review_bodies = [r.body for r in reviews]
-        acked = _parse_overflow_ack(comment_bodies)
-        overflow = [
-            f for f in self._union_overflow_findings(pr_number, review_bodies)
-            if not _acking_handles(f) & acked
-        ]
+        counted = [c.body for c in comments if authors.counts(c.by)]
+        acked = _parse_overflow_ack(counted)
+        for finding, (trusted, pre_list) in self._overflow_with_trust(reviews, ctx):
+            if _acking_handles(finding) & acked:
+                continue
+            # Severity and pre-existing are read only from the reviewer's own,
+            # unedited review body (rule S3); anything else blocks.
+            severity = finding.severity if trusted else None
+            pre = trusted and finding.fingerprint in pre_list
+            if self.gate.blocks(severity, pre_existing=pre):
+                audit.overflow.append(finding)
+            else:
+                audit.non_blocking_overflow.append(finding)
+        if details:
+            audit.overflow_notes = self._overflow_ack_notes(
+                pr_number, [*audit.overflow, *audit.non_blocking_overflow], counted,
+                [r.body for r in reviews],
+                uncounted=[c.body for c in comments if not authors.counts(c.by)],
+            )
+            audit.tampering = self._tampering(pr_number, reviews, raw_threads, comments)
+        return audit
 
-        return UnrepliedComments(
-            inline=inline,
-            overflow=overflow,
-            overflow_notes=self._overflow_ack_notes(
-                pr_number, overflow, comment_bodies, review_bodies,
-            ),
-            tampering=self._tampering(pr_number, reviews, raw_threads, comments),
+    @staticmethod
+    def _overflow_with_trust(
+        reviews: list[ReviewRecord], ctx: TrustContext,
+    ) -> list[tuple[OverflowFinding, tuple[bool, frozenset[str]]]]:
+        """Every overflow finding (:func:`_merge_overflow_blocks`), with whether
+        the review body it was read from is the reviewer's own and unedited,
+        and that body's ``pre`` list (:func:`~answerable.markers.pre_handles`)."""
+        sources: list[tuple[str, tuple[bool, frozenset[str]]]] = []
+        for record in reviews:
+            trusted = ctx.is_reviewer_item(record.by)
+            marker = ctx.trusted_marker(record.body, record.by, REVIEW_MARKER) if trusted else None
+            sources.append((record.body, (trusted, pre_handles(marker))))
+        return _merge_overflow_blocks(sources)
+
+    def _answer_authors(self) -> AnswerAuthors:
+        """Whose replies count as answers (setting ``answer_authors``), for the run."""
+        if self._authors is None:
+            self._authors = AnswerAuthors(
+                self.gate.answer_authors, bot=self.gate.bot_login,
+                has_push=self._host.get_push_permission,
+            )
+        return self._authors
+
+    @staticmethod
+    def _reply_answers(
+        body: str, by: Authorship, ctx: TrustContext, authors: AnswerAuthors,
+    ) -> bool:
+        """Whether a reply on a finding's thread answers it.
+
+        The reviewer's "defect persists" and "resolved automatically" replies
+        never do, whoever wrote them; its own "Tracked in #N" reply always
+        does; any other counts when its author does (``answer_authors``).
+        """
+        if body.startswith(_REVIEWER_REPLY_MARKERS):
+            return False
+        if is_tracked_reply(body) and ctx.is_reviewer_item(by):
+            return True
+        return authors.counts(by)
+
+    def _thread_unanswered(
+        self, thread: ReviewThread, ctx: TrustContext, authors: AnswerAuthors,
+    ) -> bool:
+        """Whether *thread* is a finding that still needs an answer.
+
+        An answer is a reply that counts (:meth:`_reply_answers`) after the
+        reviewer's last "defect persists" or "resolved automatically" reply,
+        or after the root when there is none; a later reply that does not
+        count does not undo it.  With the defaults (``resolvers`` and
+        ``answer_authors`` both ``any``) this is :meth:`_is_unreplied_ai_thread`.
+
+        * A resolved thread is answered, except under ``resolvers =
+          "has-reply"``: then a finding's thread needs an answer, unless its
+          last reply is the reviewer's own "resolved automatically" reply and
+          the reviewer resolved it (or GitHub does not say who did).
+        * An open thread with one of those reviewer replies needs an answer.
+        * Otherwise an open thread whose root is a finding
+          (:data:`_AI_FINDING_RE`) needs one, unless it is outdated and
+          ``resolvers`` is ``any``.
+        """
+        replies = [
+            (body, thread.reply_authorship(i))
+            for i, body in enumerate(thread.reply_bodies or []) if isinstance(body, str)
+        ]
+        last_marker = -1
+        for index, (body, _by) in enumerate(replies):
+            if body.startswith(_REVIEWER_REPLY_MARKERS):
+                last_marker = index
+        answered = any(
+            self._reply_answers(body, by, ctx, authors) for body, by in replies[last_marker + 1:]
         )
+        is_finding = _AI_FINDING_RE.match(thread.body or "") is not None
+        has_reply = self.gate.resolvers == "has-reply"
+        if thread.is_resolved:
+            if not has_reply or not (is_finding or last_marker >= 0):
+                return False
+            return not (answered or self._resolved_by_reviewer(thread, replies, ctx))
+        if last_marker >= 0:
+            return not answered
+        if answered or not is_finding:
+            return False
+        return has_reply or not thread.is_outdated
+
+    @staticmethod
+    def _resolved_by_reviewer(
+        thread: ReviewThread, replies: list[tuple[str, Authorship]], ctx: TrustContext,
+    ) -> bool:
+        """Whether the reviewer resolved *thread* as fixed: its last reply is the
+        reviewer's own "resolved automatically" reply, and GitHub names the
+        reviewer as who resolved it, or nobody."""
+        if not replies:
+            return False
+        body, by = replies[-1]
+        if not body.startswith(_AUTO_RESOLVED_MARKER) or not ctx.is_reviewer_item(by):
+            return False
+        if thread.resolver is None:
+            return not thread.resolved_by
+        return same_actor(thread.resolver, ctx.reviewer)
+
+    @staticmethod
+    def _thread_gate_facts(thread: ReviewThread, ctx: TrustContext) -> tuple[str | None, bool]:
+        """``(severity, pre_existing)`` the gate judges an unanswered *thread* by.
+
+        A thread whose last reviewer reply says the defect persists is a bug.
+        Otherwise the root's finding marker, when the reviewer wrote the root
+        and nobody else edited it (the higher of ``sev`` and ``was``); else
+        that root's icon; else nothing is known (``None``), which blocks.
+        """
+        last = ""
+        for body in thread.reply_bodies or []:
+            if isinstance(body, str) and body.startswith(_REVIEWER_REPLY_MARKERS):
+                last = body
+        if last.startswith(_DEFECT_PERSISTS_MARKER):
+            return "bug", False
+        marker = ctx.trusted_marker(thread.body or "", thread.root_by, FINDING_MARKER)
+        if marker is not None:
+            severity = known_severity(marker.get("sev"))
+            was = marker.get("was")
+            if severity is not None and was is not None:
+                severity = stricter_severity(severity, was)
+            return severity, marker.flag("pre") is True
+        if ctx.is_reviewer_item(thread.root_by):
+            return _icon_severity(thread.body or ""), False
+        return None, False
+
+    def _same_head_withheld(self, pr_number: int) -> list[int]:
+        """The other open pull requests at *pr_number*'s head commit that have
+        blocking unanswered findings.
+
+        A check run belongs to a commit, so a passing replies check would
+        also show on every other pull request at that commit.  At most
+        :data:`MAX_SAME_HEAD_PRS` others are checked; more, a head commit
+        that cannot be read, or any failed read raises
+        :class:`~answerable.github.GitHubError`.
+        """
+        meta = self._host.get_pr_meta(pr_number)
+        head = getattr(meta, "head_sha", None)
+        if not is_commit_sha(head) or not isinstance(head, str):
+            raise GitHubError("Could not read the pull request's head commit")
+        numbers = self._host.get_open_prs_for_commit(head)
+        if not isinstance(numbers, list) or not all(
+            isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in numbers
+        ):
+            raise GitHubError("Could not list the open pull requests at the head commit")
+        others = sorted(set(numbers) - {pr_number})
+        if len(others) > MAX_SAME_HEAD_PRS:
+            raise GitHubError(
+                f"{len(others)} other open pull requests share the head commit; "
+                f"at most {MAX_SAME_HEAD_PRS} are checked",
+            )
+        withheld: list[int] = []
+        for other in others:
+            audit = self._audit_replies(other, details=False)
+            if audit.inline or audit.overflow:
+                logger.error(
+                    "PR #%d is at the same head commit and has %d blocking unanswered "
+                    "finding(s)", other, len(audit.inline) + len(audit.overflow),
+                )
+                withheld.append(other)
+        return withheld
 
     def _tampering(
         self,
@@ -4223,6 +4541,8 @@ class PRReviewer:
         unanswered: list[OverflowFinding],
         comment_bodies: list[str],
         review_bodies: list[str] | None = None,
+        *,
+        uncounted: list[str] | None = None,
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
@@ -4241,9 +4561,14 @@ class PRReviewer:
         reason that applies wins.  The reviewer's own review
         bodies, the ones carrying an overflow block, are never taken for an
         acknowledgement.  Reads only, and only when something is unanswered.
+
+        Before all of them: an acknowledgement in one of the *uncounted*
+        comments, whose authors ``answer_authors`` does not count
+        (:data:`ACK_AUTHOR`).
         """
         if not unanswered:
             return {}
+        by_others = _parse_overflow_ack(uncounted or [])
         pasted = _parse_overflow_ack_pasted(comment_bodies)
         held_back = _parse_overflow_ack_held_back(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
@@ -4258,7 +4583,9 @@ class PRReviewer:
         notes: dict[str, str] = {}
         for finding in unanswered:
             handles = _acking_handles(finding)
-            if handles & held_back:
+            if handles & by_others:
+                notes[finding.fingerprint] = ACK_AUTHOR
+            elif handles & held_back:
                 notes[finding.fingerprint] = ACK_FIX_HELD_BACK
             elif handles & pasted:
                 # Pasted as context, with the answer written where it isn't

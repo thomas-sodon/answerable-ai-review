@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 # Marker phrase posted when a comment-remediation run cannot prove a
@@ -76,11 +76,15 @@ _ALL_COMMENT_TERMINAL_MARKERS: tuple[str, ...] = (
 # A finding comment ends with a finding marker line; a review body has a
 # review marker line just before its footer:
 #
-#   <!-- answerable:finding v=1 sev=<s> cat=<c> pre=<0|1> -->
+#   <!-- answerable:finding v=1 sev=<s> cat=<c> pre=<0|1> [was=<s>] -->
 #   <!-- answerable:review v=1 sha=<head> patch=<diff hash> mb=<merge base or ->
-#        cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [mac=<hex>] -->
+#        cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [pre=<handles>]
+#        [mac=<hex>] -->
 #
-# (the review marker is one line).  Markers record facts, never a decision:
+# (the review marker is one line).  ``was`` is the severity the review first
+# reported, written only when verification changed it; ``pre`` lists the
+# ``of-<hash>`` handles of the body's overflow lines whose findings are all
+# pre-existing, comma-separated, written only when there are any.  Markers record facts, never a decision:
 # a reader works out what blocks from its own settings.  Only the last marker
 # line of an object is read, as ``key=value`` pairs: unknown keys are ignored
 # and a missing key takes the strict default.  Cleaned model text never holds
@@ -194,12 +198,18 @@ class ReviewStamp:
     pr: int = 0
     key: str = ""
 
-    def line(self, *, inline: int, overflow: int, body_above: str) -> str:
-        """The marker line for a body holding *inline* comments and *overflow* lines."""
+    def line(
+        self, *, inline: int, overflow: int, body_above: str, pre: Iterable[str] = (),
+    ) -> str:
+        """The marker line for a body holding *inline* comments and *overflow* lines.
+
+        *pre* are the handles of the body's overflow lines whose findings
+        are all pre-existing (:func:`pre_handles_value`).
+        """
         def fact(value: str) -> str:
             return value if _FACT_RE.fullmatch(value or "") else UNKNOWN_VALUE
 
-        fields = (
+        fields: list[tuple[str, str]] = [
             ("sha", fact(self.sha)),
             ("patch", fact(self.patch)),
             ("mb", fact(self.merge_base)),
@@ -207,7 +217,10 @@ class ReviewStamp:
             ("complete", "1" if self.complete else "0"),
             ("inline", str(max(0, min(inline, _MAX_COUNT)))),
             ("overflow", str(max(0, min(overflow, _MAX_COUNT)))),
-        )
+        ]
+        handles = pre_handles_value(pre)
+        if handles:
+            fields.append(("pre", handles))
         return render_signed_marker(
             REVIEW_MARKER, fields, key=self.key, repo=self.repo, pr=self.pr,
             body_above=body_above,
@@ -217,15 +230,45 @@ class ReviewStamp:
 # A recorded fact: a hex digest or commit ID.  Anything else is recorded as unknown.
 _FACT_RE = re.compile(r"[0-9a-f]{7,64}")
 _MAX_COUNT = 999_999_999
+# An overflow line's handle, as the review marker's ``pre`` list holds it.
+_HANDLE_RE = re.compile(r"of-[0-9a-f]{8}")
+# Most handles one ``pre`` list holds (a value is at most 512 characters); a
+# pre-existing finding past it is read as blocking, the strict side.
+MAX_PRE_HANDLES = 42
 
 
-def finding_marker(severity: str, category: str = "other", pre_existing: bool = False) -> str:
-    """The marker line that ends a finding comment."""
-    return render_marker(FINDING_MARKER, (
+def pre_handles_value(handles: Iterable[str]) -> str:
+    """The ``pre`` value for *handles*: sorted, deduplicated, at most
+    :data:`MAX_PRE_HANDLES`, anything but an ``of-<hash>`` handle dropped;
+    ``""`` when none is left."""
+    kept = sorted({h for h in handles if isinstance(h, str) and _HANDLE_RE.fullmatch(h)})
+    return ",".join(kept[:MAX_PRE_HANDLES])
+
+
+def pre_handles(marker: Marker | None) -> frozenset[str]:
+    """The handles a review *marker*'s ``pre`` list names (none without one)."""
+    value = marker.get("pre") if marker is not None else None
+    if not value:
+        return frozenset()
+    return frozenset(h for h in value.split(",") if _HANDLE_RE.fullmatch(h))
+
+
+def finding_marker(
+    severity: str, category: str = "other", pre_existing: bool = False, reported: str = "",
+) -> str:
+    """The marker line that ends a finding comment.
+
+    *reported* is the severity the review first reported; it is written
+    (``was``) only when it differs from *severity*.
+    """
+    fields = [
         ("sev", severity if _VALUE_RE.fullmatch(severity or "") else "suggestion"),
         ("cat", category if _VALUE_RE.fullmatch(category or "") else "other"),
         ("pre", "1" if pre_existing else "0"),
-    ))
+    ]
+    if reported and reported != severity and _VALUE_RE.fullmatch(reported):
+        fields.append(("was", reported))
+    return render_marker(FINDING_MARKER, fields)
 
 
 def parse_marker(body: object, kind: str) -> Marker | None:
@@ -306,4 +349,7 @@ def mac_matches(key: str, marker: Marker, body: str, *, repo: str, pr: int) -> b
 # The longest review marker line: the room a review body keeps for it.
 MAX_REVIEW_MARKER_BYTES = len(ReviewStamp(
     sha="f" * 64, patch="f" * 64, merge_base="f" * 64, cfg="f" * 64, complete=True, key="k",
-).line(inline=_MAX_COUNT, overflow=_MAX_COUNT, body_above=""))
+).line(
+    inline=_MAX_COUNT, overflow=_MAX_COUNT, body_above="",
+    pre=[f"of-{n:08x}" for n in range(MAX_PRE_HANDLES)],
+))

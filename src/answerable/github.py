@@ -222,7 +222,7 @@ _THREADS_QUERY = (
     "repository(owner:$owner,name:$repo){"
     "pullRequest(number:$pr){"
     f"reviewThreads(first:100,after:$after){{{_PAGE_INFO} nodes{{"
-    f"id isResolved isOutdated resolvedBy{{login}} {_THREAD_COMMENTS}"
+    f"id isResolved isOutdated resolvedBy{_ACTOR} {_THREAD_COMMENTS}"
     "}}}}}"
 )
 _MORE_THREAD_COMMENTS_QUERY = (
@@ -366,6 +366,8 @@ class CodeHost(Protocol):
     def get_closing_issue_refs(self, pr_number: int) -> list[IssueRef]: ...
 
     def get_issue(self, number: int) -> IssueText: ...
+
+    def get_open_prs_for_commit(self, sha: str) -> list[int]: ...
 
 
 # Largest file get_file_text returns by default.
@@ -540,6 +542,40 @@ class GitHubClient:
             files=tuple(files),
             total=total if isinstance(total, int) and not isinstance(total, bool) else None,
         )
+
+    def get_open_prs_for_commit(self, sha: str) -> list[int]:
+        """The numbers of the open pull requests whose head commit is *sha*.
+
+        From ``commits/{sha}/pulls``, which also lists pull requests that only
+        contain the commit; those are left out.  A first page that is full
+        (more may follow), and any failed or malformed read, raise
+        :class:`GitHubError`.
+        """
+        repo = self._require_repo()
+        if not _COMMIT_SHA_RE.fullmatch(sha or ""):
+            raise GitHubError("Not a commit ID")
+        items = self._api_json(f"repos/{repo}/commits/{sha}/pulls?per_page={_REST_PAGE}")
+        if not isinstance(items, list):
+            raise GitHubError("Could not list the pull requests of a commit: no list")
+        if len(items) >= _REST_PAGE:
+            raise GitHubError(
+                f"{len(items)} or more pull requests contain the commit, more than are read",
+            )
+        numbers: list[int] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise GitHubError("Could not list the pull requests of a commit: bad entry")
+            number = item.get("number")
+            head = item.get("head")
+            state = item.get("state")
+            if (
+                not isinstance(number, int) or isinstance(number, bool) or number <= 0
+                or not isinstance(head, dict) or not isinstance(state, str)
+            ):
+                raise GitHubError("Could not list the pull requests of a commit: bad entry")
+            if state == "open" and head.get("sha") == sha:
+                numbers.append(number)
+        return numbers
 
     def get_pr_commits(self, pr_number: int) -> list[CommitRecord]:
         """The PR's commits, oldest first, with their linked accounts.

@@ -38,14 +38,23 @@ class ExitInputs:
     failed ``gh`` read, a crashed session, a failed post).  ``unusable`` is
     an answer from Claude that was unusable twice in a pass after the
     review, which fails the run once the findings are posted.
-    ``blocking_posted`` counts findings newly posted or reopened (in a dry
-    run, the ones that would be); ``blocking_unanswered`` counts findings
-    still lacking an answer in replies mode.  Today every such finding
-    blocks, whatever its severity.  ``tampered`` is set in replies mode when
-    ``tamper-check`` is ``fail`` and someone else changed the reviewer's own
-    reviews or comments (or that could not be checked).  ``skipped`` is set
-    when a skip rule (:mod:`answerable.skip`) held and no review ran; it is
-    ignored in replies mode, which is never skipped.
+    ``error_allowed`` says ``on-error: warn`` allows *error*
+    (:mod:`answerable.onerror`); it is honoured in review mode only, never
+    with an unusable answer or a blocking finding posted.
+    ``blocking_posted`` counts blocking findings newly posted or reopened (in
+    a dry run, the ones that would be); ``blocking_unanswered`` counts
+    blocking findings still lacking an answer in replies mode, and
+    ``withheld`` other open pull requests on the same head commit that have
+    some (:mod:`answerable.policy` decides which findings block).
+    ``tampered`` is set in replies mode when ``tamper-check`` is ``fail``
+    and someone else changed the reviewer's own reviews or comments (or that
+    could not be checked).  ``skipped`` is set when a skip rule
+    (:mod:`answerable.skip`) held and no review ran; it is ignored in
+    replies mode, which is never skipped.  ``incomplete`` says the review
+    did not read the whole diff or a pass stopped at a cap; it fails only
+    with ``fail_on_incomplete``.  With ``observe`` neither findings nor an
+    incomplete review fail the run; with ``fail_on_new_findings`` off,
+    posted findings do not.
     """
 
     mode: Mode
@@ -55,6 +64,12 @@ class ExitInputs:
     blocking_unanswered: int = 0
     tampered: bool = False
     skipped: bool = False
+    error_allowed: bool = False
+    withheld: int = 0
+    incomplete: bool = False
+    observe: bool = False
+    fail_on_new_findings: bool = True
+    fail_on_incomplete: bool = False
 
 
 class ExitDecision(NamedTuple):
@@ -65,21 +80,50 @@ class ExitDecision(NamedTuple):
 def decide_exit(inputs: ExitInputs) -> ExitDecision:
     """Return the exit code and result for *inputs*.
 
-    In order: an error that ended the run, an unusable answer, or (replies
-    mode) tampering that ``tamper-check: fail`` fails on, fails
-    (``failed-error``); then a skipped review passes (``skipped``); then a
-    blocking finding posted, reopened or (dry run) about to be
-    (``failed-findings``); then, in replies mode, a blocking unanswered
-    finding (``failed-unanswered``); otherwise the run passes.
+    In order:
+
+    1. An error that ended the run or an unusable answer fails
+       (``failed-error``), unless ``on-error: warn`` allows the error: then,
+       in review mode with no unusable answer and nothing blocking posted,
+       the run passes (``error-allowed``).
+    2. In replies mode, tampering that ``tamper-check: fail`` fails on
+       fails (``failed-error``).
+    3. A skipped review passes (``skipped``).
+    4. A blocking finding posted, reopened or (dry run) about to be fails
+       (``failed-findings``) unless ``fail_on_new_findings`` is off; in
+       replies mode a blocking unanswered finding fails
+       (``failed-unanswered``), and then one on another open pull request
+       at the same head commit (``withheld``).
+    5. Outside replies mode, an incomplete review fails
+       (``failed-incomplete``) only with ``fail_on_incomplete``.
+    6. Otherwise the run passes.
+
+    With ``observe``, what steps 4 and 5 would fail passes instead
+    (``observe-would-fail``); errors still fail.
     """
     if inputs.error is not None or inputs.unusable:
+        if (
+            inputs.error_allowed and inputs.error is not None and not inputs.unusable
+            and inputs.mode == "review" and inputs.blocking_posted == 0
+        ):
+            return ExitDecision(0, Result.ERROR_ALLOWED)
         return ExitDecision(1, Result.FAILED_ERROR)
     if inputs.mode == "replies" and inputs.tampered:
         return ExitDecision(1, Result.FAILED_ERROR)
     if inputs.skipped and inputs.mode != "replies":
         return ExitDecision(0, Result.SKIPPED)
-    if inputs.mode in ("review", "dry-run") and inputs.blocking_posted > 0:
-        return ExitDecision(1, Result.FAILED_FINDINGS)
-    if inputs.mode == "replies" and inputs.blocking_unanswered > 0:
-        return ExitDecision(1, Result.FAILED_UNANSWERED)
-    return ExitDecision(0, Result.PASSED)
+    failure: Result | None = None
+    if inputs.mode == "replies":
+        if inputs.blocking_unanswered > 0:
+            failure = Result.FAILED_UNANSWERED
+        elif inputs.withheld > 0:
+            failure = Result.WITHHELD
+    elif inputs.blocking_posted > 0 and inputs.fail_on_new_findings:
+        failure = Result.FAILED_FINDINGS
+    elif inputs.incomplete and inputs.fail_on_incomplete:
+        failure = Result.FAILED_INCOMPLETE
+    if failure is None:
+        return ExitDecision(0, Result.PASSED)
+    if inputs.observe:
+        return ExitDecision(0, Result.OBSERVE_WOULD_FAIL)
+    return ExitDecision(1, failure)

@@ -114,7 +114,12 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
-  Claude call and fails while any finding is still unanswered.
+  Claude call and fails while any finding is still unanswered, or while
+  another open pull request at the same head commit has one. `fail-on: bug`
+  fails only on bugs, `observe: true` reports without failing, `on-error:
+  warn` passes a review that could not run for want of a credential or
+  because GitHub was down, and `answer-authors` and `resolvers` decide what
+  counts as an answer. See [Gate policy](docs/REFERENCE.md#gate-policy).
 - **Report:** writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs) such as `result` and
   `blocking-count`.

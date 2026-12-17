@@ -1187,6 +1187,7 @@ class TestRunRecord:
         assert record == {
             "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
             "outcome": "passed", "result": "passed", "failure_reason": None, "sessions": 2,
+            "error_allowed": None, "non_blocking_unanswered": 0, "withheld": 0,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
             "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
             "excluded_files": None, "truncated_files": None, "not_reviewed": {},

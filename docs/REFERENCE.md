@@ -12,6 +12,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Team instructions and context](#team-instructions-and-context)
 - [Findings and noise](#findings-and-noise)
 - [Output safety](#output-safety)
+- [Gate policy](#gate-policy)
 - [Exit codes](#exit-codes)
 - [Run record](#run-record)
 - [Action outputs](#action-outputs)
@@ -292,6 +293,14 @@ answerable --repo owner/repo --pr 42 --profile quiet             # post fewer, s
 | `--github-host HOST` | `GH_HOST`, else `github.com` | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `--marker-key KEY` | none | Key that signs the review markers, 16 characters or more. Prefer `ANSWERABLE_MARKER_KEY`, which keeps it off the command line. See [Trust and markers](#trust-and-markers) |
 | `--tamper-check` | `warn` | `warn` reports Answerable's comments that someone else edited or deleted; `fail` also fails `--mode replies`. See [Tampering](#tampering) |
+| `--fail-on` | `nit` | Lowest severity that fails the check: `nit`, `suggestion` or `bug`. See [Gate policy](#gate-policy) |
+| `--fail-on-new-findings`, `--no-fail-on-new-findings` | on | `--no-fail-on-new-findings` lets the review pass after it posts blocking findings |
+| `--observe`, `--no-observe` | off | Never fail on findings or an incomplete review; the result says `observe-would-fail` |
+| `--on-error` | `fail` | `warn` lets a review pass when a credential, credit or quota error, or GitHub failing while the pull request is read, kept it from running |
+| `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff or whose later pass stopped at a cap |
+| `--resolvers` | `any` | `has-reply`: a resolved or outdated finding thread needs a reply to count as answered |
+| `--answer-authors` | `any` | Whose answers count: `any`, `humans` or `write-access` |
+| `--bot-login LOGIN` | none | The one bot, such as `my-app[bot]`, whose replies count under `--answer-authors write-access` |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `--allowed-link-domains HOSTS` | none | More hosts that links in posted model text may point to, comma or newline separated. See [Output safety](#output-safety) |
 | `--sensitive-paths GLOBS` | none | Path globs added to the built-in [sensitive paths](#sensitive-paths), comma or newline separated |
@@ -737,7 +746,9 @@ code afresh.
 
 - `block` (the default): it is posted, and fails the review like any other.
 - `non-blocking`: it is posted, marked *non-blocking*, and does not fail the review or count in `blocking-count`,
-  in a dry run too. `mode: replies` still asks for an answer to it.
+  in a dry run too. `mode: replies` lists it unanswered but does not fail on it, when its comment's
+  [finding marker](#markers) says `pre=1` (or, for an *Additional findings* line, the review marker's `pre` list
+  names its handle) on an object the reviewer wrote and nobody else edited. Otherwise it blocks.
 - `omit`: it is not posted.
 
 ### Profiles
@@ -912,13 +923,17 @@ the run instead of being read in part.
 Each finding comment ends with a hidden line Answerable writes, not the model:
 
 ```text
-<!-- answerable:finding v=1 sev=<severity> cat=<category> pre=<0|1> -->
+<!-- answerable:finding v=1 sev=<severity> cat=<category> pre=<0|1> was=<severity> -->
 ```
+
+`was` is the severity the review first reported, written only when
+verification changed it. The [gate](#gate-policy) judges a finding by the
+higher of `sev` and `was`.
 
 Each review body has one just above its footer:
 
 ```text
-<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> inline=<n> overflow=<m> mac=<hex> -->
+<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> inline=<n> overflow=<m> pre=<handles> mac=<hex> -->
 ```
 
 | Key | Meaning |
@@ -929,6 +944,7 @@ Each review body has one just above its footer:
 | `cfg` | SHA-256 of the settings that shape a review |
 | `complete` | `1` when the review covered the whole diff and every pass finished |
 | `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0` |
+| `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42 (past that, the gate takes them as new), and written only when there is one |
 | `mac` | Only with `marker-key`: HMAC-SHA256 with that key over the repository, pull request, the other keys and the body above the line |
 
 A value that is not known is `-`. Only the last marker line of a body is
@@ -954,13 +970,94 @@ What it finds is logged, counted as *Changed by someone else* in the
 when it finds any, or when it can't tell who the reviewer is. Review mode
 never fails on it.
 
+## Gate policy
+
+These settings decide what fails a run. Their defaults are the gate as it
+was before them: every new or unanswered finding fails, and so does every
+error.
+
+- `fail_on` (`fail-on`): the lowest severity that fails the check, `nit`
+  (the default), `suggestion` or `bug`. In review mode it applies to the
+  findings newly posted; a reopened thread is a bug, so it always fails. A
+  finding the verifier revised is judged by the higher of its two
+  severities, so a revision never makes it pass; its *Additional findings*
+  line shows that severity. In replies mode it applies
+  to the unanswered findings. Their severity is read from the finding
+  marker of a comment the reviewer wrote and nobody else edited, else from
+  the icon of such a comment; for an *Additional findings* line, from the
+  line, when the review body is the reviewer's and nobody else edited it.
+  A thread whose last reviewer reply says the defect persists is a bug. A
+  finding whose severity can't be read that way fails at every `fail_on`.
+  Findings that do not fail are listed in the [job summary](#job-summary)
+  as *Unanswered, not blocking*.
+- `fail_on_new_findings` (`fail-on-new-findings`): `false` lets the review
+  pass after it posts blocking findings. Errors still fail it, and so does
+  the replies check.
+- `observe` (`observe`): `true` never fails on findings, unanswered
+  findings or an incomplete review, in any mode. The run passes with result
+  `observe-would-fail` where it would have failed. Errors still fail. The
+  review footer says so.
+- `on_error` (`on-error`): `warn` lets a review pass, with result
+  `error-allowed`, a warning annotation and a *Review did not run* banner in
+  the job summary, when it could not run for one of these reasons only:
+  - Claude could not be reached for want of a credential, credit or quota:
+    the Anthropic API answered 401, 403 or 429 after the retries, or the
+    Claude Code CLI said the API key is invalid, the credit balance is too
+    low or a usage limit was reached; or the action was given no Anthropic
+    credential;
+  - GitHub answered 5xx, or could not be reached, while the pull request's
+    metadata or diff was read.
+
+  And only in review mode (not a dry run), before any session answered
+  with a finding. Everything else still fails: a diff GitHub refuses as too
+  large, a head that moved, a session cap, a tool call outside the session
+  limits, an unusable answer, a failed post, a settings or instructions
+  file that can't be read. Replies mode, and a run on a `merge_group`
+  event, never relax on errors. The default is `fail`.
+- `fail_on_incomplete` (`fail-on-incomplete`): `true` fails the review
+  (result `failed-incomplete`) when it did not read the whole diff
+  ([What the review covered](#what-the-review-covered)) or a pass after it
+  stopped at a [session cap](#models-effort-and-caps). The default is
+  `false`: such a review only warns.
+- `resolvers` (`resolvers`): `has-reply` counts a resolved or outdated
+  finding thread as answered only when a reply that counts follows the
+  reviewer's last *defect persists* or *resolved automatically* reply (or
+  the root). A thread the reviewer itself resolved as fixed, with its
+  *resolved automatically* reply last, stays answered. The default, `any`,
+  counts resolving the thread, or the code changing under it.
+- `answer_authors` (`answer-authors`): whose replies, overflow
+  acknowledgements and disputes count. `any` (the default) is everyone.
+  `humans` leaves out bots. `write-access` counts people with push access
+  to the repository, and one bot, the `bot_login` setting's. Under either,
+  an author who can't be told counts as nobody, and so does an item
+  someone else edited, unless the editor counts too. The reviewer's own
+  *defect persists* and *resolved automatically* replies never answer a
+  finding; its *Tracked in #N* escalation reply always does. A dispute
+  (*Could not prove this defect*) from someone who doesn't count is not
+  escalated to an issue.
+- `bot_login` (`bot-login`): the one bot, such as `my-app[bot]`, whose
+  replies `answer_authors = "write-access"` counts. Read only from flags and
+  the environment. It is not who the reviewer is: that is always the
+  token's account.
+
+The footer of each review body says what fails the check. Under the
+default settings it reads *AI-generated review by Answerable — new findings
+fail this check*.
+
+**Same head commit.** A check belongs to a commit, so in replies mode
+Answerable also reads the other open pull requests whose head is the same
+commit (`commits/{sha}/pulls`). If any of them has a blocking unanswered
+finding, the check fails with result `withheld`, and the job summary names
+them. A read that fails, or more than 10 other pull requests, fails the
+check too (`failed-error`). This is always on.
+
 ## Exit codes
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing new was posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, or pre-existing findings posted with `pre-existing: non-blocking` | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
-| `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering and noise settings a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
-| `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
+| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
+| `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
+| `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding. With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 
 In every mode, a settings file that can't be read from the default branch also exits `1` (see
 [Configuration](#configuration)).
@@ -978,7 +1075,8 @@ empty passes as "No changes to review". A PR whose diff GitHub refuses to serve
 because it is too large is reviewed from its list of changed files instead
 ([What the review covered](#what-the-review-covered)).
 
-A finding counts as **answered** when:
+A finding counts as **answered** when (with the default `resolvers` and
+`answer-authors`; see [Gate policy](#gate-policy) for the stricter values):
 
 - *inline*: its thread is resolved, outdated, or has any reply — except
   that an unresolved thread whose last reply is the reviewer's own *"This
@@ -1063,8 +1161,8 @@ A finding counts as **answered** when:
   written but not counted, the log also says which finding and why: its plain
   fix is followed by a word that makes it read as unfinished, it sits only on
   a line copied from the review, its line has no verdict, it follows another
-  handle on its line, it was submitted as a review, or its comment lacks the
-  marker.
+  handle on its line, it was submitted as a review, its comment lacks the
+  marker, or its author doesn't count under `answer-authors`.
 
 ## Run record
 
@@ -1088,14 +1186,17 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) or `skipped` ([Skipping a review](#skipping-a-review)) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
-| `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
+| `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings, blocking or not, in `replies` mode; `null` if the run failed first |
 | `posted` | Findings newly posted or reopened; `0` in a dry run and in `replies` mode; `null` if the run failed first |
-| `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered. A pre-existing finding posted with `pre_existing = "non-blocking"` does not count; `null` if the run failed first |
-| `unanswered` | Unanswered findings in `replies` mode; `null` in the other modes |
+| `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered. A finding below `fail_on`, or a pre-existing finding with `pre_existing = "non-blocking"`, does not count; `null` if the run failed first |
+| `unanswered` | Unanswered findings in `replies` mode, blocking or not; `null` in the other modes |
+| `non_blocking_unanswered` | Unanswered findings in `replies` mode that do not block |
+| `withheld` | Other open pull requests at the same head commit with blocking unanswered findings (`replies` mode) |
+| `error_allowed` | What `on-error: warn` allowed: `anthropic`, `github` or `credential`; `null` otherwise |
 | `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, or with no diff from GitHub. `null` if no review ran |
 | `excluded_files` | Changed files the [diff scope](#diff-scope) rules left out; `null` if no review ran |
 | `truncated_files` | Files reviewed in part; `null` if no review ran |
@@ -1160,8 +1261,10 @@ rather than writing `${{ }}` inside `run`:
 
 When `$GITHUB_STEP_SUMMARY` is set, as it is in GitHub Actions, each run adds a short Markdown summary to the job's
 summary page. It shows the result, a table of counts, the findings posted (or that would be, in a dry run) or left
-unanswered, the findings the [noise settings](#findings-and-noise) did not post and why, the files the review did not read in full and why, notes for the warnings and errors the run annotated,
-and where the settings file came from. Text from the
+unanswered, the unanswered findings that do not block, the findings the [noise settings](#findings-and-noise) did
+not post and why, the files the review did not read in full and why, notes for the warnings and errors the run annotated,
+and where the settings file came from. A run that [`on-error: warn`](#gate-policy) let pass starts with a *Review
+did not run* banner, and a `withheld` run names the other pull requests. Text from the
 pull request or the model, such as a finding's title or file, appears only as inline code, so it can't add links or
 formatting. Each list stops at 50 items, and the summary is shortened to fit GitHub's size limit.
 
@@ -1210,6 +1313,14 @@ Each setting takes its value from the first of these that has one:
 | `github_host` | host | empty (`GH_HOST`, else `github.com`) | `--github-host` | `github-host` |
 | `marker_key` | secret text, 16 characters or more | empty (markers unsigned) | `--marker-key` | `marker-key` |
 | `tamper_check` | `warn` or `fail` | `warn` | `--tamper-check` | `tamper-check` |
+| `fail_on` | `nit`, `suggestion` or `bug` | `nit` | `--fail-on` | `fail-on` |
+| `fail_on_new_findings` | boolean | `true` | `--fail-on-new-findings` | `fail-on-new-findings` |
+| `observe` | boolean | `false` | `--observe` | `observe` |
+| `on_error` | `fail` or `warn` | `fail` | `--on-error` | `on-error` |
+| `fail_on_incomplete` | boolean | `false` | `--fail-on-incomplete` | `fail-on-incomplete` |
+| `resolvers` | `any` or `has-reply` | `any` | `--resolvers` | `resolvers` |
+| `answer_authors` | `any`, `humans` or `write-access` | `any` | `--answer-authors` | `answer-authors` |
+| `bot_login` | login | empty (none) | `--bot-login` | `bot-login` |
 | `allow_credentials_in_checkout` | boolean | `false` | `--allow-credentials-in-checkout` | `allow-credentials-in-checkout` |
 | `allowed_link_domains` | list of hosts | empty (the GitHub host only) | `--allowed-link-domains` | `allowed-link-domains` |
 | `sensitive_paths` | list of globs | empty (the built-in list only) | `--sensitive-paths` | `sensitive-paths` |
@@ -1234,9 +1345,9 @@ Each setting takes its value from the first of these that has one:
 | `context_paths` | list of directories | empty (none) | `--context-paths` | `context-paths` |
 | `context_paths_on_forks` | boolean | `false` | `--context-paths-on-forks` | `context-paths-on-forks` |
 
-`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `context_paths`,
-`context_paths_on_forks` and `allow_credentials_in_checkout` are read only from flags and the environment, never from
-a settings file. `path_instructions` is read only from the settings file.
+`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `bot_login`,
+`context_paths`, `context_paths_on_forks` and `allow_credentials_in_checkout` are read only from flags and the
+environment, never from a settings file. `path_instructions` is read only from the settings file.
 `marker_key` is a secret: the run removes it from its environment once it has read it, and never logs or records it.
 
 In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
@@ -1265,6 +1376,13 @@ pre_existing = "block"            # "non-blocking" or "omit"
 max_findings = 0                  # 0 = no limit; bugs are always posted
 agent_prompt = false              # true = add a prompt for AI agents to each comment
 job_summary = true                # false = write no job summary
+fail_on = "nit"                   # "suggestion" or "bug" = fail on fewer findings
+fail_on_new_findings = true       # false = the review passes after posting
+observe = false                   # true = report what would fail, never fail on findings
+on_error = "fail"                 # "warn" = pass when credentials or GitHub fail
+fail_on_incomplete = false        # true = fail a review that did not read everything
+resolvers = "any"                 # "has-reply" = a resolved thread needs a reply
+answer_authors = "any"            # "humans" or "write-access"
 allowed_link_domains = []         # more hosts links in posted text may point to
 sensitive_paths = []              # globs added to the built-in sensitive paths
 sensitive_paths_policy = "flag"   # "off" = no warning for sensitive files
@@ -1355,6 +1473,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `marker-key` | empty | A secret that signs the review markers, such as `${{ secrets.ANSWERABLE_MARKER_KEY }}`. Passed in the environment, never on the command line. See [Trust and markers](#trust-and-markers) |
 | `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited or deleted Answerable's comments. See [Tampering](#tampering) |
+| `fail-on`, `fail-on-new-findings`, `observe`, `on-error`, `fail-on-incomplete`, `resolvers`, `answer-authors` | empty | What fails the check. See [Gate policy](#gate-policy) |
+| `bot-login` | empty | The one bot, such as `my-app[bot]`, whose replies count under `answer-authors: write-access`. Never read from the settings file. See [Gate policy](#gate-policy) |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
 | `include-paths`, `exclude-paths`, `gitattributes-filter` | empty | See [Diff scope](#diff-scope) |
@@ -1372,7 +1492,9 @@ The action sets the [outputs](#action-outputs) listed above and writes a [job su
 
 The step's exit status is the CLI's exit code, so the job fails exactly when
 the table under [Exit codes](#exit-codes) says it does. Pull requests from
-forks do not receive repository secrets, so the review step cannot run there.
+forks do not receive repository secrets, so the review step cannot run there;
+with `on-error: warn` it passes there with result `error-allowed` instead of
+failing.
 
 The action runs `actions/setup-python`, which puts the chosen `python-version`
 on the job's `PATH`, so later steps in the same job use that Python too. Run

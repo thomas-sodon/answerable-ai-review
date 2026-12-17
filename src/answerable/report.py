@@ -68,6 +68,14 @@ _HEADLINES: dict[str, str] = {
 }
 
 
+# What each error on-error: warn allows was, for the summary's banner.
+_ALLOWED_ERROR_TEXT: dict[str, str] = {
+    "anthropic": "Claude could not be reached: a credential, credit or quota error",
+    "github": "GitHub failed while the pull request was read",
+    "credential": "No Anthropic credential was given",
+}
+
+
 def _flatten(text: object) -> str:
     """*text* on one line: unprintable characters become spaces, runs collapse."""
     raw = text if isinstance(text, str) else str(text)
@@ -173,6 +181,13 @@ class RunReport:
     posted_items: list[ReportItem] = field(default_factory=list)
     posted_heading: str = "Posted findings"
     unanswered_items: list[ReportItem] = field(default_factory=list)
+    # Unanswered findings that do not block (fail_on, pre-existing), and the
+    # other open PRs at the same head commit with blocking unanswered ones.
+    non_blocking_items: list[ReportItem] = field(default_factory=list)
+    withheld_prs: list[int] = field(default_factory=list)
+    # Which error on-error: warn allowed (answerable.onerror kinds, or
+    # "credential"), when the run passed with one.
+    error_allowed: str | None = None
     # Paths read from the default branch, which a PR's edits do not change.
     trusted_paths: list[str] = field(default_factory=list)
     # Fixed names of the trusted instructions the review had
@@ -251,12 +266,15 @@ class RunReport:
             "outcome": self.outcome,
             "result": str(self.result) if self.result is not None else None,
             "failure_reason": self.failure_reason,
+            "error_allowed": self.error_allowed,
             "sessions": stats.sessions,
             "tool_counts": dict(stats.tool_counts),
             "findings": self.findings,
             "posted": self.posted,
             "blocking": self.blocking,
             "unanswered": self.unanswered,
+            "non_blocking_unanswered": len(self.non_blocking_items),
+            "withheld": len(self.withheld_prs),
             "omitted_files": self.omitted_files,
             "excluded_files": self.excluded_files,
             "truncated_files": self.truncated_files,
@@ -352,8 +370,20 @@ class RunReport:
             "",
             f"{target}, result `{result}`.",
         ]
+        if result is Result.ERROR_ALLOWED:
+            reason = _ALLOWED_ERROR_TEXT.get(self.error_allowed or "", "an error that on-error allows")
+            lines += [
+                "", f"> **Review did not run.** {reason}; `on-error` is `warn`, so the check "
+                "passed. The job log says why.",
+            ]
         if result is Result.FAILED_ERROR and self.failure_reason:
             lines += ["", f"The run ended with {md_code(self.failure_reason, 80)}; the job log says why."]
+        if result is Result.WITHHELD and self.withheld_prs:
+            numbers = ", ".join(f"#{n}" for n in self.withheld_prs[:limit])
+            lines += [
+                "", f"Other open pull requests at this commit have blocking unanswered "
+                f"findings: {numbers}.",
+            ]
         if result is Result.SKIPPED and self.skipped_reason:
             lines += ["", f"The review was skipped: {md_code(self.skipped_reason, 40)}."]
         rows: list[tuple[str, str]] = []
@@ -401,6 +431,9 @@ class RunReport:
         if self.unanswered_items:
             lines += ["", f"### Unanswered findings ({len(self.unanswered_items)})", ""]
             lines += self._item_lines(self.unanswered_items, limit)
+        if self.non_blocking_items:
+            lines += ["", f"### Unanswered, not blocking ({len(self.non_blocking_items)})", ""]
+            lines += self._item_lines(self.non_blocking_items, limit)
         if self.not_reviewed_items:
             items = self.not_reviewed_items
             lines += ["", f"### Files not reviewed in full ({len(items)})", ""]
