@@ -1179,20 +1179,22 @@ class TestActionIgnoresTheCheckout:
     TEXT = TestActionMaxShards.ACTION.read_text(encoding="utf-8")
 
     def test_install_step_does_not_run_a_pip_package_from_the_checkout(self, tmp_path: Path) -> None:
-        match = re.search(r"run: (python .*-m pip install) ", self.TEXT)
-        assert match is not None
+        step = self.TEXT[self.TEXT.index("    - name: Install answerable\n"):self.TEXT.index("    - name: Run answerable\n")]
+        commands = re.findall(r"^ *(?:run: )?(python .*-m pip install) ", step, re.MULTILINE)
+        assert commands
         (tmp_path / "pip").mkdir()
         for name in ("pip/__init__.py", "pip/__main__.py", "runpy.py"):
             (tmp_path / name).write_text("open('ran-hostile', 'w').close()\n")
 
         python = f'python() {{ "{sys.executable}" "$@"; }}\n'
-        done = subprocess.run(
-            ["bash", "-ec", f"{python}{match[1]} --help"],  # --help: nothing is installed
-            cwd=tmp_path, capture_output=True, text=True, check=False,
-        )
+        for command in commands:
+            done = subprocess.run(
+                ["bash", "-ec", f"{python}{command} --help"],  # --help: nothing is installed
+                cwd=tmp_path, capture_output=True, text=True, check=False,
+            )
 
-        assert not (tmp_path / "ran-hostile").exists()
-        assert "--requirement" in done.stdout  # the real pip's help
+            assert not (tmp_path / "ran-hostile").exists()
+            assert "--requirement" in done.stdout  # the real pip's help
 
     def test_answerable_toml_in_the_checkout_cannot_switch_the_review_off(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

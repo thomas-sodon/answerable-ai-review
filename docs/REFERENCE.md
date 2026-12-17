@@ -2272,7 +2272,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `findings-file`, `sarif-file`, `debug-transcript-dir` | empty (none) | Where to write the [exports](#exports): absolute paths outside the workspace, such as `${{ runner.temp }}/answerable.sarif`. Never read from the settings file |
 | `skip-drafts`, `skip-authors`, `skip-labels`, `require-labels`, `base-branches` | empty | See [Skipping a review](#skipping-a-review). The workflow's `pull_request` types must include the events each one needs |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
-| `python-version` | `3.14` | Python used to run the reviewer |
+| `python-version` | `3.14` | Python used to run the reviewer. `3.14` takes the newest 3.14 release, so give a full version, such as `3.14.2`, to run the same interpreter and pip every time |
 
 An empty input passes no flag, so the settings file decides, and without one the built-in default does (see the
 table under [Configuration](#configuration)). The true/false inputs take `true`, `false` or empty; any other value
@@ -2290,11 +2290,17 @@ The action runs `actions/setup-python`, which puts the chosen `python-version`
 on the job's `PATH`, so later steps in the same job use that Python too. Run
 the action last, or set up your own Python again after it, if that matters.
 
-The action installs the reviewer with `constraints.txt`, which pins the Claude
-Agent SDK, the Claude Code CLI it bundles, and every package they need to exact
-versions. So each version of the action runs the same code, and a new release
-of any of them reaches your workflow only with a new version of the action. The
-run record names the SDK and CLI versions.
+The action pins `actions/setup-python` to a full commit SHA, and installs the
+reviewer with `constraints.txt`, which pins the Claude Agent SDK, the Claude
+Code CLI it bundles, every package they need on a Linux, macOS or Windows
+runner, and the setuptools that builds the reviewer to exact versions. pip does
+not apply constraints to an isolated build, so the action installs that
+setuptools into the job's Python first and builds without isolation. A new
+release of any of them reaches your workflow only with a new version of the
+action. The Python interpreter and the pip it bundles are not pinned: they
+follow `python-version`, and the default `3.14` takes the newest 3.14 release
+setup-python finds. Give a full version, such as `3.14.2`, to run the same one
+every time. The run record names the SDK and CLI versions.
 
 The examples use the moving `@v0` tag for brevity. Since the action
 receives an Anthropic credential, pin it to a full commit SHA in your own

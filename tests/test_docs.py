@@ -357,3 +357,24 @@ class TestWhatHoldsAFindingBackDocs:
     def test_no_doc_says(self, claim: str) -> None:
         for name, text in DOCS.items():
             assert claim not in " ".join(text.split()), name
+
+
+class TestPinnedInstallDocs:
+    """What the action's install pins (action.yml, constraints.txt), never said
+    more broadly than it is: the interpreter and its pip follow python-version."""
+
+    @pytest.mark.parametrize("claim", [
+        "a pinned action always runs the same code",
+        "each version of the action runs the same code",
+    ])
+    def test_no_doc_says(self, claim: str) -> None:
+        for name, text in DOCS.items():
+            assert claim not in " ".join(text.split()), name
+
+    def test_each_says_what_is_pinned_and_what_python_version_leaves_open(self) -> None:
+        readme = _paragraph(DOCS["README.md"], "- **Pin what holds your secret.**")
+        reference = _paragraph(DOCS["docs/REFERENCE.md"], "The action pins `actions/setup-python`")
+        for text in (readme, reference):
+            assert "setuptools" in text and "`python-version`" in text, text
+        for text in (readme, reference, " ".join(_input_block("python-version").split())):
+            assert "full version" in text, text

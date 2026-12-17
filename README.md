@@ -415,9 +415,14 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **Pin what holds your secret.** Because the action receives an Anthropic
   credential, pin it to a full commit SHA
   (`uses: thomas-sodon/answerable-ai-review@<commit-sha>`) so a later change to
-  `main` cannot run with your secret unreviewed. The action installs the Claude
-  Agent SDK, the Claude Code CLI it bundles and their dependencies at the exact
-  versions in `constraints.txt`, so a pinned action always runs the same code.
+  `main` cannot run with your secret unreviewed. The action pins
+  `actions/setup-python` to a commit, and installs the Claude Agent SDK, the
+  Claude Code CLI it bundles, their dependencies and the setuptools that builds
+  the reviewer at the exact versions in `constraints.txt`, so a new release of
+  any of them reaches your workflow only with a new version of the action. The
+  Python interpreter and its pip follow `python-version`: the default `3.14`
+  takes the newest 3.14 release, so give a full version such as `3.14.2` to
+  fix them too.
 - **What leaves your runner.** The PR title, description and diff (and any file
   the model reads) are sent to Anthropic for the review. Pull requests from
   forks do not receive repository secrets, so the review step cannot run there.

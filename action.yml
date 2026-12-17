@@ -299,7 +299,7 @@ inputs:
     required: false
     default: ""
   python-version:
-    description: Python version used to run the reviewer.
+    description: Python version used to run the reviewer, as actions/setup-python reads it. 3.14 takes the newest 3.14 release setup-python finds, so the interpreter and the pip it bundles can change between runs; give a full version, such as 3.14.2, to run the same one every time.
     required: false
     default: "3.14"
 
@@ -347,17 +347,24 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v6
+    # A full commit SHA: a moving tag would change what runs in the job,
+    # before the step that holds the secrets, with each release.
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install answerable
       shell: bash
       # -I: plain "python -m pip" would run a pip/ package from the PR checkout.
-      # constraints.txt pins the Agent SDK (and the Claude Code it bundles) and
-      # every package it needs, so a new release reaches the action only with
-      # a new version of the action.
-      run: python -I -m pip install --quiet --constraint "${{ github.action_path }}/constraints.txt" "${{ github.action_path }}"
+      # constraints.txt pins the Agent SDK (and the Claude Code it bundles),
+      # every package it needs, and the setuptools that builds answerable, so
+      # a new release reaches the action only with a new version of the
+      # action. pip does not apply --constraint to an isolated build
+      # environment, which would take the newest setuptools, so the pinned
+      # one is installed first and the build uses it.
+      run: |
+        python -I -m pip install --quiet --constraint "${{ github.action_path }}/constraints.txt" setuptools
+        python -I -m pip install --quiet --no-build-isolation --constraint "${{ github.action_path }}/constraints.txt" "${{ github.action_path }}"
 
     - name: Run answerable
       id: answerable

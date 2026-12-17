@@ -482,6 +482,79 @@ class TestReproducibleInstall:
         )
         assert ignored.returncode != 0
 
+    def test_every_action_it_runs_is_pinned_to_a_commit(self) -> None:
+        # A moving tag would change what runs in the job, before the step
+        # that holds the secrets, with each release of that action.
+        uses = re.findall(r"^ *(?:- )?uses: (\S+)", TEXT, re.MULTILINE)
+        assert uses
+        for ref in uses:
+            assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), ref
+
+    @staticmethod
+    def _install_commands() -> list[str]:
+        """The commands of the step that installs answerable."""
+        step = TEXT[TEXT.index("    - name: Install answerable\n"):TEXT.index("    - name: Run answerable\n")]
+        block = step[step.index("      run: |\n") + len("      run: |\n"):]
+        return [line.strip() for line in block.splitlines() if line.strip()]
+
+    def test_the_reviewer_is_built_with_the_pinned_backend(self) -> None:
+        # pip applies --constraint to what it installs but not to an isolated
+        # build environment, which takes the newest setuptools on every run.
+        import tomllib
+
+        from packaging.requirements import Requirement
+
+        commands = self._install_commands()
+        constraint = '--constraint "${{ github.action_path }}/constraints.txt"'
+        assert commands
+        assert all(c.startswith("python -I -m pip install ") and constraint in c for c in commands)
+        *first, build = commands
+        assert build.endswith(' "${{ github.action_path }}"')
+        assert "--no-build-isolation" in build.split()
+        pyproject = tomllib.loads((ACTION.parent / "pyproject.toml").read_text(encoding="utf-8"))
+        pins = self._pins()
+        for text in pyproject["build-system"]["requires"]:
+            requirement = Requirement(text)
+            name = re.sub(r"[-_.]+", "-", requirement.name).lower()
+            assert name in pins, f"{name} is not pinned"
+            assert requirement.specifier.contains(pins[name]), name
+            assert any(c.split()[-1] == requirement.name for c in first), f"{name} is not installed first"
+
+    def test_every_package_a_runner_needs_is_pinned(self) -> None:
+        # mcp needs pywin32 on Windows only: a package a marker brings in on
+        # one runner must be pinned too.
+        from importlib import metadata
+
+        from packaging.markers import default_environment
+        from packaging.requirements import Requirement
+
+        pins = self._pins()
+        runners = [
+            {"sys_platform": platform, "platform_system": system, "os_name": os_name,
+             "python_version": f"3.{minor}", "python_full_version": f"3.{minor}.0", "extra": ""}
+            for platform, system, os_name in (("linux", "Linux", "posix"), ("darwin", "Darwin", "posix"),
+                                              ("win32", "Windows", "nt"))
+            for minor in range(11, 16)
+        ]
+        checked = 0
+        for name, version in pins.items():
+            try:
+                dist = metadata.distribution(name)
+            except metadata.PackageNotFoundError:
+                continue
+            if dist.version != version:
+                continue  # only the pinned release's own metadata says what it needs
+            checked += 1
+            for text in dist.requires or []:
+                requirement = Requirement(text)
+                needed = re.sub(r"[-_.]+", "-", requirement.name).lower()
+                for runner in runners:
+                    environment = {**default_environment(), **runner}
+                    if requirement.marker is None or requirement.marker.evaluate(environment):
+                        assert needed in pins, f"{name} needs {needed} on {runner['sys_platform']}"
+        if not checked:
+            pytest.skip("no pinned package is installed at its pinned version")
+
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 class TestTeamInputs:
