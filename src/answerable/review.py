@@ -4169,7 +4169,9 @@ class PRReviewer:
             self._post_review_payloads(
                 pr_number, new_findings, valid_lines, summary, filtered,
                 head_sha if is_commit_sha(head_sha) else None,
-                self._review_stamp(pr_number, diff, head_sha, complete=complete is True),
+                self._review_stamp(
+                    pr_number, diff, head_sha, complete=complete is True, tracked=bool(filtered),
+                ),
                 coverage=_coverage_note(coverage) + _capped_note(len(capped), self.noise.max_findings),
             )
         except GitHubError as exc:
@@ -4185,10 +4187,12 @@ class PRReviewer:
 
     def _review_stamp(
         self, pr_number: int, diff: str | None, head_sha: str | None, *, complete: bool,
+        tracked: bool = False,
     ) -> ReviewStamp:
         """What the review marker of this run's review records (:class:`ReviewStamp`).
 
-        Signed with the ``marker_key`` setting when it is set; otherwise the
+        *tracked* says open issues held findings of this run back.  Signed
+        with the ``marker_key`` setting when it is set; otherwise the
         marker is unsigned, which is said once, since a later run can then
         carry nothing forward from it.
         """
@@ -4209,6 +4213,7 @@ class PRReviewer:
             repo=self._repo,
             pr=pr_number,
             key=key,
+            tracked=tracked,
         )
 
     def _config_hash(self) -> str:

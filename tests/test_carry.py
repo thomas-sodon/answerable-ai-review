@@ -23,7 +23,14 @@ from answerable.carry import CarriedForward, ThreadFacts, decide, latest_marked_
 from answerable.gate import ExitInputs, Result, decide_exit
 from answerable.github import BranchHead, GitHubError, PRMeta, ReviewRecord
 from answerable.identity import Actor
-from answerable.markers import _AUTO_RESOLVED_MARKER, REVIEW_MARKER, ReviewStamp, diff_hash, parse_marker
+from answerable.markers import (
+    _AUTO_RESOLVED_MARKER,
+    REVIEW_MARKER,
+    ReviewStamp,
+    diff_hash,
+    parse_marker,
+    render_signed_marker,
+)
 from answerable.review import PostReviewResult, PRReviewer, ReviewFinding, ReviewResult, ReviewThread
 from answerable.sdk import RunStats
 from answerable.settings import Settings
@@ -53,10 +60,11 @@ CTX = TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1, mar
 
 def _body(
     *, key: str = KEY, patch_: str = PATCH, cfg: str = CFG, mb: str = MB, complete: bool = True,
-    end: bool = True, pr: int = 1, text: str = "Summary of the review\n\n",
+    end: bool = True, pr: int = 1, text: str = "Summary of the review\n\n", tracked: bool = False,
 ) -> str:
     stamp = ReviewStamp(
         sha=SHA, patch=patch_, merge_base=mb, cfg=cfg, complete=complete, repo="o/r", pr=pr, key=key,
+        tracked=tracked,
     )
     return text + stamp.line(inline=1, overflow=0, body_above=text, end=end) + "\n---\nfooter"
 
@@ -129,6 +137,17 @@ class TestDecide:
     def test_an_incomplete_review_does_not_carry(self) -> None:
         assert _decide([_review(_body(complete=False))]).reason == "incomplete"
 
+    def test_a_review_that_left_findings_to_open_issues_does_not_carry(self) -> None:
+        # Whether those issues are still open is not known: a full review asks again.
+        assert _decide([_review(_body(tracked=True))]).reason == "tracked"
+
+    def test_a_marker_that_does_not_say_whether_issues_held_findings_back_does_not_carry(self) -> None:
+        text = "Summary of the review\n\n"
+        fields = [("sha", SHA), ("patch", PATCH), ("mb", MB), ("cfg", CFG), ("complete", "1"),
+                  ("inline", "1"), ("overflow", "0"), ("end", "1")]
+        line = render_signed_marker(REVIEW_MARKER, fields, key=KEY, repo="o/r", pr=1, body_above=text)
+        assert _decide([_review(text + line + "\n---\nfooter")]).reason == "tracked"
+
     def test_other_settings_or_diff_do_not_carry(self) -> None:
         assert _decide([_review()], cfg="d" * 64).reason == "config-changed"
         assert _decide([_review()], cfg="-").reason == "config-changed"
@@ -186,7 +205,7 @@ class TestDecide:
         for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
                        "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
                        "merge-base-unknown", "merge-base-changed", "thread-resolved",
-                       "resolved-later", "carried"):
+                       "resolved-later", "tracked", "carried"):
             assert reason in carry.REASONS
 
 
@@ -420,6 +439,25 @@ class TestReviewerCarriesForward:
         result, full = await _run_review(_host(reviews, threads=[self._auto_resolved(BEFORE)]), settings)
         assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
         full.assert_not_awaited()
+
+    async def test_a_finding_an_open_issue_held_back_is_looked_for_again(self) -> None:
+        # Run 1 leaves one bug to an open issue and posts another. The issue
+        # may be closed by the next run on this diff, which must then post it.
+        settings = _settings()
+        host = _host()
+        host.list_issues.return_value = [{
+            "number": 9, "title": "Division by zero in parser", "body": "a.py: division by zero in parser",
+        }]
+        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+            1, [_finding(), _finding(title="Unclosed file handle leaks descriptors")], "Summary",
+            diff=DIFF, head_sha=SHA, complete=True,
+        )
+        assert [f.title for f in posted.filtered] == ["Division by zero in parser"]
+        reviews = _posted_reviews(host)
+        assert parse_marker(reviews[-1].body, REVIEW_MARKER).flag("tracked") is True  # type: ignore[union-attr]
+        result, full = await _run_review(_host(reviews), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
 
     async def test_an_unknown_reviewer_means_a_full_review(self) -> None:
         settings = _settings()

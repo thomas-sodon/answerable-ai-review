@@ -171,6 +171,13 @@ class TestReviewStamp:
         assert marker.get("sha") == "-"
         assert marker.get("patch") == "-"
 
+    def test_it_says_whether_open_issues_held_findings_back(self) -> None:
+        for tracked, value in ((False, False), (True, True)):
+            line = ReviewStamp(tracked=tracked).line(inline=0, overflow=0, body_above="")
+            marker = parse_marker(line, REVIEW_MARKER)
+            assert marker is not None
+            assert marker.flag("tracked") is value
+
     def test_counts_are_clamped(self) -> None:
         line = ReviewStamp().line(inline=-5, overflow=10**12, body_above="")
         marker = parse_marker(line, REVIEW_MARKER)

@@ -14,8 +14,10 @@ strict path is a full review, which costs time but never relaxes the gate):
 * the latest review the reviewer posted with a review marker is trusted:
   written by the reviewer, edited by nobody else, its ``mac`` right for the
   key (:meth:`~answerable.trust.TrustContext.signed_review_marker`);
-* its marker says it is the last body of its run (``end=1``) and that the
-  run reviewed the whole diff and finished every pass (``complete=1``);
+* its marker says it is the last body of its run (``end=1``), that the
+  run reviewed the whole diff and finished every pass (``complete=1``), and
+  that no open issue held a finding back (``tracked=0``: whether the issue
+  is still open is not known, and a closed one no longer tracks it);
 * it was posted with the same configuration hash, for the same full diff
   (``patch``), and on the same merge base when it recorded one;
 * no thread the reviewer took part in was resolved, unless the reviewer
@@ -91,6 +93,7 @@ REASONS = {
     "untrusted": "the latest review marker is not signed with the marker key, or the review was edited",
     "partial": "the latest review run did not finish posting",
     "incomplete": "the latest review did not read the whole diff or finish every pass",
+    "tracked": "the latest review left findings out because open issues tracked them",
     "config-changed": "the settings or instructions changed since the latest review",
     "diff-changed": "the diff changed since the latest review",
     "merge-base-unknown": "the merge base could not be read",
@@ -176,6 +179,8 @@ def decide(
         return no("partial")
     if marker.flag("complete") is not True:
         return no("incomplete")
+    if marker.flag("tracked") is not False:
+        return no("tracked")
     if not _known(cfg) or marker.get("cfg") != cfg:
         return no("config-changed")
     if not _known(patch) or marker.get("patch") != patch:
