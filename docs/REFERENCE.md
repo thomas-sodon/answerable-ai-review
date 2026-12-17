@@ -180,7 +180,8 @@ different severity, folded into a broader comment, or already resolved.
 
 - Duplicates are not posted. They are logged with the existing item they
   repeat, and `--dry-run` prints them under *Already raised on the PR*.
-- **A bug that repeats a resolved thread** (any author, no issue link) is not
+- **A bug that repeats a resolved thread** (any author, no
+  [issue link](#issue-links)) is not
   dropped: the finding was verified against the current code, so that
   thread's defect was never fixed. At posting time the thread is re-checked —
   still there, still resolved, still no issue link, and no open issue tracking
@@ -217,8 +218,8 @@ candidate thread's path, line, outdated state, root comment and replies. It
 reads the code at the PR's head with the same read-only tools and answers one
 verdict per thread: `fixed`, `present` or `unsure`.
 
-A thread is a candidate when it is unresolved, has no issue link, and is the
-reviewer's to close:
+A thread is a candidate when it is unresolved, has no
+[issue link](#issue-links), and is the reviewer's to close:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title), open or outdated, with or without replies; or
@@ -650,15 +651,12 @@ Before posting, the reviewer filters findings against the PR's current state:
   thread started by a person who [can't answer](#who-can-answer) holds nothing
   back, unless the reviewer has reopened it; otherwise a comment with the right
   title would keep a finding from being posted. A resolved thread holds a
-  finding back too, except for a bug-severity finding whose thread was resolved without an issue link while
+  finding back too, except for a bug-severity finding whose thread was resolved
+  without an [issue link](#issue-links) while
   the problem is still there: the reviewer replies on it that the defect
   persists and unresolves the thread, or, if it can't be unresolved, posts the
   bug as a new comment. The same happens to anyone's resolved thread that the
-  dedupe session matches a bug to. An issue link is a `#` number or issue
-  URL, or a `tracked in` [answer](#what-counts-as-answered). It counts in the
-  finding, in a reply by someone who [can answer](#who-can-answer) and in the
-  reviewer's own reply that it opened an issue, but not in a quote or code
-  block. A bug also leaves a resolved thread shut if it
+  dedupe session matches a bug to. A bug also leaves a resolved thread shut if it
   was answered and then resolved by someone who can't answer: that would undo the
   answer;
 - a finding is escalated to a GitHub issue (labels `ai-review` and the severity)
@@ -681,9 +679,25 @@ finding worded any other way is left to the
 [dedupe session](#dedupe-against-existing-feedback), and is posted if that isn't
 sure: a repeated comment costs less than a hidden bug.
 
+### Issue links
+
+A thread has an issue link when someone who [can answer](#who-can-answer) writes
+a comment on it with a line that opens with `Tracked in #12`, or the reviewer
+replies that it opened an issue. The reviewer then leaves the thread to that
+issue: it doesn't resolve it, reopen it or open another issue.
+
+The other forms of a [tracked answer](#what-counts-as-answered) work too, such as
+`Tracked: owner/repo#12`, a URL or `Tracked in PROJ-12`. An explanation may follow on
+the same line. Put the line in a paragraph or list item of its own, or after a line
+that ends a sentence.
+
+Nothing else counts: not `fixed by #12`, `see #12` or `opened #12`, not the words
+further on in a line ("the other callers are tracked in #12"), not a question, a
+quote or code, and not an issue named in the reviewer's own finding.
+
 ## Upgrading
 
-### From 0.2.0 or earlier: replies have to state an answer
+### From 0.2.x or earlier: replies have to state an answer
 
 The reply check used to count any reply, from anyone. It now counts only
 [stated answers from people with write access](#what-counts-as-answered).

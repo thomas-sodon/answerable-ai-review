@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.2.0...v0.2.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* stop hiding findings, and name files that weren't reviewed ([#28](https://github.com/thomas-sodon/answerable-ai-review/issues/28)) ([0ab7fde](https://github.com/thomas-sodon/answerable-ai-review/commit/0ab7fde8e900e2cb5008a5654ed3d2b4aaddc9d9))
+
+
+### Documentation
+
+* show a real finding in the README ([#27](https://github.com/thomas-sodon/answerable-ai-review/issues/27)) ([63ed452](https://github.com/thomas-sodon/answerable-ai-review/commit/63ed452f84663ffbd21d1aa2d7795c1ba91e2298))
+
 ## [0.2.0](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.1.4...v0.2.0) (2026-12-16)
 
 

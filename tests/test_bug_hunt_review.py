@@ -66,6 +66,7 @@ class TestParseReviewThreadsNullBody:
         threads = PRReviewer._parse_review_threads(raw_nodes)
         assert len(threads) == 1
         assert threads[0].body == "first comment"
+        assert threads[0].reply_bodies == [""]
 
 
 class TestMatchFindingToThreadNoneBody:
@@ -94,7 +95,7 @@ class TestMatchFindingToThreadNoneBody:
 
 
 class TestThreadHasIssueLinkNullBodies:
-    """Bug: _thread_has_issue_link crashes when the body is None."""
+    """Bug: _thread_has_issue_link crashes when the root body is None."""
 
     def test_none_body_does_not_crash(self) -> None:
         thread = ReviewThread(

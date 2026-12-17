@@ -72,11 +72,6 @@ _ESCALATION_NOTE = (
 # nameless bot, so that no list of trusted bots can hold it.
 _REVIEWER_LOGIN = "[bot]"
 
-# Matches GitHub issue references: full URLs or #NNN shorthand.
-_ISSUE_LINK_RE = re.compile(
-    r"(?:https?://github\.com/[^/]+/[^/]+/issues/\d+|#\d+)",
-)
-
 # Filler words stripped from finding titles before fuzzy duplicate detection.
 # Drops only meta-vocabulary (articles, prepositions, review filler), never
 # domain nouns/verbs, so semantically distinct defects keep disjoint token sets.
@@ -460,13 +455,20 @@ _UNSPACED_RE = re.compile(
     r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]",
 )
 
-# "tracked in #12", "Tracked: owner/repo#12", "tracked in issue PROJ-12", a URL.
+# "tracked in #12", "Tracked: owner/repo#12", "tracked in issue PROJ-12", a URL,
+# "(tracked as [the cache issue](<URL>))".  Only where a line opens: further on, the
+# sentence may be about something else ("the other callers are tracked in #12") or
+# deny it ("not tracked in #12").
 _TRACKED_RE = re.compile(
     _REPLY_START
-    + r"tracked(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:issue\s+)?[`\[<*_]*+"
-    r"(?:(?:[\w.-]+/[\w.-]+)?#\d+\b|https?://[^\s>)]*[^\s>)?]|(?-i:[A-Z][A-Z0-9]+-\d+)\b)",
+    + r"[*_(]*+tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:(?:github\s+)?issue\s+)?[`*_]*+"
+    r"(?:(?:\[[^\]]{0,300}\]\()?<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
+    r"|\[?`?(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_]))",
     re.IGNORECASE,
 )
+# What follows makes it a question: "Tracked in #12, right?"; not a new sentence,
+# clause or aside that asks something else ("Tracked in #12 - OK to resolve?").
+_TRACKED_ASKS_RE = re.compile(r"\S{0,200}(?<![.!])(?:\s[^.!?(\u2014\u2013-]{0,200})?\?(?!\w)")
 
 # Takes an earlier answer back: "Reopened", "Reopened this: still broken",
 # "reopened because ..."; not "Reopened the connection after the timeout".
@@ -493,9 +495,9 @@ _ALMOST_ANSWER_RE = re.compile(
     "|".join(p.pattern for p in (_ALMOST_FIXED_RE, _ALMOST_DISPUTED_RE, _ALMOST_TRACKED_RE)), re.IGNORECASE,
 )
 
-# A code fence: its marker, at any depth, as one in a list is indented.
+# A line that opens a code fence, at any depth or right after a list marker.
 # Backticks later on the line make it inline code.
-_FENCE_RE = re.compile(r"\s*(?:(`{3,})[^`]*|(~{3,}).*)$")
+_FENCE_RE = re.compile(r"\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:(`{3,})[^`]*|(~{3,}).*)$")
 
 # What a reply says, as :func:`_read_reply` returns it.
 REPLY_ANSWERS = "answers"
@@ -530,13 +532,16 @@ def _drop_comments(line: str, inside: bool, closes_later: bool) -> tuple[str, bo
     return text, inside
 
 
-def _prose_lines(body: str) -> list[str]:
+def _prose(body: str) -> list[tuple[str, str]]:
     """Return *body*'s non-blank lines, stripped, without quotes, HTML comments
-    and code blocks, fenced or indented."""
+    and code blocks, fenced or indented.
+
+    Each comes after the line above it in the same paragraph, or ``""``.
+    """
     raw = body.splitlines()
     last_close = max((i for i, line in enumerate(raw) if "-->" in line), default=-1)
-    lines: list[str] = []
-    fence = ""
+    lines: list[tuple[str, str]] = []
+    previous = fence = ""
     in_comment = False
     after_blank = True  # an indented line is code after a blank one, else part of the paragraph
     in_list = False  # indented text belongs to the item
@@ -547,12 +552,14 @@ def _prose_lines(body: str) -> list[str]:
         marker = (match.group(1) or match.group(2)) if match else ""
         text = line.strip()
         if fence:
-            if marker.startswith(fence):
+            if text.startswith(fence) and not text.strip(fence[0]):
                 fence = ""
         elif marker:
-            fence = marker
+            fence, previous = marker, ""
+            in_list = in_list or _LIST_ITEM_RE.match(text) is not None
             after_blank = False
         elif not text:
+            previous = ""
             after_blank = True
         else:
             indented = line.expandtabs(4).startswith("    ")
@@ -562,8 +569,14 @@ def _prose_lines(body: str) -> list[str]:
                 in_list = _LIST_ITEM_RE.match(text) is not None or (in_list and not after_blank)
             after_blank = False
             if not text.startswith(">"):
-                lines.append(text)
+                lines.append((previous, text))
+            previous = text
     return lines
+
+
+def _prose_lines(body: str) -> list[str]:
+    """:func:`_prose` without the lines above."""
+    return [line for _, line in _prose(body)]
 
 
 def _tool_phrase(line: str) -> str | None:
@@ -642,10 +655,19 @@ def _tracks(text: str) -> bool:
 
 
 def _names_issue(body: str) -> bool:
-    """Whether *body* links an issue in its own words (:func:`_prose_lines`): any
-    GitHub issue reference, or a "tracked in" answer, which may name an issue
-    elsewhere (``PROJ-12``)."""
-    return any(_ISSUE_LINK_RE.search(line) or _tracks(line) for line in _prose_lines(body))
+    """Whether *body* says that an issue tracks the finding it is about.
+
+    Any other mention of an issue or PR ("Fixed by #42", "the same shape as
+    #12") is only that.  The line (:data:`_TRACKED_RE`) has to start a paragraph
+    or list item or follow a finished one, so that a sentence wrapped before
+    "tracked" isn't cut in two.
+    """
+    return any(
+        (match := _TRACKED_RE.match(line)) is not None
+        and not _TRACKED_ASKS_RE.match(line, match.end())
+        and (not previous or previous.endswith((".", "!")) or _LIST_ITEM_RE.match(line) is not None)
+        for previous, line in _prose(body)
+    )
 
 
 def _read_reply(body: str) -> str:
@@ -1622,25 +1644,25 @@ class PRReviewer:
         )
 
     def _thread_has_issue_link(self, thread: ReviewThread, *, unread: bool = False) -> bool:
-        """Return ``True`` if *thread* links the issue that tracks its finding
+        """Return ``True`` if a comment in *thread* says an issue tracks it
         (:func:`_names_issue`).
 
-        Anyone can comment on a public repository, so the link has to be by
-        someone who may answer (:meth:`_can_answer`, where *unread* is
-        explained), in the reviewer's finding, or in its reply that it opened the
-        issue (:data:`_ESCALATION_NOTE`).
+        Anyone can comment on a public repository, so it has to be by someone who
+        may answer (:meth:`_can_answer`, where *unread* is explained), or the
+        reviewer's reply that it opened the issue (:data:`_ESCALATION_NOTE`).  The
+        reviewer's own finding never does, nor do its replies that repeat it or
+        say why it is fixed: an issue named there is part of the defect.
         """
-        if _names_issue(thread.body or "") and (
-            (_AI_FINDING_RE.match(thread.body) and thread.author.endswith("[bot]"))
-            or self._can_answer(thread.author, unread=unread)
-        ):
-            return True
         return any(
             _names_issue(body) and (
                 (author.endswith("[bot]") and _ESCALATION_NOTE in body)
                 or self._can_answer(author, unread=unread)
             )
-            for body, author in zip(thread.reply_bodies, thread.reply_authors, strict=True)
+            for body, author in zip(
+                (thread.body or "", *thread.reply_bodies), (thread.author, *thread.reply_authors), strict=True,
+            )
+            if not _AI_FINDING_RE.match(body)
+            and not body.startswith((_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER))
         )
 
     def _should_reopen(self, finding: ReviewFinding, thread: ReviewThread) -> bool:

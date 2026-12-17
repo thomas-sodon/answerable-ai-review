@@ -13,7 +13,7 @@ question isn't an answer. The check reads the words, not the code: it doesn't
 check that the commit fixes the bug or that the reason is right. See
 [what counts as answered](docs/REFERENCE.md#what-counts-as-answered).
 
-Upgrading from 0.2.0 or earlier?
+Upgrading from 0.2.x or earlier?
 [Replies that used to count may not](docs/REFERENCE.md#upgrading).
 
 [![CI](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml/badge.svg)](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml)

@@ -289,7 +289,7 @@ def test_persisting_alongside_new_findings() -> None:
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
     ([], "thread gone"),
     ([_node("PRRT_h", HUMAN, resolved=False)], "already reopened"),
-    ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked now"),
+    ([_node("PRRT_h", HUMAN, replies=("Tracked in #40",))], "issue-linked now"),
 ])
 def test_persisting_rechecked_against_fresh_threads(
     fresh_nodes: list[dict[str, Any]], reason: str,

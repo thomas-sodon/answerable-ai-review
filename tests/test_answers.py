@@ -82,6 +82,7 @@ from answerable.sdk import QueryResult, QueryUsage
     "tracked in #12", "Tracked: #12", "tracked in o/r#12", "tracked in https://github.com/o/r/issues/12",
     "Tracked in [#12](https://github.com/o/r/issues/12)", "tracked in PROJ-12", "Tracked as issue #12",
     "Tracked by `PROJ-12`", "Tracked in #12. OK?",
+    "_Tracked in #12_", "(Tracked in #12)", "Tracked in [the cache issue](https://github.com/o/r/issues/12)",
 ])
 def test_reply_states_an_answer(reply: str) -> None:
     assert _read_reply(reply) == REPLY_ANSWERS
@@ -105,6 +106,7 @@ def test_remediation_phrases_still_answer(marker: str) -> None:
     # Shown as code, or not shown at all.
     ("Reply like this:\n\n    fixed in abc1234\n", REPLY_NO_ANSWER),
     ("1. Say:\n\n    ```\n    fixed in abc1234\n    ```", REPLY_NO_ANSWER),
+    ("- ```\n  fixed in abc1234\n  ```", REPLY_NO_ANSWER), ("```\n```python\nfixed in abc1234\n```", REPLY_NO_ANSWER),
     ("<!--\nfixed in abc1234\n-->\nlooking", REPLY_NO_ANSWER), ("<!-- tracked in #12 -->", REPLY_NO_ANSWER),
     ("<!--\nfixed in abc1234", REPLY_NO_ANSWER), ("- [ ] fixed in abc1234", REPLY_NO_ANSWER),
     # Not the start of a sentence, or no commit named there.
@@ -467,7 +469,7 @@ def test_a_review_survives_an_unreadable_permission(caplog: pytest.LogCaptureFix
     assert not reviewer._is_fix_candidate(thread)
 
 
-@pytest.mark.parametrize("reply", ["see #1", "tracked in PROJ-12"])
+@pytest.mark.parametrize("reply", ["tracked in #1", "tracked in PROJ-12", "Tracked: https://example.com/browse/12"])
 @pytest.mark.parametrize(("who", "reopens"), [
     ("dev", False), ("triager", True), ("stranger", True), (None, True), ("app[bot]", True),
 ])
@@ -479,12 +481,28 @@ def test_whose_issue_link_stops_a_bug_reopening_its_thread(who: str | None, reop
 
 
 def test_a_quoted_issue_link_is_not_the_authors() -> None:
-    host = _live_host(_node(("dev", "> see #1\n\nThat one is unrelated."), resolved=True, resolved_by="dev"))
+    host = _live_host(_node(("dev", "> Tracked in #1\n\nThat one is unrelated."), resolved=True, resolved_by="dev"))
     assert _review(host).reopened == [BUG]
 
 
+@pytest.mark.parametrize("reply", ["see #1", "Fixed by #1", "Fixed in abc1234. The other callers are tracked in #1."])
+def test_only_naming_an_issue_does_not_stop_a_bug_reopening_its_thread(reply: str) -> None:
+    host = _live_host(_node(("dev", reply), resolved=True, resolved_by="dev"))
+    assert _review(host).reopened == [BUG]
+
+
+@pytest.mark.parametrize(("reply", "candidate"), [
+    ("Fixed in abc1234, the same way as #1.", True), ("Tracked in #1", False), ("tracked in PROJ-12", False),
+])
+def test_a_fixed_thread_that_only_names_an_issue_can_be_resolved(reply: str, candidate: bool) -> None:
+    host = _live_host(_node(("dev", reply), root=f"{FINDING}\n\nThe TODO for #1 is stale."))
+    reviewer = PRReviewer("o/r", code_host=host)
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert reviewer._is_fix_candidate(thread) is candidate
+
+
 def test_a_trusted_bots_issue_link_counts() -> None:
-    host = _live_host(_node(("app[bot]", "see #1"), resolved=True, resolved_by="dev"))
+    host = _live_host(_node(("app[bot]", "Tracked in #1"), resolved=True, resolved_by="dev"))
     assert _review(host, trusted_bots="app").skipped == [BUG]
 
 
@@ -516,7 +534,7 @@ def test_an_outsiders_thread_does_not_take_the_place_of_the_reviewers() -> None:
 
 
 def test_a_bug_reopens_an_outsiders_resolved_thread_whatever_it_links() -> None:
-    host = _live_host(_node(root=f"{PLANTED} #1", by="stranger", resolved=True, resolved_by="stranger"))
+    host = _live_host(_node(root=f"Tracked in #1\n\n{PLANTED}", by="stranger", resolved=True, resolved_by="stranger"))
     assert _review(host).reopened == [BUG]
     assert _unanswered(host)
 

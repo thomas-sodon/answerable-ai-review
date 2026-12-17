@@ -228,6 +228,7 @@ class TestReplyToReviewComment:
     (_node(replies=("Will fix",)), True),  # answered but still open
     (_node(resolved=True), False),  # already resolved
     (_node(replies=("Tracked in #12",)), False),  # an issue tracks it
+    (_node(replies=("Fixed in abc1234, the same way as #12.",)), True),  # only mentions one
     (_node(body=HUMAN_ROOT), False),  # someone else's thread
     (_node(body=HUMAN_ROOT, replies=(PERSISTS,)), True),  # reviewer reopened it
     (_node(body=HUMAN_ROOT, replies=(PERSISTS, "on it")), True),

@@ -375,8 +375,8 @@ class TestHandleDisagreements:
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
                 reply_bodies=[
-                    "Could not prove this defect.",
                     "Tracked in #42",
+                    "Could not prove this defect.",
                 ],
             ),
         ]
@@ -390,6 +390,19 @@ class TestHandleDisagreements:
         assert escalated == []
         host.create_issue.assert_not_called()
         host.reply_to_review_comment.assert_not_called()
+
+    def test_escalates_disputed_thread_that_only_mentions_an_issue(self) -> None:
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Same shape as #42.", "Could not prove this defect."]),
+        ]
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = _reviewer(host)._handle_disagreements(10, [finding])
+
+        assert (remaining, escalated) == ([], [finding])
 
     def test_skips_resolved_disputed_thread(self) -> None:
         """Resolved threads must not be escalated even when they end with a
@@ -539,9 +552,7 @@ class TestHandleDisagreements:
         self,
     ) -> None:
         """A single thread containing two bold-titled blocks must not be
-        escalated twice: after the first escalation the helper mirrors its
-        ``Tracked in #N`` reply into ``thread.reply_bodies`` so the second finding short-circuits via
-        ``_thread_has_issue_link``."""
+        escalated twice: a thread matches one finding at most."""
         root_body = (
             "\U0001f4a1 **Title A**\n\nDetails for A.\n\n"
             "\U0001f4a1 **Title B**\n\nDetails for B."
