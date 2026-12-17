@@ -233,7 +233,20 @@ class TestPushPermission:
                 pytest.raises(GitHubError):
             client.get_push_permission("someone")
 
-    @pytest.mark.parametrize("login", ["dependabot[bot]", "../admin", "a b", "", "-x"])
+    @pytest.mark.parametrize("login", ["mona-cat_octo", "octo_admin", "Mona-Cat_Octo"])
+    def test_a_managed_user_login_is_looked_up(self, login: str) -> None:
+        # Enterprise Managed Users are IDP-USERNAME_SHORTCODE: always an underscore.
+        client = GitHubClient(repo="o/r")
+        reply = _out({"user": {"permissions": {"push": True}}})
+        with patch.object(client, "_run", return_value=reply) as run:
+            assert client.get_push_permission(login) is True
+        assert run.call_args[0][0] == [
+            "gh", "api", f"repos/o/r/collaborators/{login.lower()}/permission",
+        ]
+
+    @pytest.mark.parametrize("login", [
+        "dependabot[bot]", "../admin", "a b", "", "-x", "_x", "x_", "a/b",
+    ])
     def test_a_login_that_is_not_a_persons_is_false_without_a_call(self, login: str) -> None:
         client = GitHubClient(repo="o/r")
         with patch.object(client, "_run") as run:

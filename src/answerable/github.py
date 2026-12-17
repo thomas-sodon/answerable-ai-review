@@ -311,8 +311,10 @@ _OPEN_PRS_QUERY = (
     f"pullRequests(states:OPEN,first:100,after:$after){{{_PAGE_INFO} nodes{{number headRefOid}}}}"
     "}}"
 )
-# A person's login, as the permission endpoint takes it.
-_USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
+# A person's login, as the permission endpoint takes it.  An Enterprise
+# Managed User's is IDP-USERNAME_SHORTCODE, so it holds an underscore, and
+# may run past 39 characters.
+_USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,98}[a-z0-9])?")
 
 
 def _int_or_zero(value: object) -> int:
