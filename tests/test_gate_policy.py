@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ from answerable.review import (
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
     ACK_AUTHOR,
+    ACK_SHOWN_HANDLE,
     MAX_SAME_HEAD_PRS,
     AnswerError,
     PostReviewResult,
@@ -949,6 +951,73 @@ class TestRepliesOverflow:
         assert audit.overflow_notes == {handle: ACK_AUTHOR}
         maintainer = _host(reviews=reviews, comments=[_ack(handle, MAINTAINER)], push=True)
         assert _counts(_audit(maintainer, answer_authors="write-access")) == (0, 0, 0, 0)
+
+
+class TestOverflowShownHandle:
+    """A line whose shown handle does not count is reported by one that does."""
+
+    SHOWN = "of-deadbeef"
+
+    def _outsider(self, *comments: CommentRecord) -> MagicMock:
+        body = _review_body(f"- {self.SHOWN} **a.py:40** [bug] — Null deref: d")
+        return _host(reviews=[_review(body, written(OUTSIDER), database_id=2)], comments=list(comments))
+
+    def test_someone_elses_line_is_reported_by_the_handle_that_answers_it(self) -> None:
+        audit = _audit(self._outsider())
+        (finding,) = audit.overflow
+        assert (finding.fingerprint, finding.answer_handle) == (self.SHOWN, _handle("bug", 40))
+        assert audit.overflow_notes == {_handle("bug", 40): ACK_SHOWN_HANDLE}
+
+    def test_acking_the_shown_handle_is_explained_as_such(self) -> None:
+        audit = _audit(self._outsider(_ack(self.SHOWN, MAINTAINER)))
+        assert [f.answer_handle for f in audit.overflow] == [_handle("bug", 40)]
+        assert audit.overflow_notes == {_handle("bug", 40): ACK_SHOWN_HANDLE}
+
+    def test_acking_the_reported_handle_answers_it(self) -> None:
+        assert _counts(_audit(self._outsider(_ack(_handle("bug", 40), MAINTAINER)))) == (0, 0, 0, 0)
+
+    def test_the_reviewers_own_line_is_reported_by_the_handle_it_shows(self) -> None:
+        audit = _audit(_host(reviews=[_review(_review_body(_overflow_line("bug", 7)))]))
+        (finding,) = audit.overflow
+        assert finding.answer_handle == finding.fingerprint == _handle("bug", 7)
+        assert audit.overflow_notes == {}
+
+    def test_an_edited_file_level_line_whose_title_holds_a_colon_keeps_its_handle(self) -> None:
+        finding = _finding(line=0, title="Config: key never read", description="d")
+        shown = _overflow_fingerprint(finding)
+        body = _review_body(f"- {shown} **a.py:0** [bug] — Config: key never read: d")
+        for by in (written(REVIEWER), written(REVIEWER, edited_by=MAINTAINER)):
+            assert _counts(_audit(_host(reviews=[_review(body, by)], comments=[_ack(shown, MAINTAINER)]))) == (
+                0, 0, 0, 0,
+            )
+            (line,) = _audit(_host(reviews=[_review(body, by)])).overflow
+            assert line.answer_handle == shown
+
+    def test_an_edited_line_with_a_clipped_path_is_answered_by_the_reported_handle(self) -> None:
+        path = "d/" * 200 + "a.py"
+        shown = _overflow_fingerprint(_finding(file=path, line=40))
+        clipped = path[:300] + "…"
+        body = _review_body(f"- {shown} **{clipped}:40** [bug] — Null deref: d")
+        edited = _review(body, written(REVIEWER, edited_by=MAINTAINER))
+        (finding,) = _audit(_host(reviews=[edited])).overflow
+        assert finding.answer_handle == _overflow_fingerprint(_finding(file=clipped, line=40)) != shown
+        assert _counts(_audit(_host(reviews=[edited], comments=[_ack(finding.answer_handle, MAINTAINER)]))) == (
+            0, 0, 0, 0,
+        )
+
+    def test_the_replies_check_names_the_handle_that_answers_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        audit = _audit(self._outsider(_ack(self.SHOWN, MAINTAINER)))
+        answer = _handle("bug", 40)
+        with caplog.at_level(logging.INFO, logger="answerable.cli"):
+            run = _main(tmp_path, capsys, "--mode", "replies", unreplied=audit)
+        assert run.code == 1
+        lines = [record.getMessage() for record in caplog.records]
+        at = lines.index(f"Unreplied overflow comment: {answer} a.py:40")
+        assert lines[at + 1].startswith(f"  {answer}: this finding's line is in a review body Answerable did not write")
+        assert f"{answer} Null deref" in run.summary
+        assert self.SHOWN not in run.summary
 
 
 # -- The same-head-commit guard -----------------------------------------------------------------------

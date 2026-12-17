@@ -423,6 +423,7 @@ ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no rol
 ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
 ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
 ACK_AUTHOR = "author"  # written by someone the answer_authors setting does not count
+ACK_SHOWN_HANDLE = "shown-handle"  # the handle the line shows does not answer it
 
 
 def _overflow_fingerprint(finding: ReviewFinding) -> str:
@@ -528,6 +529,57 @@ def _derived_handles(finding: OverflowFinding) -> set[str]:
     return {_overflow_fingerprint(probe), _legacy_overflow_fingerprint(probe)}
 
 
+# At most this many of an overflow line's later ``": "`` boundaries are tried
+# as the end of its title (:func:`_text_handles`).
+_MAX_TITLE_BOUNDARIES = 20
+
+
+def _text_handles(finding: OverflowFinding) -> set[str]:
+    """The legacy title-derived handles of *finding*'s line, with its title
+    ending at each later ``": "`` of its text.
+
+    The line grammar ends the title at the first ``": "``, but a title may
+    hold one (``Config: key never read``), and the handle a file-level line
+    shows, or one a v0.2.0 body showed, is derived from the whole title
+    (:func:`_legacy_overflow_fingerprint`).  Like :func:`_derived_handles`,
+    these come from the line's own text only, never from the handle it shows.
+    """
+    handles: set[str] = set()
+    title = finding.title
+    for part in re.split(r":\s+", finding.description)[:_MAX_TITLE_BOUNDARIES]:
+        title = f"{title}: {part}"
+        handles.add(_legacy_overflow_fingerprint(ReviewFinding(
+            file=finding.file, line=finding.line, severity=finding.severity,
+            title=title, description="", fix_plan="",
+        )))
+    return handles
+
+
+def _answering_handles(finding: OverflowFinding, *, own: bool) -> set[str]:
+    """The handles an acknowledgement may list to answer *finding*.
+
+    On a line of the reviewer's own, unedited body (*own*), every handle of
+    :func:`_acking_handles`, the one it shows included.  On any other line
+    only the ones its own text gives (:func:`_derived_handles`,
+    :func:`_text_handles`): whoever wrote that line chose the handle it shows.
+    """
+    if own:
+        return _acking_handles(finding)
+    return _derived_handles(finding) | _text_handles(finding)
+
+
+def _answer_handle(finding: OverflowFinding, *, own: bool) -> str:
+    """The handle to list to answer *finding*: the one its line shows when
+    that one counts (:func:`_answering_handles`), else the one its own
+    severity, file and line (and, with no line, title) give."""
+    if finding.fingerprint in _answering_handles(finding, own=own):
+        return finding.fingerprint
+    return _overflow_fingerprint(ReviewFinding(
+        file=finding.file, line=finding.line, severity=finding.severity,
+        title=finding.title, description="", fix_plan="",
+    ))
+
+
 def _severity_readable(finding: OverflowFinding) -> bool:
     """Whether the severity of *finding*'s line is surely the one it was posted with.
 
@@ -622,7 +674,10 @@ class OverflowFinding:
     Keeps every severity (not just ``bug``) so the reply-coverage gate can audit
     suggestions and nits too.  ``fingerprint`` is the stable ``of-<hash8>``
     handle — taken from the hardened block, or recomputed from the parsed fields
-    for a legacy line.
+    for a legacy line.  ``answer_handle``, set by the reply-coverage audit, is
+    the handle an acknowledgement lists to answer it (:func:`_answer_handle`):
+    ``fingerprint`` unless the line is in a body whose shown handle does not
+    count; ``""`` until audited.
     """
 
     fingerprint: str
@@ -631,6 +686,7 @@ class OverflowFinding:
     severity: str
     title: str
     description: str
+    answer_handle: str = field(default="", compare=False)
 
 
 def _extract_overflow_block(body: str) -> str | None:
@@ -1345,14 +1401,16 @@ class UnrepliedComments:
     fingerprint is absent from the acknowledgement roll-up.  Both lists empty
     means every blocking finding has been answered.  ``overflow_notes`` explains,
     for the overflow findings someone did try to acknowledge, why the attempt
-    did not count; it never changes which findings are reported.
+    did not count, and for a line whose shown handle does not answer it, that
+    it does not; it never changes which findings are reported.
     """
 
     inline: list[ReviewThread] = field(default_factory=list)
     overflow: list[OverflowFinding] = field(default_factory=list)
-    # fingerprint -> why an acknowledgement someone wrote for that unanswered
-    # overflow finding was not counted (one of the ``ACK_*`` reasons).  Absent
-    # for a finding nobody tried to acknowledge.
+    # answer handle (``OverflowFinding.answer_handle``) -> why an
+    # acknowledgement someone wrote for that unanswered overflow finding was
+    # not counted, or that the handle its line shows does not answer it (one
+    # of the ``ACK_*`` reasons).  Absent otherwise.
     overflow_notes: dict[str, str] = field(default_factory=dict)
     # What someone else did to the reviewer's own reviews and comments
     # (:func:`answerable.trust.find_tampering`); ``None`` when it could not
@@ -4646,12 +4704,15 @@ class PRReviewer:
         comments = self._gate_comments(pr_number)
         counted = [c.body for c in comments if authors.counts(c.by)]
         acked = _parse_overflow_ack(counted)
+        unanswered: list[tuple[OverflowFinding, bool]] = []
         for finding, (trusted, pre_list, own) in self._overflow_with_trust(reviews, ctx):
             # A line from someone else's body is answered only through the
-            # handles of its own fields, never through the one it embeds.
-            handles = _acking_handles(finding) if own else _derived_handles(finding)
-            if handles & acked:
+            # handles of its own fields, never through the one it embeds, and
+            # is reported by one that answers it.
+            if _answering_handles(finding, own=own) & acked:
                 continue
+            finding = replace(finding, answer_handle=_answer_handle(finding, own=own))
+            unanswered.append((finding, own))
             # Severity and pre-existing are read only from the reviewer's own,
             # unedited review body (rule S3), and the severity only from a
             # line that reads one way; anything else blocks.
@@ -4663,7 +4724,7 @@ class PRReviewer:
                 audit.non_blocking_overflow.append(finding)
         if details:
             audit.overflow_notes = self._overflow_ack_notes(
-                pr_number, [*audit.overflow, *audit.non_blocking_overflow], counted,
+                pr_number, unanswered, counted,
                 [r.body for r in reviews],
                 uncounted=[c.body for c in comments if not authors.counts(c.by)],
             )
@@ -4924,7 +4985,7 @@ class PRReviewer:
     def _overflow_ack_notes(
         self,
         pr_number: int,
-        unanswered: list[OverflowFinding],
+        unanswered: list[tuple[OverflowFinding, bool]],
         comment_bodies: list[str],
         review_bodies: list[str] | None = None,
         *,
@@ -4951,6 +5012,14 @@ class PRReviewer:
         Before all of them: an acknowledgement in one of the *uncounted*
         comments, whose authors ``answer_authors`` does not count
         (:data:`ACK_AUTHOR`).
+
+        Each of *unanswered* comes with whether its line is in the
+        reviewer's own, unedited body, and is judged by the handles that
+        answer it (:func:`_answering_handles`).  When none of those reasons
+        applies and the handle its line shows does not answer it, that is
+        said (:data:`ACK_SHOWN_HANDLE`), whether or not anyone listed it:
+        it is the handle a person copies from the review.  Notes are keyed
+        by the handle that answers the finding (:func:`_answer_handle`).
         """
         if not unanswered:
             return {}
@@ -4967,27 +5036,30 @@ class PRReviewer:
             if _extract_overflow_block(body) is None
         ])
         notes: dict[str, str] = {}
-        for finding in unanswered:
-            handles = _acking_handles(finding)
+        for finding, own in unanswered:
+            handles = _answering_handles(finding, own=own)
+            key = finding.answer_handle or finding.fingerprint
             if handles & by_others:
-                notes[finding.fingerprint] = ACK_AUTHOR
+                notes[key] = ACK_AUTHOR
             elif handles & held_back:
-                notes[finding.fingerprint] = ACK_FIX_HELD_BACK
+                notes[key] = ACK_FIX_HELD_BACK
             elif handles & pasted:
                 # Pasted as context, with the answer written where it isn't
                 # read: that answer's place is the thing to say.
                 if handles & in_review:
-                    notes[finding.fingerprint] = ACK_IN_REVIEW
+                    notes[key] = ACK_IN_REVIEW
                 elif handles & without_marker:
-                    notes[finding.fingerprint] = ACK_WITHOUT_MARKER
+                    notes[key] = ACK_WITHOUT_MARKER
                 else:
-                    notes[finding.fingerprint] = ACK_PASTED_FINDING
+                    notes[key] = ACK_PASTED_FINDING
             elif handles & without_verdict:
-                notes[finding.fingerprint] = ACK_WITHOUT_VERDICT
+                notes[key] = ACK_WITHOUT_VERDICT
             elif handles & not_first:
-                notes[finding.fingerprint] = ACK_NOT_FIRST
+                notes[key] = ACK_NOT_FIRST
             elif handles & in_review:
-                notes[finding.fingerprint] = ACK_IN_REVIEW
+                notes[key] = ACK_IN_REVIEW
             elif handles & without_marker:
-                notes[finding.fingerprint] = ACK_WITHOUT_MARKER
+                notes[key] = ACK_WITHOUT_MARKER
+            elif finding.fingerprint not in handles:
+                notes[key] = ACK_SHOWN_HANDLE
         return notes

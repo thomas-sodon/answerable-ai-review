@@ -1267,8 +1267,13 @@ error.
   A review body someone else wrote may add *Additional findings* lines,
   which fail at every `fail_on`, but never takes the place of the
   reviewer's line at the same severity, file and line (it makes that one
-  fail at every `fail_on` too). Such a line is answered only by a handle
-  of its own fields, never by the `of-<hash>` it shows.
+  fail at every `fail_on` too). Such a line, and every line of a review
+  body of Answerable's that someone else edited, is answered only by a
+  handle its own text gives (its severity, file and line; for a line with
+  no line number its title, which may end at any `: ` of the line's text),
+  never by the `of-<hash>` it shows. A failing replies check names such a
+  line by a handle that answers it, and says so when that is not the one
+  the line shows.
   A thread whose last reviewer reply says the defect persists is a bug.
   Only replies the reviewer wrote, and nobody else edited, are its replies:
   a reply by someone else that starts like one can make the thread a bug,
@@ -1467,7 +1472,10 @@ A finding counts as **answered** when (with the default `resolvers` and
   fix is followed by a word that makes it read as unfinished, it sits only on
   a line copied from the review, its line has no verdict, it follows another
   handle on its line, it was submitted as a review, its comment lacks the
-  marker, or its author doesn't count under `answer-authors`.
+  marker, or its author doesn't count under `answer-authors`. A finding whose
+  line is in a review body Answerable did not write, or one someone else
+  edited, is listed by the handle that answers it, which may not be the one
+  the line shows ([Gate policy](#gate-policy)); the log then says so.
 
 ## Run record
 

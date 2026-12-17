@@ -111,6 +111,7 @@ from answerable.review import (
     ACK_IN_REVIEW,
     ACK_NOT_FIRST,
     ACK_PASTED_FINDING,
+    ACK_SHOWN_HANDLE,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     OverflowFinding,
@@ -174,6 +175,11 @@ _OVERFLOW_ACK_NOTES = {
     ACK_WITHOUT_MARKER: (
         "a PR comment gives this handle a verdict, but the comment lacks the "
         f"{_OVERFLOW_ACK_SENTINEL} marker, so it was not read as an acknowledgement"
+    ),
+    ACK_SHOWN_HANDLE: (
+        "this finding's line is in a review body Answerable did not write, or one "
+        "someone else edited, and the handle the line shows does not count for it; "
+        "list this handle instead"
     ),
 }
 
@@ -1786,19 +1792,18 @@ def _run_replies(
             title=title,
         ))
     for finding in unreplied_report.overflow:
+        handle = _answer_handle(finding)
         log.error(
             "Unreplied overflow comment: %s %s:%d",
-            finding.fingerprint, finding.file, finding.line,
+            handle, finding.file, finding.line,
         )
-        note = _OVERFLOW_ACK_NOTES.get(
-            unreplied_report.overflow_notes.get(finding.fingerprint, ""),
-        )
+        note = _OVERFLOW_ACK_NOTES.get(unreplied_report.overflow_notes.get(handle, ""))
         if note:
-            log.error("  %s: %s", finding.fingerprint, note)
+            log.error("  %s: %s", handle, note)
         report.unanswered_items.append(ReportItem(
             label="overflow",
             location=f"{finding.file}:{finding.line}",
-            title=f"{finding.fingerprint} {finding.title}",
+            title=f"{handle} {finding.title}",
         ))
     if unreplied_report.overflow:
         # An overflow finding has no thread, so nothing on the PR shows
@@ -1872,13 +1877,20 @@ def _note_non_blocking(unreplied_report: Any, log: logging.Logger, report: RunRe
             title=title,
         ))
     for finding in overflow:
-        log.info("Unanswered, not blocking: %s %s:%d", finding.fingerprint, finding.file, finding.line)
+        handle = _answer_handle(finding)
+        log.info("Unanswered, not blocking: %s %s:%d", handle, finding.file, finding.line)
         report.non_blocking_items.append(ReportItem(
             label="overflow",
             location=f"{finding.file}:{finding.line}",
-            title=f"{finding.fingerprint} {finding.title}",
+            title=f"{handle} {finding.title}",
         ))
     return len(threads) + len(overflow)
+
+
+def _answer_handle(finding: OverflowFinding) -> str:
+    """The handle to list to answer an overflow *finding* the audit reported."""
+    handle = getattr(finding, "answer_handle", "")
+    return handle if isinstance(handle, str) and handle else finding.fingerprint
 
 
 
