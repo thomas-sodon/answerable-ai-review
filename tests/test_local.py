@@ -24,6 +24,7 @@ import pytest
 
 from answerable import cli
 from answerable import local as local_mod
+from answerable.instructions import TrustedFileError, fetch_context_files
 from answerable.local import (
     MAX_UNTRACKED_BYTES,
     GitFiles,
@@ -534,6 +535,37 @@ class TestDiff:
             local_mod._git(["fetch", "-q", "origin"], clone)
         assert not marker.exists()
 
+    @pytest.mark.parametrize("kind", ["blob:none", "tree:0"])
+    def test_a_trusted_file_a_partial_clone_lacks_stops_the_run(
+        self, repo: Path, tmp_path: Path, kind: str,
+    ) -> None:
+        # With no checkout, the clone has HEAD's tree but not REVIEW.md's
+        # blob (blob:none), or not even the tree (tree:0). Neither may read
+        # as an absent file, so the run would go on without the team's rules.
+        marker = tmp_path / "ran"
+        (repo / "REVIEW.md").write_text("Check the units.\n")
+        _git(repo, "add", "REVIEW.md")
+        _git(repo, "commit", "-qm", "instructions")
+        _git(repo, "config", "uploadpack.allowFilter", "true")
+        clone = tmp_path / "clone"
+        _git(
+            tmp_path, "clone", "-q", "--no-checkout", f"--filter={kind}", "--branch", "feature",
+            f"file://{repo}", str(clone),
+        )
+        _git(clone, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
+        head = _git(clone, "rev-parse", "HEAD").strip()
+        files = GitFiles(clone, head)
+        with pytest.raises(MissingObjectsError if kind == "blob:none" else LocalError):
+            files.get_file_text("REVIEW.md", head)
+        if kind == "blob:none":
+            assert files.get_file_text("absent.md", head) is None
+        else:
+            with pytest.raises(LocalError):
+                files.get_file_text("absent.md", head)
+        with pytest.raises(TrustedFileError):
+            fetch_context_files(files, head, Settings(), default_branch=True)
+        assert not marker.exists()
+
     def test_a_partial_clone_fetches_nothing_in_any_locale(
         self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -604,6 +636,28 @@ class TestGitFiles:
                 files.get_file_text(path, head)
         with pytest.raises(LocalError):
             files.get_file_text("app.py", "HEAD")
+
+    def test_a_file_whose_blob_is_missing_is_not_absent(self, repo: Path) -> None:
+        # git 2.44 and later say nothing of a promisor remote when a partial
+        # clone lacks a blob (GIT_NO_LAZY_FETCH stops the fetch before it is
+        # tried), so the entry in the commit's tree decides, not git's words.
+        # A deleted blob is the same on every git version.
+        (repo / "docs").mkdir()
+        (repo / "docs" / "REVIEW.md").write_text("Check the units.\n")
+        (repo / "REVIEW.md").write_text("Check the units.\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-qm", "instructions")
+        blob = _git(repo, "rev-parse", "HEAD:REVIEW.md").strip()
+        (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        head = _git(repo, "rev-parse", "HEAD").strip()
+        files = GitFiles(repo, head)
+        with pytest.raises(MissingObjectsError):
+            files.get_file_text("REVIEW.md", head)
+        assert files.get_file_text("app.py", head) == "def f():\n    return 1 / 0\n"
+        assert files.get_file_text("absent.md", head) is None
+        assert files.get_file_text("docs", head) is None
+        with pytest.raises(TrustedFileError):
+            fetch_context_files(files, head, Settings(), default_branch=True)
 
 
 def test_the_local_host_answers_only_the_title() -> None:

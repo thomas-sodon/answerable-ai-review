@@ -16,10 +16,13 @@ diff that writes the index back would run ``post-index-change``), and
 fetches nothing: a partial clone's missing objects are not fetched from its
 promisor remote (that would run the upload-pack, ssh, credential or remote
 helper programs its configuration names) and no transport is allowed, so
-the call fails instead (:class:`MissingObjectsError`; git's messages are untranslated, so
-that failure is told apart from an absent file in any locale).  The diffs
-also run without the filter drivers the repository's own configuration
-sets (:func:`_filter_guard`) and without looking inside submodules.  So none of
+the call fails instead (:class:`MissingObjectsError`).  A diff's failure is
+told apart by git's messages, read untranslated so in any locale; a file at
+``HEAD`` is looked up in the commit's trees before its blob is read, so a
+blob not fetched yet never reads as an absent file, whatever git's version
+prints (:meth:`GitFiles.get_file_text`).  The diffs also run without the
+filter drivers the repository's own configuration sets
+(:func:`_filter_guard`) and without looking inside submodules.  So none of
 these lets the repository's configuration make git run another program.
 Filters from the user's global and system configuration, such as Git LFS,
 still run.
@@ -404,24 +407,43 @@ class GitFiles:
 
     def get_file_text(self, path: str, sha: str, *, max_bytes: int = 64 * 1024) -> str | None:
         """*path* at commit *sha*; ``None`` when it is not there.  Larger than
-        *max_bytes*, or not text, raises :class:`LocalFileContentError`."""
+        *max_bytes*, or not text, raises :class:`LocalFileContentError`.
+
+        Whether *path* is there is read from the commit's trees alone (``git
+        ls-tree``), and its blob is looked up apart, so the answer does not
+        hang on what git prints: an entry whose blob this repository lacks
+        (a partial clone has not fetched it yet) raises
+        :class:`MissingObjectsError`, and a tree git cannot read raises
+        :class:`LocalError`.  Neither reads as an absent file.
+        """
         if not _SHA_RE.fullmatch(sha) or path.startswith(("-", "/")) or "\0" in path:
             raise LocalError("not a commit and path")
-        spec = f"{sha}:{path}"
-        try:
-            kind = _git(["cat-file", "-t", spec], self._root).strip()
-        except MissingObjectsError:
-            raise
-        except LocalError:
+        listing = _git(
+            ["ls-tree", "-z", "--full-tree", sha, "--", f":(literal){path}"], self._root,
+            errors="surrogateescape",
+        )
+        # "<mode> <type> <object>\t<path>": the entry named exactly *path*.
+        entry = next(
+            (meta.split(" ") for meta, _, name in (item.partition("\t") for item in listing.split("\0"))
+             if name == path),
+            None,
+        )
+        if entry is None or entry[1:2] != ["blob"]:
             return None
-        if kind != "blob":
-            return None
-        size = _git(["cat-file", "-s", spec], self._root).strip()
-        if not size.isdigit():
+        oid = entry[-1]
+        if len(entry) != 3 or not _SHA_RE.fullmatch(oid):
+            raise LocalError(f"git gave no object for {path}")
+        info = _git(["cat-file", "--batch-check"], self._root, stdin=f"{oid}\n").split()
+        if info == [oid, "missing"]:
+            raise MissingObjectsError(
+                f"{path} is in commit {sha[:12]}, but its blob is missing from this partial clone, and "
+                f"a local review fetches nothing: fetch it first (git show {sha[:12]}:{path} does)",
+            )
+        if len(info) != 3 or info[:2] != [oid, "blob"] or not info[2].isdigit():
             raise LocalError(f"git gave no size for {path}")
-        if int(size) > max_bytes:
+        if int(info[2]) > max_bytes:
             raise LocalFileContentError(f"{path} is larger than {max_bytes} bytes", reason="too large")
-        text = _git(["cat-file", "blob", spec], self._root)
+        text = _git(["cat-file", "blob", oid], self._root)
         if "\ufffd" in text or "\0" in text:
             raise LocalFileContentError(f"{path} is not UTF-8 text", reason="not UTF-8 text")
         return text
