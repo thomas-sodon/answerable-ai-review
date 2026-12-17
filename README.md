@@ -187,7 +187,8 @@ comments ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
 ```
 
 **Upload findings to code scanning.** Write a SARIF file and upload it; the
-job needs `security-events: write` ([The SARIF file](docs/REFERENCE.md#the-sarif-file)):
+job needs `security-events: write` (and `actions: read` in a private repository)
+([The SARIF file](docs/REFERENCE.md#the-sarif-file)):
 
 ```yaml
       - id: review

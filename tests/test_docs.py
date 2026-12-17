@@ -181,3 +181,19 @@ class TestRequiredChecks:
                    for block in _yaml_blocks(readme))
         assert "every job `review` needs" in _paragraph(readme, "**Make the checks required.**")
         assert "required check" in _paragraph(readme, "**Review only once CI passes.**")
+
+
+def _sentences(text: str) -> list[str]:
+    """The sentences of *text*'s prose, leaving out fenced code blocks."""
+    prose = re.sub(r"^```.*?^```$", "", text, flags=re.MULTILINE | re.DOTALL)
+    return [s for s in re.split(r"(?<=[.;])\s+", " ".join(prose.split())) if s]
+
+
+class TestSarifUpload:
+    def test_every_doc_names_both_permissions(self) -> None:
+        # upload-sarif needs actions: read in a private repository, and a job
+        # that names any permission gets none it leaves out.
+        for name, text in DOCS.items():
+            for sentence in _sentences(text):
+                if "`security-events: write`" in sentence:
+                    assert "`actions: read` in a private repository" in sentence, (name, sentence)
