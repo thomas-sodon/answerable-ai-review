@@ -87,6 +87,8 @@ class TestDeclarations:
         "agent-guidelines", "linked-issues", "language", "linters", "context-paths",
         "context-paths-on-forks", "full-review", "review-check-name", "replies-check-name",
         "findings-file", "sarif-file", "debug-transcript-dir",
+        "fail-on", "fail-on-new-findings", "observe", "on-error", "fail-on-incomplete",
+        "resolvers", "answer-authors", "bot-login",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -191,6 +193,56 @@ class TestMapping:
         code, _, out = _run(tmp_path, pr="")
         assert code == 1
         assert "pr-number is empty" in out
+
+    # These inputs decide whether the merge gate fails, so a line of the step
+    # that drops one or misspells its flag must fail here, not in a workflow.
+    def test_gate_and_noise_inputs_pass_through(self, tmp_path: Path) -> None:
+        from answerable.cli import _build_parser
+
+        code, args, out = _run(
+            tmp_path, profile="quiet", min_severity="bug", min_confidence="medium", pre_existing="omit",
+            max_findings="7", fail_on="bug", fail_on_new_findings="false", observe="true", on_error="warn",
+            fail_on_incomplete="true", resolvers="has-reply", answer_authors="write-access",
+            bot_login="my-app[bot]",
+        )
+        assert code == 0, out
+        assert _flags(args)[4:] == [
+            "--profile", "quiet", "--min-severity", "bug", "--min-confidence", "medium",
+            "--pre-existing", "omit", "--max-findings", "7",
+            "--fail-on", "bug", "--no-fail-on-new-findings", "--observe", "--on-error", "warn",
+            "--fail-on-incomplete", "--resolvers", "has-reply", "--answer-authors", "write-access",
+            "--bot-login=my-app[bot]",
+        ]
+        parsed = _build_parser().parse_args(args)
+        assert {
+            name: getattr(parsed, name) for name in (
+                "profile", "min_severity", "min_confidence", "pre_existing", "max_findings", "fail_on",
+                "fail_on_new_findings", "observe", "on_error", "fail_on_incomplete", "resolvers",
+                "answer_authors", "bot_login",
+            )
+        } == {
+            "profile": "quiet", "min_severity": "bug", "min_confidence": "medium", "pre_existing": "omit",
+            "max_findings": 7, "fail_on": "bug", "fail_on_new_findings": False, "observe": True,
+            "on_error": "warn", "fail_on_incomplete": True, "resolvers": "has-reply",
+            "answer_authors": "write-access", "bot_login": "my-app[bot]",
+        }
+
+    GATE_BOOLEANS = ("fail-on-new-findings", "observe", "fail-on-incomplete")
+
+    @pytest.mark.parametrize(("value", "prefix"), [("true", "--"), ("false", "--no-")])
+    def test_gate_booleans_have_three_states(self, tmp_path: Path, value: str, prefix: str) -> None:
+        code, args, out = _run(tmp_path, **{name.replace("-", "_"): value for name in self.GATE_BOOLEANS})
+        assert code == 0, out
+        assert _flags(args)[4:] == [prefix + name for name in self.GATE_BOOLEANS]
+        _, args, _ = _run(tmp_path)
+        assert not [a for a in args if a.endswith(self.GATE_BOOLEANS)]
+
+    @pytest.mark.parametrize("name", GATE_BOOLEANS)
+    @pytest.mark.parametrize("value", ["yes", "False"])
+    def test_other_gate_boolean_words_are_refused(self, tmp_path: Path, name: str, value: str) -> None:
+        code, _, out = _run(tmp_path, **{name.replace("-", "_"): value})
+        assert code == 1
+        assert f"{name} must be true, false or empty" in out
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
