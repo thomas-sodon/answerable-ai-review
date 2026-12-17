@@ -88,6 +88,7 @@ from answerable.exports import EXPORT_SETTINGS, ExportPathError, ExportTargets, 
 from answerable.gate import ExitDecision, ExitInputs, Mode, Result, decide_exit
 from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
 from answerable.github import CodeHost, CommitRecord, GitHubClient, GitHubError, PRMeta
+from answerable.holds import REASONS as HOLD_REASONS
 from answerable.instructions import (
     ReviewContext,
     TrustedFileError,
@@ -118,6 +119,7 @@ from answerable.review import (
     PostReviewResult,
     PRReviewer,
     ReviewThread,
+    WithheldFinding,
     _extract_thread_title,
 )
 from answerable.sanitize import SafeLogFormatter, safe_json, safe_lines, safe_log, scrub_secrets
@@ -1312,6 +1314,7 @@ def _run(
             coverage=getattr(result, "coverage", None),
             suppressed=[finding for finding, _ in _suppressed(result)],
             disputed_matches=disputed_matches,
+            duplicates=_duplicates(result),
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -1337,6 +1340,7 @@ def _run(
     report.blocking = len(blocking)
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(getattr(post_result, "capped", None), log, report)
+    _note_hold_audit(getattr(post_result, "audited", None), log, report)
     for label, count in (
         ("Tracked by open issues", len(post_result.filtered)),
         ("Matched an existing thread", len(post_result.skipped)),
@@ -1512,6 +1516,46 @@ def _disputed_matches(result: Any) -> list[Any]:
     (``ReviewResult.disputed_matches``), which posting escalates to an issue."""
     matches = getattr(result, "disputed_matches", None)
     return [item for item in matches if hasattr(item, "finding")] if isinstance(matches, list) else []
+
+
+def _duplicates(result: Any) -> list[Any]:
+    """The findings dedupe dropped as repeating an item on the pull request
+    (``ReviewResult.duplicates``), which the hold audit re-checks."""
+    items = getattr(result, "duplicates", None)
+    return [item for item in items if hasattr(item, "finding")] if isinstance(items, list) else []
+
+
+def _note_hold_audit(audited: object, log: logging.Logger, report: RunReport) -> None:
+    """Count, by reason, and list the findings the hold audit posted
+    (``PostReviewResult.audited``) after a step had held them back."""
+    if not isinstance(audited, list):
+        return
+    for entry in audited:
+        reason = getattr(entry, "reason", None)
+        if reason not in HOLD_REASONS:
+            continue
+        report.hold_audit[reason] = report.hold_audit.get(reason, 0) + 1
+        report.hold_audit_items.append(ReportItem.of_finding(entry.finding, label=reason))
+    if report.hold_audit:
+        log.info(
+            "The hold audit posted %d finding(s) a step had held back: %s",
+            sum(report.hold_audit.values()),
+            ", ".join(f"{count} {HOLD_REASONS[reason]}" for reason, count in report.hold_audit.items()),
+        )
+
+
+def _dry_run_audit(
+    reviewer: PRReviewer,
+    pr: int,
+    result: Any,
+    withheld: list[WithheldFinding],
+    reopening: set[str],
+) -> list[Any]:
+    """The findings the hold audit would post (:meth:`PRReviewer._audit_holds`),
+    of *withheld* and the dedupe's duplicates, in a dry run."""
+    entries = [*withheld, *(WithheldFinding(d.finding, "duplicate", d) for d in _duplicates(result))]
+    audited = reviewer._audit_holds(pr, entries, reopening=reopening, escalating=True)
+    return audited if isinstance(audited, list) else []
 
 
 def _suppressed(result: Any) -> list[tuple[Any, str]]:
@@ -1716,27 +1760,43 @@ def _finish_dry_run(
     capped: list[Any] = []
     skipped: list[Any] = []
     tracked: list[Any] = []
+    audited: list[Any] = []
     try:
         filtered_findings = reviewer._filter_tracked_findings(result.findings, args.pr)
-        if report.ledger is not None:
-            tracked = [f for f in result.findings if f not in filtered_findings]
+        tracked = [f for f in result.findings if f not in filtered_findings]
+        reopening: set[str] = set()
         if filtered_findings:
             new_findings, skipped, reopen = reviewer._categorize_by_thread_state(
                 args.pr, filtered_findings,
             )
-            new_findings, capped = noise.cap(new_findings)
             reopened = [f for f, _ in reopen]
+            reopening |= {t.thread_id for _, t in reopen}
         else:
             new_findings, reopened = [], []
         if persisting:
             kept = reviewer._filter_tracked_findings(persisting, args.pr)
             reopened += kept
-            if report.ledger is not None:
-                tracked += [f for f in persisting if f not in kept]
+            tracked += [f for f in persisting if f not in kept]
+            reopening |= {
+                p.thread.thread_id for p in result.persisting
+                if p.finding in kept and getattr(p, "thread", None) is not None
+            }
+        # The hold audit, as posting runs it (answerable.holds): a blocking
+        # finding a step held back is posted unless a trusted record holds it.
+        audited = _dry_run_audit(reviewer, args.pr, result, [
+            *(WithheldFinding(f, "tracked") for f in tracked),
+            *(WithheldFinding(f, "existing-thread") for f in skipped),
+            *(WithheldFinding(d.finding, "existing-thread", d) for d in disputed_matches),
+        ], reopening)
+        back = {id(a.finding) for a in audited}
+        skipped = [f for f in skipped if id(f) not in back]
+        tracked = [f for f in tracked if id(f) not in back]
+        disputed_matches = [d for d in disputed_matches if id(d.finding) not in back]
+        new_findings, capped = noise.cap([*new_findings, *(a.finding for a in audited)])
     except Exception:
         log.exception("Dry-run filtering failed; falling back to raw findings")
         new_findings, reopened, capped = list(result.findings), list(persisting), []
-        skipped, tracked = [], []
+        skipped, tracked, audited = [], [], []
     if report.ledger is not None:
         report.ledger.settle(**{
             "posted": new_findings, "reopened": reopened, "capped": capped,
@@ -1797,6 +1857,11 @@ def _finish_dry_run(
             where = f"{t.path}:{t.line}" if t.line else t.path
             title = _extract_thread_title(t.body or "") or "(untitled)"
             _say(f"  {where} — {title}: {ft.reason}")
+    if audited:
+        _say(f"Posted by the hold audit (a step held it back): {len(audited)}")
+        for a in audited:
+            f = a.finding
+            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title} ({HOLD_REASONS.get(a.reason, a.reason)})")
     held = [*_suppressed(result), *((f, CAPPED_REASON) for f in capped)]
     if held:
         _say(f"Not posted by the noise settings: {len(held)}")
@@ -1807,6 +1872,7 @@ def _finish_dry_run(
     report.posted_heading = "Would be posted or reopened"
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(capped, log, report)
+    _note_hold_audit(audited, log, report)
     decision = decide_exit(_exit_inputs(
         "dry-run", settings, report, result, unusable=bool(result.unusable),
         blocking_posted=len(blocking),

@@ -40,6 +40,7 @@ from answerable.github import (
     IssueText,
     ReviewRecord,
 )
+from answerable.holds import REASONS, further
 from answerable.identity import (
     UNKNOWN_AUTHORSHIP,
     Actor,
@@ -1292,6 +1293,37 @@ class DuplicateFinding:
     # The review thread it repeats, when the existing item is one (``T<n>``)
     # or a reply on one set apart from it (``P<n>.<m>``)
     thread: ReviewThread | None = None
+    # The id of the item it repeats (``T<n>``, ``P<n>.<m>``, ``R<n>``,
+    # ``C<n>``) and who wrote that item, for the hold audit
+    # (:meth:`PRReviewer._audit_holds`); ``""`` and ``None`` when not known.
+    item: str = ""
+    by: Authorship | None = None
+
+
+@dataclass(frozen=True)
+class WithheldFinding:
+    """A finding a posting step held back, for the hold audit
+    (:meth:`PRReviewer._audit_holds`).
+
+    *step* is what held it back, as the findings file names it
+    (:data:`answerable.ledger.STATUSES`): ``duplicate``, ``existing-thread``,
+    ``tracked`` or ``escalated``.  *cited* is the dedupe session's match, for
+    a duplicate.
+    """
+
+    finding: ReviewFinding
+    step: str
+    cited: DuplicateFinding | None = None
+
+
+@dataclass(frozen=True)
+class AuditedFinding:
+    """A finding the hold audit posted after a step had held it back, and why
+    (one of :data:`answerable.holds.REASONS`)."""
+
+    finding: ReviewFinding
+    step: str
+    reason: str
 
 
 class ExistingFeedback(NamedTuple):
@@ -1488,6 +1520,9 @@ class PostReviewResult:
     resolved: list[ReviewThread] = field(default_factory=list)  # Fixed threads resolved with a reply
     unresolvable: list[ReviewThread] = field(default_factory=list)  # Fixed threads GitHub refused to resolve
     capped: list[ReviewFinding] = field(default_factory=list)  # New findings left out past max_findings
+    # Findings a step held back that the hold audit posted (PRReviewer._audit_holds);
+    # they are in ``posted``, or in ``capped``.
+    audited: list[AuditedFinding] = field(default_factory=list)
 
 
 @dataclass
@@ -1712,6 +1747,9 @@ class PRReviewer:
         # most MAX_PERMISSION_LOOKUPS times a run.
         self._push_people: dict[str, bool] = {}
         self._said_push_cap = False
+        # The issue this run found tracking a finding, or filed for it, by
+        # the finding's id (_hold_issue), for the hold audit.
+        self._issue_holds: dict[int, tuple[ReviewFinding, int]] = {}
         self._said_unsigned = False
         # Whether review() may carry the last review's verdict forward
         # (answerable.carry); the caller decides from the event and settings.
@@ -2001,6 +2039,7 @@ class PRReviewer:
         for finding in findings:
             issue = self._tracking_issue(finding, tracker)
             if issue is not None:
+                self._hold_issue(finding, issue.number)
                 logger.info(
                     "Skipping %s '%s' in %s — tracked by open issue #%d",
                     finding.severity,
@@ -3223,18 +3262,296 @@ class PRReviewer:
         strict side there; here it would hold the finding back, and that
         body's author can take the line out of it once the run has passed.
         """
+        candidates = self._overflow_at_place(finding, reviews, ctx)
+        return bool(candidates) and all(
+            self._overflow_line_blocks(line, trusted=trusted, pre=pre) for line, trusted, pre in candidates
+        )
+
+    def _overflow_at_place(
+        self, finding: ReviewFinding, reviews: list[ReviewRecord], ctx: TrustContext,
+    ) -> list[tuple[OverflowFinding, bool, frozenset[str]]]:
+        """The reviewer's own *Additional findings* lines at *finding*'s place
+        (:meth:`_overflow_holds`), each with ``(trusted, pre)``."""
         own = [r for r in reviews if ctx.is_reviewer_item(r.by)]
         lines = [
             (line, trusted, pre)
             for line, (trusted, pre, _own) in self._overflow_with_trust(own, ctx)
             if line.file == finding.file
         ]
-        candidates = [entry for entry in lines if entry[0].line == finding.line] or [
+        return [entry for entry in lines if entry[0].line == finding.line] or [
             entry for entry in lines if _same_title(finding.title, entry[0].title)
         ]
-        return bool(candidates) and all(
-            self._overflow_line_blocks(line, trusted=trusted, pre=pre) for line, trusted, pre in candidates
-        )
+
+    # ------------------------------------------------------------------
+    # The hold audit (answerable.holds)
+    # ------------------------------------------------------------------
+
+    def _at_place(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Whether *thread* is at *finding*'s place, so it may hold the finding back.
+
+        The same path, and lines at most :data:`_THREAD_LINE_WINDOW` apart
+        (the thread's current line, else its original one), or the title
+        matcher's match (:meth:`_match_finding_to_thread`, which compares no
+        line for an outdated thread), or the title of a "defect persists"
+        reply of the reviewer's own on it, which raised this finding there
+        before.  Read from GitHub's thread data and what the reviewer wrote,
+        never from the dedupe session's choice.
+        """
+        if not finding.file or thread.path != finding.file:
+            return False
+        line = thread.line
+        if (
+            isinstance(line, int) and line > 0 and isinstance(finding.line, int)
+            and finding.line > 0 and abs(line - finding.line) <= _THREAD_LINE_WINDOW
+        ):
+            return True
+        if self._match_finding_to_thread(finding, [thread]) is thread:
+            return True
+        for body, by in thread.replies():
+            if body.startswith(_DEFECT_PERSISTS_MARKER) and ctx.is_reviewer_item(by):
+                title = _extract_thread_title(body)
+                if title is not None and _same_title(finding.title, title):
+                    return True
+        return False
+
+    def _thread_gates(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Whether the reviewer's own finding *thread* still gates on *finding*.
+
+        Open: its root's trusted facts block (:meth:`_root_gate_facts`), or
+        the reviewer's own last reply on it says the defect persists; an
+        outdated one, which the replies check lets pass, holds only a nit or
+        suggestion (both gated it when it was posted).  Resolved: never a
+        bug (a bug found again reopens it), nor anything once the reviewer
+        itself resolved it as fixed (:meth:`_resolved_by_reviewer`); a nit or
+        suggestion when its root's facts block.
+        """
+        severity, pre = self._root_gate_facts(thread, ctx)
+        root_blocks = self.gate.blocks(severity, pre_existing=pre)
+        if thread.is_resolved:
+            if gate_severity(finding) == "bug":
+                return False
+            replies = [
+                (body, thread.reply_authorship(i))
+                for i, body in enumerate(thread.reply_bodies or []) if isinstance(body, str)
+            ]
+            return root_blocks and not self._resolved_by_reviewer(thread, replies, ctx)
+        if self._last_reviewer_marker(thread, ctx) == _DEFECT_PERSISTS_MARKER:
+            return True
+        if thread.is_outdated and gate_severity(finding) == "bug":
+            return False
+        return root_blocks
+
+    def _thread_hold(
+        self,
+        finding: ReviewFinding,
+        thread: ReviewThread,
+        ctx: TrustContext,
+        reopening: frozenset[str],
+        *,
+        escalating: bool,
+    ) -> str | None:
+        """``None`` when *thread* holds *finding* back by the hold rule
+        (:mod:`answerable.holds`), else how far it got (a reason key).
+
+        It must be a trusted record: one of the reviewer's own finding
+        threads (:meth:`_is_own_finding_thread`), one this run replies on
+        that the defect persists (in *reopening*: only the reviewer's own
+        threads are), or one a reply that may link it names an issue on
+        (:meth:`_thread_has_issue_link`).  At the finding's place
+        (:meth:`_at_place`).  And still gating: a reopened or linked thread
+        does; with *escalating* (a dry run) so does one that would escalate
+        the finding (:meth:`_escalates`); otherwise :meth:`_thread_gates`.
+        """
+        reopened = thread.thread_id in reopening
+        linked = self._thread_has_issue_link(thread, ctx)
+        if not (reopened or linked or self._is_own_finding_thread(thread, ctx)):
+            return "untrusted"
+        if not self._at_place(finding, thread, ctx):
+            return "elsewhere"
+        if reopened or linked:
+            return None
+        if escalating and self._escalates(finding, thread, ctx):
+            return None
+        return None if self._thread_gates(finding, thread, ctx) else "not-gating"
+
+    def _cited_hold(
+        self,
+        finding: ReviewFinding,
+        cited: DuplicateFinding,
+        ctx: TrustContext,
+        by_id: Mapping[str, ReviewThread],
+    ) -> str | None:
+        """``None`` when the item the dedupe session matched *finding* to holds
+        it back as a person's (part (b) of :mod:`answerable.holds`), else how
+        far it got; ``"no-record"`` for an item of the reviewer's own, which
+        :meth:`_hold_reason` judges by its threads and review bodies.
+
+        Written by a person with push access who is not a bot, not the
+        reviewer and not the pull request's author, edited by nobody else
+        (:meth:`~answerable.trust.TrustContext.can_suppress`,
+        :meth:`_person_with_push`); for a nit or suggestion only; and, for a
+        review thread or a reply on one, on a thread still there at the
+        finding's place.
+        """
+        by = cited.by
+        if by is None or by.author is None:
+            return "untrusted"
+        if ctx.is_reviewer(by.author):
+            return "no-record"
+        if not ctx.can_suppress(by) or not self._person_with_push(by.author):
+            return "untrusted"
+        if cited.thread is not None:
+            thread = by_id.get(cited.thread.thread_id)
+            if thread is None:
+                return "no-record"
+            if not self._at_place(finding, thread, ctx):
+                return "elsewhere"
+        if gate_severity(finding) == "bug":
+            return "not-gating"
+        return None
+
+    def _issue_held(self, finding: ReviewFinding) -> int | None:
+        """The issue this run found tracking *finding*, or filed for it, if any
+        (:meth:`_tracking_issue`, :meth:`_escalate`)."""
+        entry = self._issue_holds.get(id(finding))
+        return entry[1] if entry is not None and entry[0] is finding else None
+
+    def _hold_issue(self, finding: ReviewFinding, number: int) -> None:
+        """Record that issue *number* tracks *finding*, for the hold audit."""
+        self._issue_holds[id(finding)] = (finding, number)
+
+    def _hold_reason(
+        self,
+        entry: WithheldFinding,
+        ctx: TrustContext,
+        threads: list[ReviewThread],
+        by_id: Mapping[str, ReviewThread],
+        reviews: list[ReviewRecord] | None,
+        reopening: frozenset[str],
+        *,
+        escalating: bool,
+    ) -> str | None:
+        """``None`` when a trusted record holds *entry*'s finding back
+        (:mod:`answerable.holds`), else why it is posted (a reason key).
+
+        *reviews* are the pull request's reviews, ``None`` when they could not
+        be read (no review body holds anything back then).
+        """
+        finding = entry.finding
+        if self._issue_held(finding) is not None:
+            return None
+        reason = "no-record"
+        candidates = [t for t in threads if t.path == finding.file]
+        cited = entry.cited.thread if entry.cited is not None else None
+        if cited is not None:
+            fresh = by_id.get(cited.thread_id)
+            if fresh is not None and fresh not in candidates:
+                candidates.append(fresh)
+        cited_id = cited.thread_id if cited is not None else None
+        for thread in candidates:
+            why = self._thread_hold(finding, thread, ctx, reopening, escalating=escalating)
+            if why is None:
+                return None
+            if thread.thread_id != cited_id and why != "not-gating":
+                # Another thread of the file, not the reviewer's or not at the
+                # finding's place, says nothing about this finding.
+                why = "no-record"
+            reason = further(reason, why)
+        if gate_severity(finding) == "bug":
+            if entry.cited is not None:
+                reason = further(reason, self._cited_hold(finding, entry.cited, ctx, by_id) or "not-gating")
+            return reason
+        if reviews:
+            if self._overflow_holds(finding, reviews, ctx):
+                return None
+            if self._overflow_at_place(finding, reviews, ctx):
+                reason = further(reason, "not-gating")
+        if entry.cited is not None:
+            why = self._cited_hold(finding, entry.cited, ctx, by_id)
+            if why is None:
+                return None
+            reason = further(reason, why)
+        return reason
+
+    def _audit_holds(
+        self,
+        pr_number: int,
+        withheld: list[WithheldFinding],
+        threads: list[ReviewThread] | None = None,
+        *,
+        reopening: Iterable[str] = (),
+        escalating: bool = False,
+    ) -> list[AuditedFinding]:
+        """Re-check every finding a posting step held back against the hold
+        rule (:mod:`answerable.holds`); return those no trusted record holds.
+
+        Runs once, after every step that holds findings back and before the
+        review is posted and its blocking count taken.  Only findings the
+        gate blocks (:meth:`~answerable.policy.GatePolicy.blocks_finding`)
+        are checked: holding back one that does not block changes no
+        verdict.  Each is checked once, from GitHub's data and Answerable's
+        own records only: the threads (*threads*, read here when ``None``),
+        the reviewer's own review bodies (read only when a nit or
+        suggestion needs them), the issues this run matched or filed, and
+        who wrote the item the dedupe session matched it to.  *reopening*
+        names the threads this run replies on that the defect persists;
+        with *escalating* (a dry run, which escalates nothing) a thread that
+        would escalate the finding to an issue holds it.
+
+        The steps keep their own rules; this is the backstop behind them.
+        The caller posts what it returns, and counts it.
+        """
+        entries = [e for e in withheld if self.gate.blocks_finding(e.finding)]
+        if not entries:
+            return []
+        ctx = self._trust_context(pr_number)
+        if threads is None:
+            try:
+                raw = self._host.get_pr_review_threads(pr_number)
+                threads = self._parse_review_threads(raw) if isinstance(raw, list) else []
+            except Exception:
+                logger.warning(
+                    "Could not read the review threads for the hold audit; no thread "
+                    "holds a finding back", exc_info=True,
+                )
+                threads = []
+        by_id = {t.thread_id: t for t in threads if t.thread_id}
+        held_open = frozenset(reopening)
+        reviews: list[ReviewRecord] | None = None
+        read_reviews = False
+        audited: list[AuditedFinding] = []
+        seen: set[int] = set()
+        for entry in entries:
+            finding = entry.finding
+            if id(finding) in seen:
+                continue
+            seen.add(id(finding))
+            if gate_severity(finding) != "bug" and not read_reviews:
+                read_reviews = True
+                try:
+                    reviews = self._gate_reviews(pr_number)
+                except Exception:
+                    logger.warning(
+                        "Could not read the reviews for the hold audit; no review body "
+                        "holds a finding back", exc_info=True,
+                    )
+            reason = self._hold_reason(
+                entry, ctx, threads, by_id, reviews, held_open, escalating=escalating,
+            )
+            if reason is None:
+                continue
+            logger.info(
+                "Hold audit: %s %s '%s' in %s:%d (held back as %s) — %s",
+                REASONS[reason], gate_severity(finding) or finding.severity, finding.title,
+                finding.file, finding.line, entry.step,
+                "posting it" if not escalating else "counting it as posted",
+            )
+            audited.append(AuditedFinding(finding=finding, step=entry.step, reason=reason))
+        return audited
 
     async def _dedupe(self, pr_number: int, result: ReviewResult) -> None:
         """Drop findings that repeat feedback already on the PR.
@@ -3399,7 +3716,7 @@ class PRReviewer:
                 )
                 result.disputed_matches.append(DuplicateFinding(
                     finding=finding, existing=labels[existing_id], reason=reason,
-                    thread=thread,
+                    thread=thread, item=existing_id, by=feedback.authors.get(existing_id),
                 ))
                 continue
             if (
@@ -3451,7 +3768,7 @@ class PRReviewer:
                 kept.append(finding)
                 result.reposted.append(DuplicateFinding(
                     finding=finding, existing=labels[existing_id], reason=reason,
-                    thread=on_thread,
+                    thread=on_thread, item=existing_id, by=feedback.authors.get(existing_id),
                 ))
                 continue
             if (
@@ -3470,7 +3787,7 @@ class PRReviewer:
             )
             result.duplicates.append(DuplicateFinding(
                 finding=finding, existing=labels[existing_id], reason=reason,
-                thread=on_thread,
+                thread=on_thread, item=existing_id, by=feedback.authors.get(existing_id),
             ))
         result.findings = kept
 
@@ -4829,6 +5146,7 @@ class PRReviewer:
                 issue_num, finding.title,
             )
 
+        self._hold_issue(finding, issue_num)
         reply_body = (
             f"Tracked in #{issue_num} \u2014 this finding was disputed on the "
             f"thread and raised again on a later review, so it is now "
@@ -4877,6 +5195,7 @@ class PRReviewer:
         coverage: Coverage | None = None,
         suppressed: list[ReviewFinding] | None = None,
         disputed_matches: list[DuplicateFinding] | None = None,
+        duplicates: list[DuplicateFinding] | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -4934,6 +5253,14 @@ class PRReviewer:
         returned as ``capped``, and the review body says how many.  Reopened
         threads are never capped.
 
+        Before anything is posted, the hold audit (:meth:`_audit_holds`)
+        re-checks every finding that blocks and that a step above held back
+        (filtered, skipped, escalated) or that the dedupe session dropped
+        (*duplicates*, from :attr:`ReviewResult.duplicates`) against the
+        hold rule (:mod:`answerable.holds`).  Each no trusted record holds
+        is posted as a new finding after all, and returned in ``audited``
+        as well.
+
         Every review body ends with a review marker (:meth:`_review_stamp`);
         *complete* (:attr:`ReviewResult.complete`) is recorded in it, and
         ``None`` records ``complete=0``.  *coverage* (:attr:`ReviewResult.coverage`)
@@ -4944,7 +5271,10 @@ class PRReviewer:
         issues), skipped (existing threads), and resolved as fixed.
         """
         self.partly_posted = None
-        if not findings and not persisting and not fixed and not disputed_matches:
+        if (
+            not findings and not persisting and not fixed and not disputed_matches
+            and not any(self.gate.blocks_finding(d.finding) for d in duplicates or [])
+        ):
             # Nothing to post, so a failed thread read must not fail the run.
             logger.info("No findings to post")
             return PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
@@ -4977,6 +5307,14 @@ class PRReviewer:
             [*(persisting or []), *dispute_persisting], threads, pr_number,
         )
         findings = [*findings, *persist_repost, *dispute_repost]
+        # Every finding the steps below sort; a duplicate among them is not
+        # also audited as one.
+        routed = {
+            id(f) for f in [
+                *findings, *(p.finding for p in persisting or []),
+                *(d.finding for d in disputed_matches or []),
+            ]
+        }
 
         # Resolve threads whose defect is gone, unless a finding of this run
         # matches one.  Done first so no early return below skips it.
@@ -5016,18 +5354,6 @@ class PRReviewer:
         filtered = [f for f in post_disagreement if f not in findings]
         filtered.extend(persist_filtered)
 
-        if not findings and not persist_reopen:
-            logger.info(
-                "No findings left to post — %d filtered, %d escalated",
-                len(filtered), len(disputed),
-            )
-            self.partly_posted = None
-            return PostReviewResult(
-                posted=[], reopened=[], filtered=filtered, skipped=persist_skip,
-                disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable,
-            )
-
         # Categorize remaining findings by review thread state
         if findings:
             new_findings, skip, reopen = self._categorize_by_thread_state(
@@ -5037,22 +5363,59 @@ class PRReviewer:
             new_findings, skip, reopen = [], [], []
         skip.extend(persist_skip)
 
-        # Reply on, and unresolve, resolved threads where the defect persists —
-        # once per thread, whichever path matched it.
+        # Each thread gets one "defect persists" reply, whichever path matched
+        # it; a second finding for it is skipped, as that reply holds it.
+        planned: list[tuple[ReviewFinding, ReviewThread]] = []
+        reopening: set[str] = set()
+        for finding, thread in [*reopen, *persist_reopen]:
+            if thread.thread_id in reopening:
+                skip.append(finding)
+                continue
+            reopening.add(thread.thread_id)
+            planned.append((finding, thread))
+
+        # The hold audit: every blocking finding a step held back is posted
+        # unless a trusted record holds it (answerable.holds).
+        withheld = [
+            *(WithheldFinding(f, "tracked") for f in filtered),
+            *(WithheldFinding(f, "existing-thread") for f in skip),
+            *(WithheldFinding(f, "escalated") for f in disputed),
+            *(
+                WithheldFinding(d.finding, "duplicate", d)
+                for d in duplicates or [] if id(d.finding) not in routed
+            ),
+        ]
+        audited = self._audit_holds(pr_number, withheld, threads, reopening=reopening)
+        if audited:
+            back = {id(a.finding) for a in audited}
+            filtered = [f for f in filtered if id(f) not in back]
+            skip = [f for f in skip if id(f) not in back]
+            disputed = [f for f in disputed if id(f) not in back]
+            new_findings = [*new_findings, *(a.finding for a in audited)]
+
+        if not new_findings and not planned:
+            logger.info(
+                "No findings left to post — %d filtered, %d escalated, %d skipped",
+                len(filtered), len(disputed), len(skip),
+            )
+            self.partly_posted = None
+            return PostReviewResult(
+                posted=[], reopened=[], filtered=filtered, skipped=skip,
+                disputed=disputed, resolved=resolved,
+                unresolvable=unresolvable, audited=audited,
+            )
+
+        # Reply on, and unresolve, resolved threads where the defect persists.
         reopened_findings: list[ReviewFinding] = []
-        reopened_threads: set[str] = set()
         try:
-            for finding, thread in [*reopen, *persist_reopen]:
-                if thread.thread_id in reopened_threads:
-                    skip.append(finding)
-                    continue
-                reopened_threads.add(thread.thread_id)
+            for finding, thread in planned:
                 self._reopen_thread(pr_number, finding, thread)
                 reopened_findings.append(finding)
         except Exception:
             self.partly_posted = PostReviewResult(
                 posted=[], reopened=reopened_findings, filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved, unresolvable=unresolvable,
+                audited=audited,
             )
             raise
 
@@ -5063,7 +5426,7 @@ class PRReviewer:
                 posted=[], reopened=reopened_findings,
                 filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable,
+                unresolvable=unresolvable, audited=audited,
             )
 
         new_findings, capped = self.noise.cap(new_findings)
@@ -5090,6 +5453,7 @@ class PRReviewer:
             self.partly_posted = PostReviewResult(
                 posted=sent, reopened=reopened_findings, filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved, unresolvable=unresolvable, capped=capped,
+                audited=audited,
             )
             if sent:
                 logger.warning(
@@ -5105,7 +5469,7 @@ class PRReviewer:
             posted=new_findings, reopened=reopened_findings,
             filtered=filtered, skipped=skip,
             disputed=disputed, resolved=resolved,
-            unresolvable=unresolvable, capped=capped,
+            unresolvable=unresolvable, capped=capped, audited=audited,
         )
 
     def _review_stamp(
@@ -5289,20 +5653,21 @@ class PRReviewer:
                 or self._raises_own_again(finding, thread, ctx)
                 or self._now_blocks(finding, thread, ctx)
             )
-            if thread is not None and reopens and self._tracking_issue(finding, tracker) is None:
+            issue = self._tracking_issue(finding, tracker) if reopens else None
+            if thread is not None and reopens and issue is None:
                 reopen.append((finding, thread))
                 continue
             holds_thread = thread is not None and (
                 self._is_own_finding_thread(thread, ctx) or self._thread_has_issue_link(thread, ctx)
             )
-            holds = covers and holds_thread
-            if reopens:
+            if issue is not None:
                 logger.info(
                     "Not reopening thread for '%s' in %s — tracked by open issue",
                     finding.title, finding.file,
                 )
+                self._hold_issue(finding, issue.number)
                 filtered.append(finding)
-            elif holds:
+            elif covers and holds_thread:
                 logger.info(
                     "Not reopening thread for '%s' in %s — it is open or issue-linked "
                     "now, and still holds the finding",

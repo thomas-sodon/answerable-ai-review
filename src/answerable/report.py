@@ -206,6 +206,11 @@ class RunReport:
     suppressed: dict[str, int] = field(default_factory=dict)
     capped: int = 0
     not_posted_items: list[ReportItem] = field(default_factory=list)
+    # Blocking findings a posting step held back that the hold audit posted
+    # (answerable.holds), counted by reason (answerable.holds.REASONS keys);
+    # the items, labelled with the reason, are for the job summary.
+    hold_audit: dict[str, int] = field(default_factory=dict)
+    hold_audit_items: list[ReportItem] = field(default_factory=list)
     # Context directories given to the sessions, and linked issues read.
     context_dirs: int = 0
     linked_issues: int | None = None
@@ -313,6 +318,7 @@ class RunReport:
             "refuted_by_rule": dict(self.refuted_by_rule),
             "suppressed": dict(self.suppressed),
             "capped": self.capped,
+            "hold_audit": dict(self.hold_audit),
             "context_dirs": self.context_dirs,
             "linked_issues": self.linked_issues,
             "event": self.event,
@@ -450,6 +456,8 @@ class RunReport:
             (f"Not posted: {REASON_TEXT.get(reason, 'held back')}", str(count))
             for reason, count in held if count
         ]
+        if self.hold_audit:
+            rows.append(("Posted by the hold audit", str(sum(self.hold_audit.values()))))
         stats = self._stats()
         if stats.sessions:
             rows.append(("Claude sessions", str(stats.sessions)))
@@ -472,6 +480,9 @@ class RunReport:
         if self.not_posted_items:
             lines += ["", f"### Not posted by the noise settings ({len(self.not_posted_items)})", ""]
             lines += self._item_lines(self.not_posted_items, limit)
+        if self.hold_audit_items:
+            lines += ["", f"### Posted by the hold audit ({len(self.hold_audit_items)})", ""]
+            lines += self._item_lines(self.hold_audit_items, limit)
         if self.unanswered_items:
             lines += ["", f"### Unanswered findings ({len(self.unanswered_items)})", ""]
             lines += self._item_lines(self.unanswered_items, limit)

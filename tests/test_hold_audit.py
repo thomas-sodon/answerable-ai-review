@@ -1,56 +1,98 @@
-"""A dedupe match in another file is never reopened or escalated there."""
+"""The hold audit: a blocking finding a step held back is posted unless a
+trusted record holds it (answerable.holds, PRReviewer._audit_holds).
+
+One test per withholding path whose input someone untrusted controls (the
+model's dedupe answer, the pull request's author, any commenter, a reply
+shaped like the reviewer's), each showing the finding gets posted; then the
+honest cases, which must hold as before.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from hosts import MAINTAINER, REVIEWER, comment_node, trusted
+from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, comment_node, issue_record, trusted, written
 
-from answerable.identity import Actor
-from answerable.markers import finding_marker
+from answerable import cli
+from answerable.holds import RANK, REASONS, further
+from answerable.identity import Actor, Authorship
+from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER, finding_marker
+from answerable.report import RunReport
 from answerable.review import (
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
     DuplicateFinding,
     PersistingFinding,
+    PostReviewResult,
     PRReviewer,
     ReviewFinding,
     ReviewResult,
     ReviewThread,
+    WithheldFinding,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
+ROBOT = Actor("helper-bot[bot]", True)
 TITLE = "Unchecked divide when computing y"
 OWN = f"\U0001f41b **{TITLE}**\n\nx / 0 raises.\n\n{finding_marker('bug')}"
+OWN_NIT = f"\u270f\ufe0f **Typo in the error message**\n\nrecieve.\n\n{finding_marker('nit')}"
 
 
-def _bug(title: str = TITLE, *, file: str = "app/a.py", line: int = 2) -> ReviewFinding:
+def _bug(
+    title: str = TITLE, *, file: str = "app/a.py", line: int = 2, severity: str = "bug",
+) -> ReviewFinding:
     return ReviewFinding(
-        file=file, line=line, severity="bug", title=title,
+        file=file, line=line, severity=severity, title=title,
         description="y divides by zero", fix_plan="guard x",
     )
 
 
+def _nit(title: str = "Typo in the error message", *, file: str = "app/a.py", line: int = 2) -> ReviewFinding:
+    return _bug(title, file=file, line=line, severity="nit")
+
+
 def _node(
-    *, resolved: bool = False, replies: tuple[tuple[str, Actor], ...] = (),
+    thread_id: str = "PRRT_0", body: str = OWN, *, by: Actor = REVIEWER, resolved: bool = False,
+    outdated: bool = False, path: str = "app/a.py", line: int = 2, comment_id: int = 100,
+    replies: tuple[tuple[str, Actor], ...] = (), edited_by: Actor | None = None,
+    resolved_by: Actor | None = None,
 ) -> dict[str, Any]:
-    root = comment_node(OWN, by=REVIEWER, databaseId=100, path="app/a.py", line=2)
-    return {
-        "id": "PRRT_0", "isResolved": resolved, "isOutdated": False,
+    root = comment_node(body, by=by, edited_by=edited_by, databaseId=comment_id, path=path, line=line)
+    node: dict[str, Any] = {
+        "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
         "comments": {"nodes": [root, *(comment_node(b, by=a) for b, a in replies)]},
     }
+    if resolved_by is not None:
+        node["resolvedBy"] = {"__typename": "Bot" if resolved_by.is_bot else "User",
+                              "login": resolved_by.login.removesuffix("[bot]")}
+    return node
 
 
-def _host(nodes: list[dict[str, Any]]) -> MagicMock:
+def _host(
+    nodes: list[dict[str, Any]], *, issues: list[dict[str, Any]] | None = None,
+    bodies: list[str] | None = None, push: dict[str, bool] | None = None,
+) -> MagicMock:
     host = MagicMock()
     host.get_pr_review_threads.return_value = nodes
-    host.list_issues.return_value = []
-    host.get_pr_review_bodies.return_value = []
+    host.list_issues.return_value = issues or []
+    host.get_pr_review_bodies.return_value = bodies or []
     host.get_pr_comment_bodies.return_value = []
     host.unresolve_review_thread.return_value = True
     host.create_issue.return_value = 99
-    return trusted(host)
+    trusted(host)
+    access = {MAINTAINER.login: True, **(push or {})}
+    host.get_push_permission.side_effect = lambda login: access.get(login, False)
+    return host
+
+
+def _reviewer(host: MagicMock, settings: Settings | None = None) -> PRReviewer:
+    return PRReviewer("owner/repo", code_host=host, verify_findings=False, settings=settings)
 
 
 def _thread(node: dict[str, Any]) -> ReviewThread:
@@ -58,8 +100,283 @@ def _thread(node: dict[str, Any]) -> ReviewThread:
     return thread
 
 
-def _reviewer(host: MagicMock) -> PRReviewer:
-    return PRReviewer("owner/repo", code_host=host, verify_findings=False)
+def _dup(
+    finding: ReviewFinding, *, by: Actor | None = REVIEWER, item: str = "T0",
+    node: dict[str, Any] | None = None, edited_by: Actor | None = None,
+) -> DuplicateFinding:
+    return DuplicateFinding(
+        finding=finding, existing=f"{item} (item)", reason="same",
+        thread=_thread(node) if node is not None else None, item=item,
+        by=written(by, edited_by=edited_by) if by is not None else None,
+    )
+
+
+def _post(
+    host: MagicMock, findings: list[ReviewFinding] | None = None, *,
+    duplicates: list[DuplicateFinding] | None = None,
+    persisting: list[PersistingFinding] | None = None,
+    disputed: list[DuplicateFinding] | None = None,
+    settings: Settings | None = None,
+) -> PostReviewResult:
+    return _reviewer(host, settings).post_review(
+        1, findings or [], "S", diff=None, persisting=persisting, disputed_matches=disputed,
+        duplicates=duplicates,
+    )
+
+
+def _posted_bodies(host: MagicMock) -> list[str]:
+    bodies: list[str] = []
+    for call in host.post_pr_review.call_args_list:
+        payload = call.args[1]
+        bodies.append(payload.get("body", ""))
+        bodies.extend(c["body"] for c in payload.get("comments", []))
+    return bodies
+
+
+def _reasons(result: PostReviewResult) -> list[str]:
+    return [a.reason for a in result.audited]
+
+
+# ------------------------------------------------------------------
+# The reasons
+# ------------------------------------------------------------------
+
+
+def test_reasons_are_fixed_words_ranked_by_how_far_a_record_got() -> None:
+    assert list(REASONS) == ["no-record", "untrusted", "elsewhere", "not-gating"]
+    assert all(text.startswith("posted: ") for text in REASONS.values())
+    assert further("untrusted", "elsewhere") == "elsewhere"
+    assert further("not-gating", "no-record") == "not-gating"
+    assert RANK["no-record"] < RANK["not-gating"]
+
+
+# ------------------------------------------------------------------
+# One test per withholding path: untrusted provenance gets posted
+# ------------------------------------------------------------------
+
+
+class TestDedupeThreadHolds:
+    """_dedupe -> _holds_finding: the dedupe session (model text) chose the item."""
+
+    def test_own_thread_in_another_file_does_not_hold_a_bug(self) -> None:
+        host = _host([_node()])
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [bug]
+        assert _reasons(result) == ["elsewhere"]
+
+    def test_own_thread_far_from_the_line_does_not_hold_a_bug(self) -> None:
+        host = _host([_node()])
+        bug = _bug("Leaked file handle", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
+
+    def test_a_thread_whose_root_the_pr_author_wrote_holds_nothing(self) -> None:
+        node = _node(by=PR_AUTHOR)
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=PR_AUTHOR, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
+
+    def test_the_reviewers_root_edited_by_someone_else_holds_nothing(self) -> None:
+        node = _node(edited_by=PR_AUTHOR)
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, node=node, edited_by=PR_AUTHOR)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
+
+    def test_a_cited_thread_gone_by_posting_time_holds_nothing(self) -> None:
+        host = _host([])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [bug] and _reasons(result) == ["no-record"]
+
+    def test_a_nit_on_a_thread_the_reviewer_resolved_as_fixed_is_posted(self) -> None:
+        node = _node(
+            body=OWN_NIT, resolved=True, resolved_by=REVIEWER,
+            replies=((f"{_AUTO_RESOLVED_MARKER}: fixed in abc.", REVIEWER),),
+        )
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, node=node)])
+        assert result.posted == [nit] and _reasons(result) == ["not-gating"]
+
+    def test_an_open_thread_whose_root_does_not_block_holds_no_blocking_finding(self) -> None:
+        # Posted as pre-existing under pre_existing = "non-blocking"; found again
+        # as new code. The dedupe left it as a plain duplicate of a resolved thread.
+        body = f"\u270f\ufe0f **Typo in the error message**\n\nrecieve.\n\n{finding_marker('nit', pre_existing=True)}"
+        node = _node(body=body, resolved=True)
+        host = _host([node])
+        nit = _nit()
+        settings = Settings().replace(pre_existing="non-blocking", fail_on="nit")
+        result = _post(host, duplicates=[_dup(nit, node=node)], settings=settings)
+        assert result.posted == [nit] and _reasons(result) == ["not-gating"]
+
+
+class TestReopeningHold:
+    """_dedupe: held because another finding of the run reopens that thread."""
+
+    def test_a_reopened_thread_at_another_place_holds_nothing(self) -> None:
+        node = _node(resolved=True)
+        host = _host([node])
+        persisting = PersistingFinding(finding=_bug(), thread=_thread(node), existing="T0", reason="same")
+        other = _bug("Leaked file handle", line=40)
+        result = _post(host, persisting=[persisting], duplicates=[_dup(other, node=node)])
+        assert result.reopened == [persisting.finding]
+        assert result.posted == [other] and _reasons(result) == ["elsewhere"]
+
+
+class TestIssueLinkHold:
+    """_dedupe and _categorize_by_thread_state: a thread an issue link tracks."""
+
+    def test_a_link_the_pr_author_wrote_holds_nothing(self) -> None:
+        node = _node(by=PR_AUTHOR, replies=(("Tracked in #12", PR_AUTHOR),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=PR_AUTHOR, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
+
+    def test_a_maintainers_link_on_a_thread_in_another_file_holds_nothing(self) -> None:
+        node = _node(by=OUTSIDER, path="app/b.py", replies=(("See #12", MAINTAINER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
+
+    def test_a_link_by_someone_without_push_access_holds_nothing(self) -> None:
+        node = _node(by=OUTSIDER, replies=(("See #12", OUTSIDER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
+
+
+class TestReviewBodyHold:
+    """_dedupe -> _overflow_holds: one of the reviewer's review bodies."""
+
+    def _body(self, line: str) -> str:
+        return f"Summary\n\n{_OVERFLOW_SENTINEL_OPEN}\n{line}\n{_OVERFLOW_SENTINEL_CLOSE}"
+
+    def test_a_body_without_a_line_at_its_place_holds_nothing(self) -> None:
+        host = _host([], bodies=["Summary only, no Additional findings."])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, item="R0")])
+        assert result.posted == [nit] and _reasons(result) == ["no-record"]
+
+    def test_a_body_someone_else_wrote_holds_nothing(self) -> None:
+        host = _host([], bodies=["Summary"])
+        host.get_pr_reviews.side_effect = None
+        host.get_pr_reviews.return_value = []
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=PR_AUTHOR, item="R0")])
+        assert result.posted == [nit] and _reasons(result) == ["untrusted"]
+
+
+class TestPersonHold:
+    """_dedupe -> _person_with_push: an item by a person with push access."""
+
+    @pytest.mark.parametrize(("by", "edited_by"), [
+        (PR_AUTHOR, None),       # the pull request's author
+        (OUTSIDER, None),        # any commenter, without push access
+        (ROBOT, None),           # a bot
+        (MAINTAINER, OUTSIDER),  # a maintainer's comment someone else edited
+    ], ids=["pr-author", "commenter", "bot", "edited"])
+    def test_an_untrusted_item_holds_no_blocking_nit(self, by: Actor, edited_by: Actor | None) -> None:
+        host = _host([], push={ROBOT.login: True})
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=by, item="C0", edited_by=edited_by)])
+        assert result.posted == [nit] and _reasons(result) == ["untrusted"]
+
+    def test_a_maintainers_comment_holds_no_bug(self) -> None:
+        host = _host([])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=MAINTAINER, item="C0")])
+        assert result.posted == [bug] and _reasons(result) == ["not-gating"]
+
+    def test_a_maintainers_thread_at_another_place_holds_no_nit(self) -> None:
+        node = _node(by=MAINTAINER, body="typo here", path="app/b.py")
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=MAINTAINER, node=node)])
+        assert result.posted == [nit] and _reasons(result) == ["elsewhere"]
+
+    def test_an_item_whose_author_is_unknown_holds_nothing(self) -> None:
+        host = _host([])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=None, item="C0")])
+        assert result.posted == [nit] and _reasons(result) == ["untrusted"]
+
+
+class TestThreadStateSkips:
+    """_categorize_by_thread_state: the title matcher's skip of the reviewer's own thread."""
+
+    def test_an_own_root_not_shaped_like_a_finding_holds_nothing(self) -> None:
+        # The replies check never asks for an answer to it.
+        node = _node(body=f"**{TITLE}**\n\nx / 0 raises.")
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [bug] and _reasons(result) == ["no-record"]
+        assert result.audited[0].step == "existing-thread"
+
+    def test_a_nit_on_a_thread_the_reviewer_resolved_as_fixed_is_posted(self) -> None:
+        node = _node(
+            body=OWN_NIT, resolved=True, resolved_by=REVIEWER,
+            replies=((f"{_AUTO_RESOLVED_MARKER}: fixed in abc.", REVIEWER),),
+        )
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, [nit])
+        assert result.posted == [nit] and _reasons(result) == ["not-gating"]
+        assert result.skipped == []
+
+    def test_a_defect_persists_reply_someone_else_wrote_does_not_make_an_outdated_thread_hold(self) -> None:
+        node = _node(outdated=True, replies=((f"{_DEFECT_PERSISTS_MARKER} in the current PR", PR_AUTHOR),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        # Raised again on its own thread (a "defect persists" reply), never held back.
+        assert result.reopened == [bug] and result.audited == []
+
+
+class TestTrackedAndEscalated:
+    """_filter_tracked_findings, _escalate: held only by the issue this run found or filed."""
+
+    def test_a_tracked_finding_no_issue_of_this_run_tracks_is_posted(self) -> None:
+        host = _host([])
+        reviewer = _reviewer(host)
+        bug = _bug()
+        audited = reviewer._audit_holds(1, [WithheldFinding(bug, "tracked")], [])
+        assert [(a.finding, a.step, a.reason) for a in audited] == [(bug, "tracked", "no-record")]
+
+    def test_an_escalated_finding_no_issue_of_this_run_tracks_is_posted(self) -> None:
+        host = _host([])
+        reviewer = _reviewer(host)
+        bug = _bug()
+        audited = reviewer._audit_holds(1, [WithheldFinding(bug, "escalated")], [])
+        assert [a.reason for a in audited] == ["no-record"]
+
+    def test_an_issue_the_pr_author_opened_tracks_nothing(self) -> None:
+        host = _host([])
+        host.list_open_issues.side_effect = None
+        host.list_open_issues.return_value = [issue_record(
+            5, f"{TITLE} in app/a.py", "app/a.py: unchecked divide computing y",
+            by=written(PR_AUTHOR), labels=("ai-review",),
+        )]
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [bug] and result.filtered == []
+
+    def test_a_finding_that_does_not_block_is_not_audited(self) -> None:
+        host = _host([])
+        reviewer = _reviewer(host, Settings().replace(fail_on="bug"))
+        nit = _nit()
+        assert reviewer._audit_holds(1, [WithheldFinding(nit, "tracked")], []) == []
+
+
+# ------------------------------------------------------------------
+# Defects found while inventorying: fixed at the source
+# ------------------------------------------------------------------
 
 
 class TestDedupeChoiceInAnotherFile:
@@ -71,7 +388,7 @@ class TestDedupeChoiceInAnotherFile:
         host = _host([node])
         bug = _bug("Leaked file handle", file="app/b.py", line=40)
         entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
-        result = _reviewer(host).post_review(1, [], "S", diff=None, disputed_matches=[entry])
+        result = _post(host, disputed=[entry])
         host.create_issue.assert_not_called()
         host.reply_to_review_comment.assert_not_called()
         assert result.posted == [bug] and result.disputed == []
@@ -81,7 +398,7 @@ class TestDedupeChoiceInAnotherFile:
         host = _host([node])
         bug = _bug("Leaked file handle", file="app/b.py", line=40)
         persisting = PersistingFinding(finding=bug, thread=_thread(node), existing="T0", reason="same")
-        result = _reviewer(host).post_review(1, [], "S", diff=None, persisting=[persisting])
+        result = _post(host, persisting=[persisting])
         host.reply_to_review_comment.assert_not_called()
         host.unresolve_review_thread.assert_not_called()
         assert result.posted == [bug] and result.reopened == []
@@ -89,7 +406,8 @@ class TestDedupeChoiceInAnotherFile:
     @pytest.mark.asyncio
     async def test_the_dedupe_does_not_reopen_a_thread_in_another_file(self) -> None:
         node = _node(resolved=True)
-        reviewer = _reviewer(_host([node]))
+        host = _host([node])
+        reviewer = _reviewer(host)
         bug = _bug("Leaked file handle", file="app/b.py", line=40)
         result = ReviewResult(findings=[bug])
         answer = {"duplicates": [{"id": 0, "existing": "T0", "reason": "same"}]}
@@ -97,3 +415,172 @@ class TestDedupeChoiceInAnotherFile:
         with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
             await reviewer._dedupe(1, result)
         assert result.persisting == [] and result.disputed_matches == []
+        # Held as a duplicate of the reviewer's own thread; the audit posts it.
+        posted = reviewer.post_review(1, result.findings, "S", diff=None, duplicates=result.duplicates)
+        assert posted.posted == [bug] and _reasons(posted) == ["elsewhere"]
+
+
+# ------------------------------------------------------------------
+# The honest cases hold as before
+# ------------------------------------------------------------------
+
+
+class TestHonestCases:
+    def test_a_finding_on_the_reviewers_open_thread_is_never_posted_twice(self) -> None:
+        host = _host([_node()])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [] and result.skipped == [bug] and result.audited == []
+        host.post_pr_review.assert_not_called()
+
+    def test_a_dedupe_match_to_the_reviewers_open_thread_holds(self) -> None:
+        host = _host([_node()])
+        bug = _bug("Division by zero when y is computed", line=4)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [] and result.audited == []
+        host.post_pr_review.assert_not_called()
+
+    def test_a_reworded_bug_on_the_reviewers_outdated_thread_it_raised_again_holds(self) -> None:
+        node = _node(outdated=True, line=90, replies=(
+            (f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n\U0001f41b **Division by zero**\n\nx", REVIEWER),
+        ))
+        host = _host([node])
+        bug = _bug("Division by zero", line=2)
+        result = _post(host, duplicates=[_dup(bug, node=node)])
+        assert result.posted == [] and result.audited == []
+
+    def test_a_maintainers_duplicate_still_holds_a_nit(self) -> None:
+        host = _host([])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=MAINTAINER, item="C0")])
+        assert result.posted == [] and result.audited == []
+        host.post_pr_review.assert_not_called()
+
+    def test_a_maintainers_thread_at_the_findings_place_holds_a_nit(self) -> None:
+        node = _node(by=MAINTAINER, body="typo here")
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, duplicates=[_dup(nit, by=MAINTAINER, node=node)])
+        assert result.posted == [] and result.audited == []
+
+    def test_a_tracked_escalation_issue_the_reviewer_opened_still_holds(self) -> None:
+        bug = _bug()
+        issue = {
+            "number": 7, "title": f"AI Review: {TITLE}",
+            "body": "## Review Finding (PR #1)\n\n- **File:** `app/a.py`\n- **Line:** 2\n",
+            "labels": [{"name": "ai-review"}],
+        }
+        host = _host([], issues=[issue])
+        host.list_open_issues.side_effect = None
+        host.list_open_issues.return_value = [dataclasses.replace(
+            _issue_record(issue), by=Authorship(author=REVIEWER, edited=False), title_by=REVIEWER,
+        )]
+        result = _post(host, [bug])
+        assert result.filtered == [bug] and result.posted == [] and result.audited == []
+
+    def test_an_escalated_finding_still_holds(self) -> None:
+        node = _node(replies=(("Could not prove this defect: x is never 0.", MAINTAINER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.disputed == [bug] and result.posted == [] and result.audited == []
+        host.create_issue.assert_called_once()
+
+    def test_a_reopened_thread_holds_the_second_finding_at_its_place(self) -> None:
+        node = _node(resolved=True)
+        host = _host([node])
+        first, second = _bug(), _bug("Unchecked divide when computing y again", line=3)
+        persisting = [
+            PersistingFinding(finding=first, thread=_thread(node), existing="T0", reason="same"),
+            PersistingFinding(finding=second, thread=_thread(node), existing="T0", reason="same"),
+        ]
+        result = _post(host, persisting=persisting)
+        assert result.reopened == [first] and result.skipped == [second] and result.audited == []
+        host.reply_to_review_comment.assert_called_once()
+
+    def test_a_nit_on_a_thread_a_person_resolved_stays_held(self) -> None:
+        node = _node(body=OWN_NIT, resolved=True, resolved_by=MAINTAINER)
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, [nit])
+        assert result.skipped == [nit] and result.posted == [] and result.audited == []
+
+    def test_carry_forward_on_an_unchanged_diff_still_holds(self) -> None:
+        import test_carry as carry_tests
+
+        settings = carry_tests._settings()
+        host = carry_tests._host()
+        held = ReviewFinding(
+            file="a.py", line=2, severity="nit", title="Typo in the error message",
+            description="d", fix_plan="f",
+        )
+        PRReviewer("o/r", code_host=host, settings=settings).post_review(
+            1, [carry_tests._finding()], "Summary", diff=carry_tests.DIFF, head_sha=carry_tests.SHA,
+            complete=True, duplicates=[_dup(held, by=MAINTAINER, item="C0")],
+        )
+        reviews = carry_tests._posted_reviews(host)
+        result, full = _run(carry_tests._run_review(carry_tests._host(reviews), settings))
+        assert result.carried_forward is not None
+        full.assert_not_awaited()
+
+
+def _issue_record(issue: dict[str, Any]) -> Any:
+    return issue_record(issue["number"], issue["title"], issue["body"], labels=("ai-review",))
+
+
+def _run(coro: Any) -> Any:
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+# ------------------------------------------------------------------
+# Dry run, run record and job summary
+# ------------------------------------------------------------------
+
+
+class TestReporting:
+    def test_a_dry_run_counts_what_the_audit_would_post(self) -> None:
+        host = _host([_node()])
+        reviewer = _reviewer(host)
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = ReviewResult(findings=[], duplicates=[_dup(bug, node=_node())])
+        audited = cli._dry_run_audit(reviewer, 1, result, [], set())
+        assert [(a.finding, a.reason) for a in audited] == [(bug, "elsewhere")]
+
+    def test_a_dry_run_counts_a_disputed_thread_that_would_escalate_as_holding(self) -> None:
+        node = _node(replies=(("Could not prove this defect: x is never 0.", MAINTAINER),))
+        host = _host([node])
+        reviewer = _reviewer(host)
+        bug = _bug()
+        entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
+        result = ReviewResult(findings=[])
+        withheld = [WithheldFinding(bug, "existing-thread", entry)]
+        assert cli._dry_run_audit(reviewer, 1, result, withheld, set()) == []
+
+    def test_the_run_record_and_summary_say_why(self, caplog: pytest.LogCaptureFixture) -> None:
+        host = _host([_node()])
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        with caplog.at_level(logging.INFO, logger="answerable"):
+            result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert REASONS["elsewhere"] in caplog.text
+        report = RunReport()
+        cli._note_hold_audit(result.audited, logging.getLogger("answerable.cli"), report)
+        assert report.record()["hold_audit"] == {"elsewhere": 1}
+        summary = report.summary_markdown()
+        assert "Posted by the hold audit" in summary and "elsewhere" in summary
+        assert "Leaked file handle" in summary
+
+    def test_a_restored_finding_counts_toward_the_blocking_count(self) -> None:
+        host = _host([_node()])
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert cli._blocking(Settings(), result.posted, result.reopened) == [bug]
+
+    def test_restored_findings_go_through_max_findings_but_a_bug_never_does(self) -> None:
+        host = _host([])
+        nits = [_nit(f"Typo number {n} in the message", line=10 * n + 2) for n in range(3)]
+        settings = Settings().replace(max_findings=1)
+        result = _post(host, duplicates=[_dup(n, by=OUTSIDER, item="C0") for n in nits], settings=settings)
+        assert len(result.posted) == 1 and len(result.capped) == 2
+        assert len(result.audited) == 3

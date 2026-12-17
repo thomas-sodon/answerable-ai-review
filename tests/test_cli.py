@@ -1286,7 +1286,7 @@ class TestRunRecord:
             "coverage_complete": None,
             "skipped_reason": None, "config_source": "none", "provider": "anthropic",
             "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
-            "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0,
+            "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0, "hold_audit": {},
             "context_dirs": 0, "linked_issues": None, "event": None,
             "carried_forward_from": None, "command": None, "command_result": None,
             "exports": [], "transcript_files": 0,
