@@ -271,6 +271,9 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   A bug that repeats a *resolved* thread is still broken, so instead of
   being dropped it reopens that thread when the thread is Answerable's own,
   and is posted otherwise (see below). When unsure, it keeps the finding.
+  The session's match is never trusted on its own: a last check posts any
+  finding that fails the check whose match is not at its place or no longer
+  gates it (see [The hold audit](docs/REFERENCE.md#the-hold-audit)).
   Turn it off with `dedupe-findings: false`.
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
@@ -372,7 +375,12 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   push access; a bug, only by Answerable's own threads or a thread linked to
   an issue. A finding that doesn't fail the check (below `fail-on`) is also
   held back by anyone else's feedback it repeats. None of them counts when
-  the PR's author wrote it or someone else edited it. Answerable reads every
+  the PR's author wrote it or someone else edited it. Before posting, one
+  last check re-reads every finding that fails the check and that a step
+  held back, from GitHub's data and Answerable's own records only: a thread
+  must be at the finding's place and still gate it, an issue must be one
+  this run matched or filed for it, and anything else is posted after all
+  ([The hold audit](docs/REFERENCE.md#the-hold-audit)). Answerable reads every
   page of what it decides on, and fails rather than act on part. Give it its own
   identity (the default `github-token` is fine), the same in the review and
   replies jobs: if it posts as the PR's author, nothing on the PR holds back

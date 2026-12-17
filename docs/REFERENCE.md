@@ -836,6 +836,12 @@ different severity, folded into a broader comment, or already resolved.
 - A bug here, and when posting reopens a thread, is one by the severity the
   gate judges ([Gate policy](#gate-policy)): a finding the verifier revised
   down from a bug still counts as one.
+- What the session matched a finding to holds it back only after the
+  [hold audit](#the-hold-audit) agrees: a bug it ties to one of the
+  reviewer's own threads somewhere else in the file (further than 5 lines,
+  with another title) or in another file is posted, and one it ties to a
+  thread in another file is never reopened or escalated there. `--dry-run`
+  prints what the audit would post under *Posted by the hold audit*.
 - Findings that the title matcher already ties to one of the reviewer's own
   threads are not sent: posting still applies its deterministic skip,
   *defect persists* re-flag and disputed-finding escalation to them. A
@@ -1291,11 +1297,66 @@ Nor does it when either identity can't be read.
   review bodies whose *Additional findings* lines at its place fail the
   check too, or of an item by a person with push access, as for an issue
   link; one that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+  The [hold audit](#the-hold-audit) then checks the item is at the
+  finding's place and still gates it.
 
 Every read that decides one of these, or what the reply-coverage gate counts,
 reads every page of reviews, review threads and their replies, and comments.
 A pull request that needs more than 50 pages of 100 for one of them fails
 the run instead of being read in part.
+
+### The hold audit
+
+Each step above holds findings back by its own rules, and several lean on
+something an untrusted party wrote: the dedupe session's choice of item,
+the title it reworded, a reply shaped like the reviewer's. So after every
+step, and before the review is posted and its blocking count taken, one
+check re-reads every finding that fails the check ([`fail-on`](#gate-policy),
+`pre-existing`) and that a step held back: dropped as a duplicate, skipped
+for an existing thread, left to an issue, or escalated. It reads only what
+GitHub says (paths, lines, authors, edits, resolved and outdated states)
+and what Answerable wrote (signed or unedited markers, the reviewer's own
+roots and replies, the issues this run matched or filed), never the
+model's words, the pull request author's or a commenter's. A finding stays
+held back only when one of these records carries it and keeps the gate
+honest:
+
+- **One of the reviewer's own records.** A finding thread of the
+  reviewer's own (its root the reviewer wrote, shaped like a finding,
+  edited by nobody else) at the finding's place: the same file, and lines
+  at most 5 apart, or the title matcher's match (which compares no line on
+  an outdated thread), or the title of a *defect persists* reply of the
+  reviewer's own there. It must still gate the finding: its root's
+  recorded severity and `pre` fail the check, or the reviewer's own last
+  reply on it says the defect persists, or this run replies on it that it
+  does. An outdated open thread holds a bug only with that reply; a
+  resolved one never holds a bug (a bug found again reopens it), and holds
+  nothing once the reviewer itself resolved it as fixed. Or,
+  for a nit or suggestion, *Additional findings* lines of the reviewer's
+  own review bodies at its place that all fail the check.
+- **A person's item.** For a nit or suggestion only, never a bug: the item
+  the dedupe session matched it to, by a person with push access who is
+  not a bot, not the reviewer and not the pull request's author, edited by
+  nobody else; a thread of theirs, or a reply on one, must be at the
+  finding's place. Or a thread at its place that such a person's reply
+  links to an issue.
+- **An issue.** One this run found tracking the finding (as above), or
+  filed for it when it escalated the finding; or a thread at the finding's
+  place that the reviewer's own *Tracked in #N* reply links.
+- **What the rules above promise besides.** A nit or suggestion found again
+  on the reviewer's own outdated open thread, or on its own resolved
+  thread a person resolved, is not posted again when the thread's root
+  fails the check too; a dry run counts a finding its own disputed thread
+  would escalate as escalated.
+
+Anything else is posted after all, as a new finding (`max-findings` applies
+to it, so never to a bug), and counts toward the run's blocking count. The
+log, the [run record](#run-record) (`hold_audit`) and the job summary
+(*Posted by the hold audit*) say why, in fixed words: `no-record` (no
+trusted record carries it), `untrusted` (what held it back is not a trusted
+record), `elsewhere` (it is about another place) or `not-gating` (it no
+longer gates the finding). A finding that doesn't fail the check is not
+re-read: holding it back changes no verdict.
 
 ### Markers
 
@@ -1698,6 +1759,7 @@ review:
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |
 | `capped` | New findings left out past `max_findings` |
+| `hold_audit` | Findings a posting step held back that the [hold audit](#the-hold-audit) posted, by reason: `no-record`, `untrusted`, `elsewhere`, `not-gating` |
 | `context_dirs` | Context directories given to the sessions |
 | `linked_issues` | Linked issues the sessions saw; `null` if no review ran |
 | `event` | `GITHUB_EVENT_NAME`, such as `pull_request` or `merge_group`; `null` outside GitHub Actions and with `--local` |
@@ -2252,6 +2314,18 @@ Before posting, the reviewer filters findings against the PR's current state:
   starts like one of the reviewer's own (*defect persists*, *resolved
   automatically*, *Tracked in #N*) is never a dispute, whoever wrote it: the
   first two quote the model's words, which may hold the phrase;
+- the dedupe session reopens, or escalates on, only a thread in the
+  finding's own file: one it ties to a thread in another file is not
+  reopened (the *defect persists* reply names no file) nor escalated there
+  (its *Tracked in #N* reply would then count as tracking that thread's own
+  finding), and is posted as new instead;
+- a nit or suggestion that fails the check and matches one of the reviewer's
+  own resolved threads is skipped only while that thread still gates it: not
+  when the reviewer itself resolved the thread as fixed, nor when the
+  thread's root recorded a severity or `pre` that passes the check;
+- last, the [hold audit](#the-hold-audit) re-checks every finding that fails
+  the check and that one of these rules held back, and posts each that no
+  trusted record holds;
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.
