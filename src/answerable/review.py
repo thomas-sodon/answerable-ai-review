@@ -57,10 +57,55 @@ _ISSUE_TITLE_PREFIX = "AI Review:"
 # unless told otherwise.
 _ISSUE_LIMIT = 1_000
 
-# Matches GitHub issue references: full URLs or #NNN shorthand.
-_ISSUE_LINK_RE = re.compile(
-    r"(?:https?://github\.com/[^/]+/[^/]+/issues/\d+|#\d+)",
+# A line that opens with "Tracked in #12", "Tracked: owner/repo#12" or "tracked as
+# issue [#12](<issue URL>)", after an optional list marker, checkbox and emphasis.
+# Only there: further on, the sentence may be about something else ("the other
+# callers are tracked in #12") or deny it ("not tracked in #12").  A question
+# isn't one either.  Anyone can post a long comment, so runs of markup are
+# possessive ("*+") and the other repeats bounded.
+_TRACKED_RE = re.compile(
+    r"(?P<item>(?:[-*+]|\d{1,9}[.)])\s+)?(?:\[[xX]\]\s+)?[*_(]*+"
+    r"tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_:]*+\s+(?:(?:github\s+)?issue\s+)?[`*_]*+"
+    r"(?:(?:\[[^\]]{0,300}\]\()?<?https?://github\.com/[^/\s]+/[^/\s]+/issues/\d++"
+    r"|\[?`?(?:[\w.-]+/[\w.-]+)?#\d++)(?![^\W_])"
+    r"(?!\S{0,200}(?<![.!])(?:\s[^.!?(\u2014\u2013-]{0,200})?\?(?!\w))",
+    re.IGNORECASE,
 )
+
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])\s+")
+# A line that opens a code block.  Backticks later on the line make it inline code.
+_FENCE_OPEN_RE = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+
+
+def _says_tracked(body: str) -> bool:
+    """Whether a comment says that an issue tracks the finding it is about.
+
+    Any other mention of an issue or PR ("Fixed by #42", "the same shape as
+    #12") is only that, and so is code.  The line has to start a paragraph or list
+    item or follow a finished one, so that a sentence wrapped before "tracked"
+    isn't cut in two.
+    """
+    previous = fence = ""
+    in_list = False  # indented text belongs to the item, and isn't code
+    for raw in body.splitlines():
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        marker = _LIST_MARKER_RE.match(line)
+        in_list = in_list or marker is not None
+        if opened := _FENCE_OPEN_RE.match(line, marker.end() if marker else 0):
+            fence, previous = opened[0], ""
+            continue
+        if not previous and not in_list and raw.expandtabs(4).startswith("    "):
+            continue
+        match = _TRACKED_RE.match(line)
+        if match and (not previous or previous.endswith((".", "!")) or match["item"]):
+            return True
+        previous = line
+    return False
+
 
 # Filler words stripped from finding titles before fuzzy duplicate detection.
 # Drops only meta-vocabulary (articles, prepositions, review filler), never
@@ -867,7 +912,6 @@ class ReviewThread:
     comment_id: int      # REST numeric ID for in_reply_to
     path: str            # File path
     body: str            # Root comment body text
-    all_bodies: str      # Concatenated text of all comments in the thread
     reply_bodies: list[str] = field(default_factory=list)  # Individual reply bodies (excludes root)
     is_resolved: bool = False
     is_outdated: bool = False  # True when the commented code has changed
@@ -1117,7 +1161,6 @@ class PRReviewer:
             if not comments:
                 continue
             root = comments[0]
-            all_bodies = "\n".join(c.get("body") or "" for c in comments)
             reply_bodies = [c.get("body") or "" for c in comments[1:]]
             raw_line = root.get("line")
             if raw_line is None:
@@ -1128,7 +1171,6 @@ class PRReviewer:
                 comment_id=_safe_int(root.get("databaseId")),
                 path=root.get("path") or "",
                 body=root.get("body") or "",
-                all_bodies=all_bodies,
                 reply_bodies=reply_bodies,
                 is_resolved=bool(node.get("isResolved", False)),
                 is_outdated=bool(node.get("isOutdated", False)),
@@ -1227,8 +1269,18 @@ class PRReviewer:
 
     @staticmethod
     def _thread_has_issue_link(thread: ReviewThread) -> bool:
-        """Return ``True`` if any comment in *thread* references a GitHub issue."""
-        return bool(_ISSUE_LINK_RE.search(thread.all_bodies or ""))
+        """Return ``True`` if a comment in *thread* says an issue tracks it
+        (:func:`_says_tracked`).
+
+        The reviewer's own finding never does, nor do its replies that repeat it
+        or say why it is fixed: an issue named there is part of the defect.
+        """
+        return any(
+            _says_tracked(body)
+            for body in (thread.body or "", *thread.reply_bodies)
+            if not _AI_FINDING_RE.match(body)
+            and not body.startswith((_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER))
+        )
 
     @classmethod
     def _persists_on_resolved(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
@@ -2204,10 +2256,6 @@ class PRReviewer:
                     )
                 continue
             thread.reply_bodies.append(reply_body)
-            thread.all_bodies = (
-                f"{thread.all_bodies}\n{reply_body}" if thread.all_bodies
-                else reply_body
-            )
             thread.is_resolved = True
             logger.info("Resolved fixed thread for '%s' in %s", title, thread.path)
             resolved_ids.add(thread.thread_id)
@@ -2676,10 +2724,6 @@ class PRReviewer:
             # Mirror the just-posted reply into the in-memory thread state, so
             # later steps see the issue link (#stale-issue-link guard).
             thread.reply_bodies.append(reply_body)
-            thread.all_bodies = (
-                f"{thread.all_bodies}\n{reply_body}" if thread.all_bodies
-                else reply_body
-            )
             escalated.append(finding)
 
         return remaining, escalated

@@ -285,7 +285,7 @@ def test_persisting_alongside_new_findings() -> None:
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
     ([], "thread gone"),
     ([_node("PRRT_h", HUMAN, resolved=False)], "already reopened"),
-    ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked now"),
+    ([_node("PRRT_h", HUMAN, replies=("Tracked in #40",))], "issue-linked now"),
 ])
 def test_persisting_rechecked_against_fresh_threads(
     fresh_nodes: list[dict[str, Any]], reason: str,
@@ -448,7 +448,7 @@ def test_a_thread_taken_by_a_tracked_finding_holds_back_no_other() -> None:
 def _thread(**kwargs: Any) -> ReviewThread:
     defaults: dict[str, Any] = {
         "thread_id": "T", "comment_id": 1, "path": "a.py", "body": HUMAN,
-        "all_bodies": "", "reply_bodies": [],
+        "reply_bodies": [],
     }
     defaults.update(kwargs)
     return ReviewThread(**defaults)

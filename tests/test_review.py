@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from answerable.github import GitHubError
-from answerable.markers import _FIXED_LOCALLY_MARKER
+from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER, _FIXED_LOCALLY_MARKER
 from answerable.review import (
     _AI_FINDING_RE,
     _OVERFLOW_ACK_SENTINEL,
@@ -1911,14 +1911,14 @@ def _make_thread(
     is_resolved: bool = False,
     thread_id: str = "PRRT_1",
     comment_id: int = 100,
-    all_bodies: str = "",
+    replies: tuple[str, ...] = (),
 ) -> ReviewThread:
     return ReviewThread(
         thread_id=thread_id,
         comment_id=comment_id,
         path=path,
         body=body,
-        all_bodies=all_bodies or body,
+        reply_bodies=list(replies),
         is_resolved=is_resolved,
     )
 
@@ -2101,7 +2101,7 @@ def test_match_skips_a_resolved_outdated_thread_for_bugs_only() -> None:
     bug.severity, suggestion.severity = "bug", "suggestion"
     assert _match(bug, [thread]) is None
     assert _match(suggestion, [thread]) is thread
-    thread.all_bodies += "\nTracked in #12"
+    thread.reply_bodies.append("Tracked in #12")
     assert _match(bug, [thread]) is thread
 
 
@@ -2286,21 +2286,76 @@ def test_extract_thread_title_returns_none_when_bold_is_blank() -> None:
 # ------------------------------------------------------------------
 
 
-def test_thread_has_issue_link_url() -> None:
-    thread = _make_thread(
-        all_bodies="Fixed via https://github.com/owner/repo/issues/42",
-    )
-    assert PRReviewer._thread_has_issue_link(thread) is True
+_AI_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
 
 
-def test_thread_has_issue_link_hash_ref() -> None:
-    thread = _make_thread(all_bodies="Tracked in #42")
-    assert PRReviewer._thread_has_issue_link(thread) is True
+@pytest.mark.parametrize("reply", [
+    "Tracked in #42", "tracked in #42.", "Tracked by #42", "Tracked: o/r#42", "Tracked as issue `#42`",
+    "Tracked in #42 \u2014 this finding was disputed on the thread and raised again on a later review, "
+    "so it is now tracked as an issue.",
+    "Tracked in https://github.com/o/r/issues/42", "Tracked in <https://github.com/o/r/issues/42>",
+    "Tracked in [#42](https://github.com/o/r/issues/42)", "Tracked in [`#42`](https://github.com/o/r/issues/42)",
+    "Tracked in [the cache issue](https://github.com/o/r/issues/42)", "Tracked in GitHub issue #42",
+    "**Tracked** in #42", "_Tracked in #42_", "__Tracked in #42__", "**Tracked in:** #42", "(Tracked in #42)",
+    "- Tracked in #42", "1. Tracked in #42", "Two things\n* **Tracked** in #42", "Two things:\n- `load()` stays\n- [x] Tracked in #42",
+    "Real, but `load()` is older than this PR.\n\nTracked in #42 with the `save()` fix.",
+    "Out of scope here.\nTracked in #42", "```python\nload(None)\n```\n\nTracked in #42",
+    "```\nload(None)\n```\nTracked in #42", "- ```\n  load(None)\n  ```\n\nTracked in #42",
+    "```load()``` is older.\n\nTracked in #42", "1. Real\n\n    Tracked in #42",
+    "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
+])
+def test_thread_has_issue_link(reply: str) -> None:
+    assert PRReviewer._thread_has_issue_link(_make_thread(replies=(reply,))) is True
+    assert PRReviewer._thread_has_issue_link(_make_thread(body=reply)) is True
 
 
-def test_thread_has_issue_link_no_link() -> None:
-    thread = _make_thread(all_bodies="Just a regular comment")
-    assert PRReviewer._thread_has_issue_link(thread) is False
+@pytest.mark.parametrize("reply", [
+    "Just a regular comment",
+    # Mentions
+    "Fixed by #42", "Fixed via https://github.com/o/r/issues/42", "See #42", "Same shape as #42.",
+    "The 74th issue, #42, was filed just after the measurement.",
+    "The rest were a context-offset block (#42) and a part-line quote (#43).",
+    "Opened #42 with the fix", "Fixed in abc1234. Filed #42 for the other callers.",
+    "Tracked in the backlog", "Tracked in #", "Tracked in PR #42", "untracked: #42",
+    # Further on in a line, where it may be about something else
+    "Fixed in abc1234. The other callers are tracked in #42.", "Fixed. The other callers (tracked in #42) stay.",
+    "Fixed in abc1234. Remaining callers: tracked in #42.", "The bug in `load()` is tracked in #42",
+    "Not tracked in #42", "The TODO says it is tracked in #42",
+    "Fixed. The other callers are\ntracked in #42.", "This is not\ntracked in #42.",
+    "Fixed. Remaining callers:\ntracked in #42.", "Fixed. The other callers are\n**tracked** in #42.", "This is not\n*tracked in #42*",
+    # Questions
+    "Tracked in #42?", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
+    "Tracked in [#42](https://github.com/o/r/issues/42)?",
+    # Quotes and code
+    "> Tracked in #42\n\nThat one is unrelated.", "- > Tracked in #42",
+    "Removed `# TODO: tracked in #42`", "Fixed:\n```diff\n-# tracked in #42\n```", "```\ntracked in #42\n```",
+    "```\nLoad the config.\n\nTracked in #42\n```", "- ~~~md\n  Done.\n\n  Tracked in #42\n  ~~~",
+    "````\n```\n\nTracked in #42\n````", "```\nnever closed\n\nTracked in #42",
+    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43",
+])
+def test_thread_has_no_issue_link(reply: str) -> None:
+    assert PRReviewer._thread_has_issue_link(_make_thread(replies=(reply,))) is False
+    assert PRReviewer._thread_has_issue_link(_make_thread(body=reply)) is False
+
+
+def test_issue_named_by_the_reviewer_itself_is_not_a_link() -> None:
+    finding = f"{_AI_ROOT}\n\nThe TODO is stale:\n\nTracked in #42, which is closed."
+    persists = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{finding}"
+    resolved = f"{_AUTO_RESOLVED_MARKER} in the current PR.\n\nTracked in #42 now."
+    assert PRReviewer._thread_has_issue_link(_make_thread(body=finding, replies=(persists, resolved))) is False
+
+
+@pytest.mark.parametrize("run", [
+    "*", "_", ":", " ", ". ", "~", "- ", "\n", "```\n", "- x\n", ", ", "[", "(", "a-", "a/", "`", "` ", "tracked ", "tracked [", "tracked #1 ",
+    "not tracked #1 ", "it ", "\u2014 ",
+])
+def test_issue_link_long_runs_stay_fast(run: str) -> None:
+    """Anyone can comment on a public PR."""
+    runs = run * (65_000 // len(run))
+    bodies = tuple(f"{start}{runs}" for start in ("not ", "tracked", "tracked in ", "tracked in [", "tracked in #1"))
+    began = time.perf_counter()
+    PRReviewer._thread_has_issue_link(_make_thread(replies=bodies))
+    assert time.perf_counter() - began < 2
 
 
 # ------------------------------------------------------------------
@@ -2389,15 +2444,15 @@ def test_categorize_skip_resolved_with_issue_link() -> None:
             is_resolved=True,
             extra_comments=[
                 {"databaseId": 101, "path": "app/review.py",
-                 "body": "Created https://github.com/owner/repo/issues/42"},
+                 "body": "Tracked in https://github.com/owner/repo/issues/42"},
             ],
         ),
     ]
     reviewer = _reviewer(host)
+    bug = _make_finding()
+    bug.severity = "bug"  # anything else is skipped without a link too
 
-    new, skip, reopen = reviewer._categorize_by_thread_state(
-        10, [_make_finding()],
-    )
+    new, skip, reopen = reviewer._categorize_by_thread_state(10, [bug])
     assert new == []
     assert len(skip) == 1
     assert reopen == []
@@ -2523,6 +2578,7 @@ def test_post_review_skips_resolved_with_issue() -> None:
     ]
     reviewer = _reviewer(host)
     finding = _make_finding()
+    finding.severity = "bug"  # anything else is skipped without a link too
 
     result = reviewer.post_review(
         10, [finding], "Summary", diff=MULTI_FILE_DIFF,
