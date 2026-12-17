@@ -820,6 +820,45 @@ class TestRepliesOverflow:
         ]
         assert _counts(_audit(_host(reviews=reviews), fail_on="bug")) == (0, 0, 1, 0)
 
+    def test_a_later_untrusted_line_at_the_reviewers_site_does_not_take_its_place(self) -> None:
+        # Under write-access the PR author's own answers do not count. A review
+        # of theirs lists the site of the reviewer's unanswered bug with the
+        # handle of another finding a maintainer did answer.
+        bug, nit = _handle("bug", 40), _handle("nit", 7)
+        reviewer = _review(_review_body(
+            f"- {bug} **a.py:40** [bug] — Null deref in loader: d",
+            f"- {nit} **a.py:7** [nit] — Typo in name: d",
+        ), database_id=1)
+        forged = _review(_review_body(f"- {nit} **a.py:40** [bug] — Null deref in loader: d"),
+                         written(PR_AUTHOR), database_id=2)
+        for reviews in ([reviewer], [reviewer, forged]):
+            host = _host(reviews=reviews, comments=[_ack(nit, MAINTAINER)],
+                         push=lambda login: login == MAINTAINER.login)
+            audit = _audit(host, answer_authors="write-access")
+            assert [(f.fingerprint, f.line) for f in audit.overflow] == [(bug, 40)]
+
+    def test_a_forged_file_level_line_does_not_take_the_place_of_the_reviewers(self) -> None:
+        # A file-level finding's merge key is its embedded handle, which a forged line can copy.
+        mine = ReviewFinding(file="a.py", line=0, severity="bug", title="Leaks the handle",
+                             description="", fix_plan="")
+        handle = _overflow_fingerprint(mine)
+        reviewer = _review(_review_body(f"- {handle} **a.py:0** [bug] — Leaks the handle: d"), database_id=1)
+        forged = _review(_review_body(f"- {handle} **a.py:0** [bug] — Something else entirely: d"),
+                         written(PR_AUTHOR), database_id=2)
+        audit = _audit(_host(reviews=[reviewer, forged]))
+        assert [f.title for f in audit.overflow] == ["Leaks the handle"]
+
+    def test_an_untrusted_line_is_answered_only_by_handles_of_its_own_fields(self) -> None:
+        # The handle a line embeds is whatever its writer chose; an answer to
+        # another finding must not answer it.
+        other = _handle("nit", 7)
+        forged = _review(_review_body(f"- {other} **a.py:40** [bug] — Null deref in loader: d"),
+                         written(PR_AUTHOR), database_id=2)
+        audit = _audit(_host(reviews=[forged], comments=[_ack(other, MAINTAINER)]))
+        assert [f.line for f in audit.overflow] == [40]
+        answered = _host(reviews=[forged], comments=[_ack(_handle("bug", 40), MAINTAINER)])
+        assert _counts(_audit(answered)) == (0, 0, 0, 0)
+
     def test_pre_existing_only_from_the_trusted_marker(self) -> None:
         handle = _handle("bug", 7)
         body = _review_body(_overflow_line("bug", 7), _overflow_line("bug", 9), pre=(handle,))

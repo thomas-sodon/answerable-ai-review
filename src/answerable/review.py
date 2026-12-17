@@ -512,6 +512,21 @@ def _acking_handles(finding: OverflowFinding) -> set[str]:
     }
 
 
+def _derived_handles(finding: OverflowFinding) -> set[str]:
+    """The handles recomputed from a parsed overflow line's own fields: the
+    current one and the legacy title-derived one.
+
+    Unlike :func:`_acking_handles` it leaves out the handle the line embeds,
+    which whoever wrote the line chose: on a line from a body the reviewer
+    did not write, that handle may be another finding's.
+    """
+    probe = ReviewFinding(
+        file=finding.file, line=finding.line, severity=finding.severity,
+        title=finding.title, description="", fix_plan="",
+    )
+    return {_overflow_fingerprint(probe), _legacy_overflow_fingerprint(probe)}
+
+
 def _overflow_merge_key(finding: OverflowFinding) -> str:
     """Return the canonical cross-block dedupe key for a *parsed* finding.
 
@@ -4499,8 +4514,11 @@ class PRReviewer:
         comments = self._gate_comments(pr_number)
         counted = [c.body for c in comments if authors.counts(c.by)]
         acked = _parse_overflow_ack(counted)
-        for finding, (trusted, pre_list) in self._overflow_with_trust(reviews, ctx):
-            if _acking_handles(finding) & acked:
+        for finding, (trusted, pre_list, own) in self._overflow_with_trust(reviews, ctx):
+            # A line from someone else's body is answered only through the
+            # handles of its own fields, never through the one it embeds.
+            handles = _acking_handles(finding) if own else _derived_handles(finding)
+            if handles & acked:
                 continue
             # Severity and pre-existing are read only from the reviewer's own,
             # unedited review body (rule S3); anything else blocks.
@@ -4522,16 +4540,37 @@ class PRReviewer:
     @staticmethod
     def _overflow_with_trust(
         reviews: list[ReviewRecord], ctx: TrustContext,
-    ) -> list[tuple[OverflowFinding, tuple[bool, frozenset[str]]]]:
-        """Every overflow finding (:func:`_merge_overflow_blocks`), with whether
-        the review body it was read from is the reviewer's own and unedited,
-        and that body's ``pre`` list (:func:`~answerable.markers.pre_handles`)."""
-        sources: list[tuple[str, tuple[bool, frozenset[str]]]] = []
+    ) -> list[tuple[OverflowFinding, tuple[bool, frozenset[str], bool]]]:
+        """Every overflow finding, each with ``(trusted, pre, own)``: whether its
+        severity and pre-existing fact may be used, the ``pre`` list
+        (:func:`~answerable.markers.pre_handles`) of the body it was read
+        from, and whether that body is the reviewer's own and unedited.
+
+        The reviewer's bodies are merged (:func:`_merge_overflow_blocks`)
+        apart from everyone else's, and a body by someone else never takes
+        the place of the reviewer's finding at a merge key: it may add
+        findings at keys none of the reviewer's bodies holds, and at a key
+        one does it only makes the reviewer's finding there untrusted (so it
+        blocks), the strict side.
+        """
+        mine: list[tuple[str, tuple[bool, frozenset[str], bool]]] = []
+        theirs: list[tuple[str, tuple[bool, frozenset[str], bool]]] = []
         for record in reviews:
-            trusted = ctx.is_reviewer_item(record.by)
-            marker = ctx.trusted_marker(record.body, record.by, REVIEW_MARKER) if trusted else None
-            sources.append((record.body, (trusted, pre_handles(marker))))
-        return _merge_overflow_blocks(sources)
+            if ctx.is_reviewer_item(record.by):
+                marker = ctx.trusted_marker(record.body, record.by, REVIEW_MARKER)
+                mine.append((record.body, (True, pre_handles(marker), True)))
+            else:
+                theirs.append((record.body, (False, frozenset(), False)))
+        own = _merge_overflow_blocks(mine)
+        others = _merge_overflow_blocks(theirs)
+        held = {_overflow_merge_key(f) for f, _ in own}
+        claimed = {_overflow_merge_key(f) for f, _ in others}
+        pairs = [
+            (f, (False, frozenset(), True) if _overflow_merge_key(f) in claimed else tag)
+            for f, tag in own
+        ]
+        pairs.extend((f, tag) for f, tag in others if _overflow_merge_key(f) not in held)
+        return sorted(pairs, key=lambda pair: (pair[0].file, pair[0].line, pair[0].fingerprint, pair[0].title))
 
     def _answer_authors(self) -> AnswerAuthors:
         """Whose replies count as answers (setting ``answer_authors``), for the run."""

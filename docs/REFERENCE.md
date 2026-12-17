@@ -1200,6 +1200,11 @@ error.
   marker of a comment the reviewer wrote and nobody else edited, else from
   the icon of such a comment; for an *Additional findings* line, from the
   line, when the review body is the reviewer's and nobody else edited it.
+  A review body someone else wrote may add *Additional findings* lines,
+  which fail at every `fail_on`, but never takes the place of the
+  reviewer's line at the same severity, file and line (it makes that one
+  fail at every `fail_on` too). Such a line is answered only by a handle
+  of its own fields, never by the `of-<hash>` it shows.
   A thread whose last reviewer reply says the defect persists is a bug. A
   finding whose severity can't be read that way fails at every `fail_on`.
   Findings that do not fail are listed in the [job summary](#job-summary)
