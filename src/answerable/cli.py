@@ -1232,7 +1232,8 @@ def _run(
     _note_checkout(result, report)
     if report.exports is not None and report.exports.wants_findings:
         report.ledger = FindingsLedger.of_review(result)
-    report.findings = len(result.findings) + len(result.persisting)
+    disputed_matches = _disputed_matches(result)
+    report.findings = len(result.findings) + len(result.persisting) + len(disputed_matches)
     for label, count in (
         ("Refuted by verification", len(result.refuted)),
         ("Revised by verification", len(result.revised)),
@@ -1258,7 +1259,7 @@ def _run(
             "Adversarial verification dropped %d and revised %d of %d finding(s)",
             len(result.refuted), len(result.revised),
             len(result.refuted) + len(result.findings) + len(result.duplicates)
-            + len(result.persisting),
+            + len(result.persisting) + len(disputed_matches),
         )
     if result.duplicates:
         log.info(
@@ -1269,6 +1270,11 @@ def _run(
         log.info(
             "Dedupe matched %d bug(s) to resolved threads they still affect",
             len(result.persisting),
+        )
+    if disputed_matches:
+        log.info(
+            "Dedupe matched %d finding(s) to threads whose last reply disputes them",
+            len(disputed_matches),
         )
     if result.fixed:
         log.info(
@@ -1295,6 +1301,7 @@ def _run(
             complete=getattr(result, "complete", False) is True,
             coverage=getattr(result, "coverage", None),
             suppressed=[finding for finding, _ in _suppressed(result)],
+            disputed_matches=disputed_matches,
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -1488,6 +1495,13 @@ def _exit_inputs(
         fail_on_new_findings=gate.fail_on_new_findings,
         fail_on_incomplete=gate.fail_on_incomplete, **facts,
     )
+
+
+def _disputed_matches(result: Any) -> list[Any]:
+    """The findings dedupe matched to a disputed thread of the reviewer's own
+    (``ReviewResult.disputed_matches``), which posting escalates to an issue."""
+    matches = getattr(result, "disputed_matches", None)
+    return [item for item in matches if hasattr(item, "finding")] if isinstance(matches, list) else []
 
 
 def _suppressed(result: Any) -> list[tuple[Any, str]]:
@@ -1685,6 +1699,10 @@ def _finish_dry_run(
     # max_findings caps the new posts as post_review does, and a
     # pre-existing new post does not block under pre_existing = "non-blocking".
     persisting = [p.finding for p in result.persisting]
+    # A real run escalates these to an issue; a dry run escalates nothing,
+    # so they are left to their threads, as is a disputed finding the title
+    # matcher ties to its thread.
+    disputed_matches = _disputed_matches(result)
     capped: list[Any] = []
     skipped: list[Any] = []
     tracked: list[Any] = []
@@ -1712,7 +1730,7 @@ def _finish_dry_run(
     if report.ledger is not None:
         report.ledger.settle(**{
             "posted": new_findings, "reopened": reopened, "capped": capped,
-            "existing-thread": skipped, "tracked": tracked,
+            "existing-thread": [*skipped, *(d.finding for d in disputed_matches)], "tracked": tracked,
         })
     actioned = [*new_findings, *reopened]
     blocking = _blocking(settings, new_findings, reopened)
@@ -1752,6 +1770,14 @@ def _finish_dry_run(
             _say(
                 f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
                 f"(repeats {d.existing}): {d.reason}"
+            )
+    if disputed_matches:
+        _say(f"Disputed on its thread (a real run escalates it to an issue): {len(disputed_matches)}")
+        for d in disputed_matches:
+            f = d.finding
+            _say(
+                f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
+                f"(disputed on {d.existing}): {d.reason}"
             )
     if result.fixed:
         # Resolving a thread posts no finding, so it never fails the run.

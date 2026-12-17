@@ -136,8 +136,9 @@ class FindingsLedger:
     def of_review(cls, result: object) -> FindingsLedger:
         """The findings of a review's *result* (:class:`~answerable.review.ReviewResult`).
 
-        Its kept findings and the bugs dedupe found persisting on resolved
-        threads are ``unposted`` until :meth:`settle` says otherwise.
+        Its kept findings, the bugs dedupe found persisting on resolved
+        threads, and the findings dedupe matched to a thread whose last reply
+        disputes them are ``unposted`` until :meth:`settle` says otherwise.
         """
         complete = getattr(result, "complete", None)
         diff = getattr(result, "diff", "")
@@ -148,11 +149,12 @@ class FindingsLedger:
         )
         for finding in _items(getattr(result, "findings", None)):
             ledger.entries.append(LedgerEntry(finding, "unposted"))
-        for item in _items(getattr(result, "persisting", None)):
-            ledger.entries.append(LedgerEntry(
-                getattr(item, "finding", None), "unposted",
-                reason=getattr(item, "reason", None), repeats=getattr(item, "existing", None),
-            ))
+        for name in ("persisting", "disputed_matches"):
+            for item in _items(getattr(result, name, None)):
+                ledger.entries.append(LedgerEntry(
+                    getattr(item, "finding", None), "unposted",
+                    reason=getattr(item, "reason", None), repeats=getattr(item, "existing", None),
+                ))
         for item in _items(getattr(result, "suppressed", None)):
             reason = getattr(item, "reason", None)
             if reason in SUPPRESS_REASONS:

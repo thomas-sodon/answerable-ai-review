@@ -407,6 +407,19 @@ async def test_thread_the_dedupe_matched_is_not_checked() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_disputed_thread_the_dedupe_matched_is_not_checked() -> None:
+    """The finding posting escalates still says its thread's defect is present."""
+    reworded = {**BUG, "title": "Zero denominator in ratio"}
+    host = _host([_node(replies=("Could not prove this defect.",))])
+    dedupe = _result({"duplicates": [{"id": 0, "existing": "T0", "reason": "same"}]})
+    result, mock_query = await _run(host, _review([reworded]), dedupe, dedupe=True)
+
+    assert mock_query.await_count == 2  # review + dedupe, no fix check
+    assert [d.thread.thread_id for d in result.disputed_matches if d.thread] == ["PRRT_1"]
+    assert result.fixed == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("duplicate", [True, False])
 async def test_thread_a_bug_posted_anyway_repeats_is_not_checked(duplicate: bool) -> None:
     """A bug the dedupe session ties to someone else's thread the reviewer

@@ -75,6 +75,16 @@ class TestOfReview:
         assert ledger.revised == [(original, revised, "is a bug")]
         assert (ledger.summary, ledger.diff, ledger.complete) == ("sum", "d", ledger.complete)
 
+    def test_a_disputed_match_waits_to_be_escalated(self) -> None:
+        disputed = _f("disputed")
+        ledger = FindingsLedger.of_review(_result(
+            disputed_matches=[DuplicateFinding(disputed, "T1 by @bot", "same", thread=_thread())],
+        ))
+        (entry,) = ledger.entries
+        assert (entry.status, entry.reason, entry.repeats) == ("unposted", "same", "T1 by @bot")
+        ledger.settle(escalated=[disputed])
+        assert entry.status == "escalated"
+
     def test_a_suppression_that_is_not_a_noise_reason_is_left_out(self) -> None:
         ledger = FindingsLedger.of_review(_result(suppressed=[SuppressedFinding(_f(), "made-up")]))
         assert ledger.entries == []

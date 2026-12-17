@@ -770,7 +770,21 @@ different severity, folded into a broader comment, or already resolved.
   and the replies check then needs an answer to it. A thread whose last
   reply disputes the finding (*Could not prove this defect*, from someone
   [`answer-authors`](#gate-policy) counts) is answered, so the bug is
-  dropped as a duplicate.
+  escalated instead (next rule).
+- **A finding that repeats one of the reviewer's own open finding threads
+  whose last reply disputes it** (*Could not prove this defect*, from
+  someone [`answer-authors`](#gate-policy) counts, and no issue link) is
+  escalated to an issue at posting time, as when the title matcher ties it
+  to the thread (see [De-duplication rules](#de-duplication-rules)): on an
+  outdated thread only a bug, and a nit or suggestion there is dropped as a
+  duplicate. This rule comes first: such a finding is escalated even where
+  the next rule would apply. At posting time the thread is re-checked. If it
+  no longer ends with that dispute (it was answered, resolved or linked to
+  an issue since, or is gone), the rules above apply instead: the thread
+  gets the *defect persists* reply where it needs one; otherwise the finding
+  is skipped while the thread still holds it back, and posted when it
+  doesn't. `--dry-run` prints these under *Disputed on its thread (a real
+  run escalates it to an issue)*.
 - **A finding that repeats one of the reviewer's own open threads the gate
   judges non-blocking** (not outdated, no issue link, and the reviewer's last
   reply on it is not already the *defect persists* one), while the finding
@@ -817,7 +831,9 @@ different severity, folded into a broader comment, or already resolved.
   down from a bug still counts as one.
 - Findings that the title matcher already ties to one of the reviewer's own
   threads are not sent: posting still applies its deterministic skip,
-  *defect persists* re-flag and disputed-finding escalation to them.
+  *defect persists* re-flag and disputed-finding escalation to them. A
+  finding the session ties to a disputed thread of the reviewer's own is
+  escalated the same way (above).
 - Fails open: a failed fetch or session, an unusable answer, or a
   duplicate citing an id that was not shown keeps the finding. An answer
   [unusable twice](#claude-sessions) also fails the run, after posting. The session is
@@ -1740,7 +1756,7 @@ One JSON object, `version` 1:
 | `complete` | Whether the review read the whole diff, and every pass after it finished |
 | `summary` | The review's summary |
 | `counts` | Findings by `status`, every status listed |
-| `findings` | Every finding, in this order: the review's findings, the bugs dedupe found persisting on resolved threads, the findings the noise settings held back, the duplicates and the refuted |
+| `findings` | Every finding, in this order: the review's findings, the bugs dedupe found persisting on resolved threads, the findings dedupe matched to a disputed thread, the findings the noise settings held back, the duplicates and the refuted |
 | `revised` | Each correction verification made: the finding as reported, as revised (also in `findings`), and why |
 
 Each finding has the fields of the finding schema ([What a finding says](#what-a-finding-says)): `file`,
@@ -1755,15 +1771,16 @@ duplicate repeats, or the thread a persisting bug was found on):
 | `reopened` | A bug replied to on the reviewer's own resolved or outdated thread, which was reopened, or a blocking finding replied to on an open thread the gate judged non-blocking | dedupe's, for a persisting finding |
 | `existing-thread` | Not posted: one of Answerable's open threads already raises it | `null` |
 | `tracked` | Not posted: an open issue tracks it | `null` |
-| `escalated` | Not posted: disputed on its thread, so escalated to an issue | `null` |
+| `escalated` | Not posted: disputed on its thread, so escalated to an issue | `null`; dedupe's, for a finding dedupe matched to its thread |
 | `capped` | Not posted: past `max_findings` | `null` |
-| `unposted` | Not posted: the run ended before posting | dedupe's, for a persisting bug |
+| `unposted` | Not posted: the run ended before posting | dedupe's, for a persisting bug or a finding dedupe matched to a disputed thread |
 | `suppressed` | Held back by the [noise settings](#findings-and-noise) | `min-severity`, `min-confidence`, `ignore-categories` or `pre-existing` |
 | `duplicate` | Repeats feedback already on the pull request | dedupe's |
 | `refuted` | Verification disproved it | the verifier's |
 
 In a dry run, `posted`, `reopened`, `existing-thread`, `tracked` and `capped` say what a real run would do; a dry
-run escalates nothing. With `--local`, `posted` means shown.
+run escalates nothing, and a finding dedupe matched to a disputed thread is `existing-thread`. With `--local`,
+`posted` means shown.
 
 The text is the cleaned Markdown Answerable posts ([Cleaning model text](#cleaning-model-text)), so `<` reads
 `&lt;`, with credentials scrubbed again and control characters but newline and tab removed. `file`, `title` and
@@ -2207,7 +2224,9 @@ Before posting, the reviewer filters findings against the PR's current state:
 - findings on one of the reviewer's own open threads whose last reply is
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
   `ai-review` and the severity) instead of being re-posted, and the thread
-  gets a *Tracked in #N* reply. On an outdated thread that is only a bug,
+  gets a *Tracked in #N* reply, whether the title matcher or the
+  [dedupe session](#dedupe-against-existing-feedback) ties them to the
+  thread. On an outdated thread that is only a bug,
   the one finding raised again there; a nit or suggestion found again on an
   outdated thread is skipped. A last reply that
   starts like one of the reviewer's own (*defect persists*, *resolved

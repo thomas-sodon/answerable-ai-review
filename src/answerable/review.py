@@ -1359,6 +1359,9 @@ class ReviewResult:
     feedback that cannot hold them back
     (:meth:`PRReviewer._holds_finding`), which stay in ``findings`` and are
     posted, and still keep the thread they match open;
+    ``disputed_matches`` holds findings it matched to one of the reviewer's
+    own open finding threads whose last reply disputes the finding
+    (:meth:`PRReviewer._escalates`), which posting escalates to an issue;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
     answer was unusable twice, which fail the run once the findings are posted;
@@ -1380,6 +1383,7 @@ class ReviewResult:
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[PersistingFinding] = field(default_factory=list)
     reposted: list[DuplicateFinding] = field(default_factory=list)
+    disputed_matches: list[DuplicateFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
@@ -3215,6 +3219,12 @@ class PRReviewer:
         (:attr:`PersistingFinding.held`) when nothing but the reopening holds
         it back, so it is posted if the thread is not reopened after all.
 
+        A finding that repeats one of the reviewer's own open finding threads
+        whose last reply disputes it (:meth:`_escalates`: on an outdated
+        thread, only a ``bug``) goes to ``result.disputed_matches`` instead,
+        before any of the rules here: posting escalates it to an issue, as
+        it escalates a finding the title matcher ties to such a thread.
+
         A ``bug`` is dropped only when the item it repeats still carries the
         defect (:meth:`_holds_finding`): one of the reviewer's own finding
         threads, an issue-linked thread, or one being reopened.  A bug
@@ -3308,6 +3318,29 @@ class PRReviewer:
             # A reply set apart from its thread holds nothing back as that
             # thread, nor reopens it; the thread is only kept open (claimed).
             on_thread = thread or feedback.replies.get(existing_id)
+            if (
+                thread is not None
+                and self._is_own_finding_thread(thread, ctx)
+                and self._escalates(finding, thread, ctx)
+            ):
+                # The reviewer's own finding thread, whose last reply disputes
+                # the finding: posting escalates it to an issue, as when the
+                # title matcher ties the finding to the thread
+                # (_handle_disagreements).  Dropped as a duplicate, it would
+                # be dropped on every later run too, with the dispute left as
+                # the thread's answer.  Checked first, as escalation comes
+                # before every other posting step.
+                logger.info(
+                    "Dedupe matched %s '%s' in %s:%d to %s, whose last reply "
+                    "disputes it — escalating it to an issue: %s",
+                    finding.severity, finding.title, finding.file, finding.line,
+                    labels[existing_id], reason or "(no reason given)",
+                )
+                result.disputed_matches.append(DuplicateFinding(
+                    finding=finding, existing=labels[existing_id], reason=reason,
+                    thread=thread,
+                ))
+                continue
             if (
                 thread is not None
                 and thread.thread_id not in reopening
@@ -3559,7 +3592,8 @@ class PRReviewer:
             # A finding the noise settings hold back is still a defect found again.
             claimed = self._claimed_thread_ids(
                 [*result.findings, *(s.finding for s in result.suppressed)],
-                threads, [*result.duplicates, *result.reposted], result.persisting,
+                threads, [*result.duplicates, *result.reposted, *result.disputed_matches],
+                result.persisting,
             )
             ctx = self._trust_context(pr_number)
             candidates = [
@@ -4504,6 +4538,29 @@ class PRReviewer:
         by = thread.reply_authorship(len(thread.reply_bodies or []) - 1)
         return self._answer_authors().counts(by)
 
+    def _escalates(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Whether *finding*, found again on *thread*, is escalated to an issue
+        (:meth:`_handle_disagreements`) instead of being posted, skipped or
+        raised again.
+
+        *thread* is one of the reviewer's own (:meth:`_is_own_thread`) and
+        open, its last reply disputes the finding and counts
+        (:meth:`_dispute_counts`), and no reply that may link it names an
+        issue (:meth:`_thread_has_issue_link`).  On an outdated thread only a
+        ``bug`` (by :func:`~answerable.policy.gate_severity`) is escalated:
+        it is the only finding raised again there
+        (:meth:`_should_raise_again`).
+        """
+        return (
+            self._is_own_thread(thread, ctx)
+            and not thread.is_resolved
+            and not (thread.is_outdated and gate_severity(finding) != "bug")
+            and self._dispute_counts(thread)
+            and not self._thread_has_issue_link(thread, ctx)
+        )
+
     def _create_issue_for_disputed_finding(
         self,
         pr_number: int,
@@ -4601,75 +4658,122 @@ class PRReviewer:
 
         for finding in findings:
             thread = self._match_finding_to_thread(finding, own)
-            if (
-                thread is None
-                or thread.is_resolved
-                or (thread.is_outdated and gate_severity(finding) != "bug")
-                or not self._dispute_counts(thread)
-                or self._thread_has_issue_link(thread, ctx)
-            ):
+            if thread is None or not self._escalates(finding, thread, ctx):
                 remaining.append(finding)
-                continue
-
-            # Reuse an existing issue that tracks it when available.
-            matching_issue = self._tracking_issue(finding, tracker)
-            issue_num: int | None = None
-            if matching_issue is not None:
-                issue_num = matching_issue.number
-                logger.info(
-                    "Linking disputed finding '%s' to existing issue #%d",
-                    finding.title, issue_num,
-                )
-            if issue_num is None:
-                issue_num = self._create_issue_for_disputed_finding(
-                    pr_number, finding,
-                )
-                if issue_num is None:
-                    logger.warning(
-                        "Failed to create issue for disputed finding '%s' — "
-                        "leaving in-flight",
-                        finding.title,
-                    )
-                    remaining.append(finding)
-                    continue
-                logger.info(
-                    "Created issue #%d for disputed finding '%s'",
-                    issue_num, finding.title,
-                )
-
-            reply_body = (
-                f"Tracked in #{issue_num} \u2014 this finding was disputed on the "
-                f"thread and raised again on a later review, so it is now "
-                f"tracked as an issue."
-            )
-            try:
-                self._host.reply_to_review_comment(
-                    pr_number, thread.comment_id, reply_body,
-                )
-            except Exception:
-                # The issue was already created/reused above, so the finding is
-                # now tracked and must be removed from the in-flight list. A
-                # transient reply failure here (network blip, GraphQL 5xx) must
-                # not propagate out of post_review and drop the remaining
-                # findings. Skip the in-memory mirror: the thread
-                # was not actually annotated on GitHub, so the next run may file
-                # a duplicate, which is preferable to aborting the whole pass.
-                logger.warning(
-                    "Failed to annotate thread for disputed finding '%s' with "
-                    "Tracked in #%d — issue created but thread not linked; a "
-                    "duplicate may be filed on the next run",
-                    finding.title, issue_num, exc_info=True,
-                )
+            elif self._escalate(pr_number, finding, thread, ctx, tracker):
                 escalated.append(finding)
-                continue
-            # Mirror the just-posted reply into the in-memory thread state so
-            # that any subsequent finding matching the same thread short-circuits
-            # via `_thread_has_issue_link` instead of creating a duplicate
-            # issue and reply (#stale-issue-link guard).
-            thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
-            escalated.append(finding)
+            else:
+                remaining.append(finding)
 
         return remaining, escalated
+
+    def _escalate_matched(
+        self,
+        pr_number: int,
+        matched: list[tuple[ReviewFinding, ReviewThread]],
+        escalated: list[ReviewFinding],
+    ) -> list[ReviewFinding]:
+        """Escalate each finding the dedupe session tied to a disputed thread.
+
+        *matched* pairs each finding with its thread as posting fetched it
+        (:meth:`_recheck_disputed`).  Each is escalated as
+        :meth:`_handle_disagreements` escalates a finding the title matcher
+        ties to its thread, and added to *escalated* once its issue is filed
+        or found, so a caller that fails later still knows it.  Returns the
+        findings skipped instead: those whose thread no longer escalates them
+        (an earlier escalation of this run linked it to an issue), and those
+        whose issue could not be filed; either way the reviewer's own open
+        finding thread still holds them back, as it holds back a finding the
+        title matcher ties to it.
+        """
+        skipped: list[ReviewFinding] = []
+        if not matched:
+            return skipped
+        ctx = self._trust_context(pr_number)
+        tracker = self._issue_tracker(pr_number)
+        for finding, thread in matched:
+            if self._escalates(finding, thread, ctx) and self._escalate(
+                pr_number, finding, thread, ctx, tracker,
+            ):
+                escalated.append(finding)
+            else:
+                logger.info(
+                    "Skipping finding '%s' in %s — its disputed thread holds it back",
+                    finding.title, finding.file,
+                )
+                skipped.append(finding)
+        return skipped
+
+    def _escalate(
+        self,
+        pr_number: int,
+        finding: ReviewFinding,
+        thread: ReviewThread,
+        ctx: TrustContext,
+        tracker: IssueTracker | None,
+    ) -> bool:
+        """File an ``ai-review`` issue for *finding*, or reuse the open issue
+        that tracks it, and reply ``Tracked in #N`` on *thread*.
+
+        Returns whether an issue now tracks the finding: ``False`` only when
+        filing one failed.  A failed reply is logged and still returns
+        ``True``.
+        """
+        # Reuse an existing issue that tracks it when available.
+        matching_issue = self._tracking_issue(finding, tracker)
+        issue_num: int | None = None
+        if matching_issue is not None:
+            issue_num = matching_issue.number
+            logger.info(
+                "Linking disputed finding '%s' to existing issue #%d",
+                finding.title, issue_num,
+            )
+        if issue_num is None:
+            issue_num = self._create_issue_for_disputed_finding(
+                pr_number, finding,
+            )
+            if issue_num is None:
+                logger.warning(
+                    "Failed to create issue for disputed finding '%s' — "
+                    "leaving in-flight",
+                    finding.title,
+                )
+                return False
+            logger.info(
+                "Created issue #%d for disputed finding '%s'",
+                issue_num, finding.title,
+            )
+
+        reply_body = (
+            f"Tracked in #{issue_num} \u2014 this finding was disputed on the "
+            f"thread and raised again on a later review, so it is now "
+            f"tracked as an issue."
+        )
+        try:
+            self._host.reply_to_review_comment(
+                pr_number, thread.comment_id, reply_body,
+            )
+        except Exception:
+            # The issue was already created/reused above, so the finding is
+            # now tracked and must be removed from the in-flight list. A
+            # transient reply failure here (network blip, GraphQL 5xx) must
+            # not propagate out of post_review and drop the remaining
+            # findings. Skip the in-memory mirror: the thread
+            # was not actually annotated on GitHub, so the next run may file
+            # a duplicate, which is preferable to aborting the whole pass.
+            logger.warning(
+                "Failed to annotate thread for disputed finding '%s' with "
+                "Tracked in #%d — issue created but thread not linked; a "
+                "duplicate may be filed on the next run",
+                finding.title, issue_num, exc_info=True,
+            )
+            return True
+        # Mirror the just-posted reply into the in-memory thread state so
+        # that any subsequent finding matching the same thread short-circuits
+        # via `_thread_has_issue_link` instead of creating a duplicate
+        # issue and reply (#stale-issue-link guard).
+        thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
+        return True
 
     # ------------------------------------------------------------------
     # Review posting
@@ -4687,6 +4791,7 @@ class PRReviewer:
         complete: bool | None = None,
         coverage: Coverage | None = None,
         suppressed: list[ReviewFinding] | None = None,
+        disputed_matches: list[DuplicateFinding] | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -4717,6 +4822,15 @@ class PRReviewer:
         reply and is unresolved if resolved, exactly like a ``reopen`` from
         :meth:`_categorize_by_thread_state`.  One reply per thread.
 
+        *disputed_matches* (from :attr:`ReviewResult.disputed_matches`) are
+        findings the dedupe session matched to one of the reviewer's own open
+        finding threads whose last reply disputes them.  Each is re-checked
+        against the freshly fetched threads (:meth:`_recheck_disputed`) and,
+        while its thread still ends with that dispute, escalated to an issue
+        as :meth:`_handle_disagreements` escalates a finding the title matcher
+        ties to its thread (:meth:`_escalate_matched`); otherwise it is
+        re-checked as a *persisting* entry.
+
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
         check found fixed; each still eligible is resolved with a reply saying
         why (:meth:`_resolve_fixed_threads`).  No thread that one of
@@ -4738,7 +4852,7 @@ class PRReviewer:
         issues), skipped (existing threads), and resolved as fixed.
         """
         self.partly_posted = None
-        if not findings and not persisting and not fixed:
+        if not findings and not persisting and not fixed and not disputed_matches:
             # Nothing to post, so a failed thread read must not fail the run.
             logger.info("No findings to post")
             return PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
@@ -4759,13 +4873,18 @@ class PRReviewer:
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
 
+        # A disputed match whose thread no longer ends with its dispute is
+        # rechecked as a persisting one.
+        dispute_escalate, dispute_persisting, dispute_repost = self._recheck_disputed(
+            disputed_matches or [], threads, pr_number,
+        )
         # A persisting bug whose thread no longer holds it back, and the
         # duplicates held back only because that thread was to be reopened,
         # are posted as new findings: they go through every step below.
         persist_reopen, persist_skip, persist_filtered, persist_repost = self._recheck_persisting(
-            persisting or [], threads, pr_number,
+            [*(persisting or []), *dispute_persisting], threads, pr_number,
         )
-        findings = [*findings, *persist_repost]
+        findings = [*findings, *persist_repost, *dispute_repost]
 
         # Resolve threads whose defect is gone, unless a finding of this run
         # matches one.  Done first so no early return below skips it.
@@ -4783,6 +4902,9 @@ class PRReviewer:
         findings, disputed = self._handle_disagreements(
             pr_number, findings, threads=threads,
         )
+        # The findings the dedupe session tied to a disputed thread, by then
+        # rechecked against the threads as they are now.
+        persist_skip.extend(self._escalate_matched(pr_number, dispute_escalate, disputed))
 
         # Filter out remaining findings already tracked by open GitHub issues.
         post_disagreement = findings
@@ -5082,6 +5204,62 @@ class PRReviewer:
             if not holds:
                 repost.extend(entry.held)
         return reopen, skip, filtered, repost
+
+    def _recheck_disputed(
+        self,
+        disputed: list[DuplicateFinding],
+        threads: list[ReviewThread],
+        pr_number: int,
+    ) -> tuple[
+        list[tuple[ReviewFinding, ReviewThread]],
+        list[PersistingFinding],
+        list[ReviewFinding],
+    ]:
+        """Split *disputed* (:attr:`ReviewResult.disputed_matches`) into
+        ``(escalate, persisting, repost)`` against fresh state.
+
+        Each entry's thread is looked up again by thread ID in *threads*.
+        While it is still one of the reviewer's own finding threads whose
+        last reply disputes the finding (:meth:`_escalates`), the finding is
+        returned in *escalate* with that thread, for
+        :meth:`_escalate_matched`.  Otherwise the dispute no longer answers
+        the thread (it is gone, resolved, linked to an issue, or answered
+        since), so the entry is returned as a :class:`PersistingFinding`,
+        for :meth:`_recheck_persisting` to reopen the thread, skip the
+        finding or post it, as the dedupe would have decided had it seen the
+        thread as it is now.  An entry that names no thread is returned in
+        *repost*, to be posted as new.
+        """
+        if not disputed:
+            return [], [], []
+        by_id = {t.thread_id: t for t in threads}
+        ctx = self._trust_context(pr_number)
+        escalate: list[tuple[ReviewFinding, ReviewThread]] = []
+        persisting: list[PersistingFinding] = []
+        repost: list[ReviewFinding] = []
+        for entry in disputed:
+            stale = entry.thread
+            if stale is None:
+                repost.append(entry.finding)
+                continue
+            thread = by_id.get(stale.thread_id)
+            if (
+                thread is not None
+                and self._is_own_finding_thread(thread, ctx)
+                and self._escalates(entry.finding, thread, ctx)
+            ):
+                escalate.append((entry.finding, thread))
+                continue
+            logger.info(
+                "Not escalating '%s' in %s — its thread is gone or no longer ends "
+                "with a dispute; rechecking it as a persisting finding",
+                entry.finding.title, entry.finding.file,
+            )
+            persisting.append(PersistingFinding(
+                finding=entry.finding, thread=stale,
+                existing=entry.existing, reason=entry.reason,
+            ))
+        return escalate, persisting, repost
 
     # ------------------------------------------------------------------
     # Reply-coverage audit (read-only, makes no model call)

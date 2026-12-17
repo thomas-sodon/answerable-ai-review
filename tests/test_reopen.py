@@ -18,7 +18,9 @@ from answerable.markers import _DEFECT_PERSISTS_MARKER
 from answerable.review import (
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
+    DuplicateFinding,
     PersistingFinding,
+    PostReviewResult,
     PRReviewer,
     ReviewFinding,
     ReviewResult,
@@ -297,16 +299,20 @@ async def test_other_open_threads_are_plain_duplicates(node: dict[str, Any]) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_bug_repeating_an_outdated_thread_whose_last_reply_disputes_it_is_a_duplicate() -> None:
+async def test_a_bug_repeating_an_outdated_thread_whose_last_reply_disputes_it_is_escalated() -> None:
     # The dispute answers the thread: replying there that a "previously
     # resolved" defect persists would demand another answer to a finding
-    # someone already disputed, and fail the review.
+    # someone already disputed, and fail the review.  Dropping it as a
+    # duplicate would leave the dispute as the answer on every later run, so
+    # posting escalates it, as when the title matcher ties it to the thread.
     node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
                  replies=("Could not prove this defect: y is validated upstream.",))
     result = await _dedupe([node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}])
     assert result.persisting == []
-    assert len(result.duplicates) == 1
+    assert result.duplicates == []
     assert result.findings == []
+    (match,) = result.disputed_matches
+    assert match.thread is not None and match.thread.thread_id == "PRRT_own"
 
 
 def test_persisting_on_an_outdated_thread_disputed_since_is_skipped() -> None:
@@ -323,6 +329,144 @@ def test_persisting_on_an_outdated_thread_disputed_since_is_skipped() -> None:
     assert result.reopened == []
     assert result.skipped == [pf.finding]
     host.reply_to_review_comment.assert_not_called()
+
+
+# ------------------------------------------------------------------
+# Dedupe matches on a disputed thread
+# ------------------------------------------------------------------
+
+_DISPUTE = "Could not prove this defect: y is validated upstream."
+
+
+def _disputed(*, outdated: bool = False, resolved: bool = False,
+              replies: tuple[str, ...] = (_DISPUTE,)) -> dict[str, Any]:
+    """The reviewer's own thread at app/a.py:2, whose last reply disputes it."""
+    return _node("PRRT_own", OWN, resolved=resolved, outdated=outdated, author="github-actions",
+                 replies=replies)
+
+
+async def _dedupe_then_post(
+    node: dict[str, Any], findings: list[ReviewFinding],
+    fresh: list[dict[str, Any]] | None = None,
+) -> tuple[ReviewResult, PostReviewResult, MagicMock]:
+    """Dedupe *findings* (each a duplicate of T0), then post them; posting
+    reads *fresh* threads when given."""
+    host = _host([node])
+    host.create_issue.return_value = 99
+    reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
+    result = ReviewResult(findings=list(findings))
+    duplicates = [{"id": i, "existing": "T0", "reason": "same"} for i in range(len(findings))]
+    response = QueryResult(response=json.dumps({"duplicates": duplicates}), usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
+        await reviewer._dedupe(1, result)
+    if fresh is not None:
+        host.get_pr_review_threads.return_value = fresh
+    posted = reviewer.post_review(
+        1, result.findings, "S", diff=None, persisting=result.persisting,
+        disputed_matches=result.disputed_matches,
+    )
+    return result, posted, host
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("outdated", "finding"), [
+    # Its own title, but further than 5 lines from a thread that is not
+    # outdated: the title matcher leaves it to the dedupe session.
+    (False, dataclasses.replace(_bug("Unchecked divide when computing y"), line=20)),
+    # Reworded, on a thread that went outdated.
+    (True, _bug()),
+], ids=["same-title-out-of-window", "reworded-on-outdated"])
+async def test_a_bug_the_dedupe_ties_to_a_disputed_thread_is_escalated(
+    outdated: bool, finding: ReviewFinding,
+) -> None:
+    result, posted, host = await _dedupe_then_post(_disputed(outdated=outdated), [finding])
+
+    assert result.duplicates == [] and result.persisting == [] and result.findings == []
+    host.create_issue.assert_called_once()
+    pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+    assert (pr, comment_id) == (1, 100)
+    assert body.startswith("Tracked in #99")
+    assert posted.disputed == [finding]
+    assert (posted.posted, posted.reopened, posted.skipped) == ([], [], [])
+    host.post_pr_review.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_two_bugs_the_dedupe_ties_to_one_disputed_thread_are_escalated_once() -> None:
+    first, second = _bug("Zero division"), _bug("Divides by zero")
+    _result, posted, host = await _dedupe_then_post(_disputed(), [first, second])
+
+    host.create_issue.assert_called_once()
+    host.reply_to_review_comment.assert_called_once()
+    assert posted.disputed == [first]
+    assert posted.skipped == [second]
+    host.post_pr_review.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_nit_the_dedupe_ties_to_a_disputed_outdated_thread_is_a_duplicate() -> None:
+    # Only a bug is raised again on an outdated thread, so only a bug is
+    # escalated there, as on the title matcher's path.
+    result = await _dedupe([_disputed(outdated=True)], [_bug(severity="nit")],
+                           [{"id": 0, "existing": "T0"}])
+    assert result.disputed_matches == []
+    assert len(result.duplicates) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_bug_tied_to_a_thread_disputed_by_someone_who_does_not_count_is_not_escalated() -> None:
+    node = _disputed()
+    node["comments"]["nodes"][1]["author"] = {"__typename": "Bot", "login": "remediator"}
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False,
+                          settings=Settings().replace(answer_authors="humans"))
+    result = ReviewResult(findings=[_bug()])
+    response = QueryResult(response=json.dumps({"duplicates": [{"id": 0, "existing": "T0"}]}),
+                           usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=response):
+        await reviewer._dedupe(1, result)
+    assert result.disputed_matches == []
+    assert len(result.duplicates) == 1
+
+
+@pytest.mark.parametrize(("fresh", "outcome"), [
+    ([], "posted"),  # the thread is gone: nothing holds the bug back
+    ([_disputed(replies=(_DISPUTE, "Tracked in #12"))], "skipped"),  # an issue tracks it now
+    ([_disputed(replies=(_DISPUTE, "Fair point, but see below."))], "skipped"),  # answered again
+    ([_disputed(outdated=True, replies=(_DISPUTE, "Fair point."))], "reopened"),  # outdated, undisputed
+    ([_disputed(resolved=True)], "reopened"),  # resolved since
+], ids=["gone", "issue-linked", "answered", "outdated-answered", "resolved"])
+@pytest.mark.asyncio
+async def test_a_disputed_match_is_rechecked_at_posting_time(
+    fresh: list[dict[str, Any]], outcome: str,
+) -> None:
+    finding = _bug()
+    _result, posted, host = await _dedupe_then_post(_disputed(), [finding], fresh=fresh)
+
+    host.create_issue.assert_not_called()
+    assert posted.disputed == []
+    assert getattr(posted, outcome) == [finding]
+    if outcome == "reopened":
+        (_pr, _comment_id, body) = host.reply_to_review_comment.call_args[0]
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+
+
+def test_a_disputed_match_whose_issue_cannot_be_filed_is_skipped() -> None:
+    # As on the title matcher's path: the thread still holds the finding.
+    node = _disputed()
+    host = _host([node])
+    host.create_issue.return_value = None
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    (thread,) = PRReviewer._parse_review_threads([node])
+    finding = _bug()
+    match = DuplicateFinding(finding=finding, existing="T0", reason="same", thread=thread)
+
+    posted = reviewer.post_review(1, [], "S", diff=None, disputed_matches=[match])
+
+    host.create_issue.assert_called_once()
+    host.reply_to_review_comment.assert_not_called()
+    assert (posted.disputed, posted.skipped) == ([], [finding])
+    host.post_pr_review.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -851,6 +995,50 @@ def test_cli_passes_persisting_to_post_review() -> None:
 
     assert exc.value.code == 1
     assert mock_cls.return_value.post_review.call_args.kwargs["persisting"] == [pf]
+
+
+def _disputed_match() -> DuplicateFinding:
+    (thread,) = PRReviewer._parse_review_threads([_disputed()])
+    return DuplicateFinding(finding=_bug(), existing="T0 (review thread)", reason="same", thread=thread)
+
+
+def test_cli_passes_disputed_matches_to_post_review() -> None:
+    match = _disputed_match()
+    result = _Result([])
+    result.disputed_matches = [match]  # type: ignore[attr-defined]
+    with (
+        patch.object(sys, "argv", ARGV),
+        patch("answerable.cli.PRReviewer") as mock_cls,
+        patch("answerable.cli.asyncio") as mock_asyncio,
+    ):
+        mock_asyncio.run.return_value = result
+        mock_cls.return_value.post_review.return_value = PostReviewResult(
+            posted=[], reopened=[], filtered=[], skipped=[], disputed=[match.finding],
+        )
+        cli.main()
+
+    assert mock_cls.return_value.post_review.call_args.kwargs["disputed_matches"] == [match]
+
+
+def test_cli_dry_run_lists_disputed_matches(capsys: pytest.CaptureFixture[str]) -> None:
+    match = _disputed_match()
+    result = _Result([])
+    result.disputed_matches = [match]  # type: ignore[attr-defined]
+    with (
+        patch.object(sys, "argv", [*ARGV, "--dry-run"]),
+        patch("answerable.cli.PRReviewer") as mock_cls,
+        patch("answerable.cli.asyncio") as mock_asyncio,
+    ):
+        mock_asyncio.run.return_value = result
+        mock_cls.return_value._filter_tracked_findings.side_effect = lambda f, _pr=None: f
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+
+    # Escalated, it would not block; a dry run escalates nothing.
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "Disputed on its thread (a real run escalates it to an issue): 1" in out
+    assert "app/a.py:2 — Division by zero (disputed on T0 (review thread)): same" in out
 
 
 @pytest.mark.parametrize(("tracked", "code"), [(False, 1), (True, 0)])
