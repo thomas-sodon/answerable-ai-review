@@ -204,8 +204,9 @@ def fetch_context_files(
     without the team's rules.  With the default name, a file that is too
     large or not text counts as absent and is listed in ``unused`` (the
     instructions file's fallback is tried next); a failed read still raises.
-    An agent guideline file that cannot be read is skipped (it is background
-    only).
+    An agent guideline file over :data:`MAX_GUIDELINE_BYTES`, not text, or
+    that cannot be read is skipped and listed in ``skipped`` with the reason
+    (it is background only).
     """
     files = ContextFiles()
     path = _file_setting(settings, "instructions_file", default_branch=default_branch)
@@ -226,6 +227,10 @@ def fetch_context_files(
             files.asked.append(name)
             try:
                 text = host.get_file_text(name, sha, max_bytes=MAX_GUIDELINE_BYTES)
+            except _CONTENT_ERRORS as exc:
+                logger.warning("%s is not used: %s", name, exc)
+                files.skipped.append(f"{name} ({exc.reason})")
+                continue
             except Exception as exc:
                 logger.warning("Could not read %s from the default branch: %s", name, exc)
                 files.skipped.append(f"{name} (could not be read)")

@@ -580,8 +580,9 @@ exit `1` (`failure_reason` `trusted_files`). With the default name, a file that
 is over 20 KB or isn't a UTF-8 text file, such as a `REVIEW.md` written for
 people, is left out with a warning (for `REVIEW.md`, then
 `.github/answerable/REVIEW.md` is tried); a failed API call still stops the
-run. An agent guideline file that can't be read is left out with a warning;
-each is cut at 20,000 characters. A pull request
+run. An agent guideline file that is over 64 KB, isn't a UTF-8 text file or
+can't be read is left out with a warning that says which; the rest are each
+cut at 20,000 characters. A pull request
 that edits any of these files gets a notice: the change applies after merge.
 
 **Ids.** Each exclusion, learning and path instruction has an id. `[id] text`

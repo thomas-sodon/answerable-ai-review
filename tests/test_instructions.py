@@ -153,6 +153,19 @@ class TestFetch:
         assert files.asked == list(GUIDELINE_FILES)
         assert {limit for _, _, limit in branch.reads} == {MAX_GUIDELINE_BYTES}
 
+    def test_an_agent_guideline_file_that_is_not_usable_text_says_why(self) -> None:
+        branch = Branch(
+            {"AGENTS.md": "Use tabs."},
+            errors={
+                "CLAUDE.md": FileContentError("CLAUDE.md is 70000 bytes", reason="too large"),
+                ".github/copilot-instructions.md": FileContentError("x", reason="not UTF-8 text"),
+            },
+        )
+        settings = _settings(agent_guidelines="default-branch", instructions_file="off", learnings_file="off")
+        files = fetch_context_files(branch, SHA, settings, default_branch=False)
+        assert files.guidelines == [TrustedFile("AGENTS.md", "Use tabs.")]
+        assert files.skipped == ["CLAUDE.md (too large)", ".github/copilot-instructions.md (not UTF-8 text)"]
+
 
 # ---------------------------------------------------------------------------
 # The learnings file
