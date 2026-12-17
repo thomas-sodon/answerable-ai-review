@@ -85,19 +85,42 @@ class TestGitConfig:
 
     @pytest.mark.parametrize("config", [
         # What `git clone https://$TOKEN@github.com/...` writes: GitHub takes a
-        # token as the user name, so any user name in an http(s) URL counts.
+        # token as the user name, so a user name that looks like one counts.
         f'[remote "origin"]\n\turl = https://{TOKEN}@github.com/o/r.git\n',
-        '[remote "origin"]\n\turl = https://user@github.com/o/r\n',
+        f'[remote "origin"]\n\turl = https://{TOKEN}:@github.com/o/r.git\n',
         # What `git config url.<url>.insteadOf https://github.com/` writes.
         f'[url "https://x-access-token:{TOKEN}@github.com/"]\n\tinsteadOf = https://github.com/\n',
         f'[url "https://{TOKEN}@github.com/"]\n\tinsteadOf = https://github.com/\n',
         f'[url "https://github.com/"]\n\tpushInsteadOf = https://{TOKEN}@github.com/\n',
         '[http]\n\tproxy = http://user:hunter2@proxy.example.com:3128\n',
-        '[remote "origin"]\n\turl = "ftps://user@files.example.com/r"\n',
+        f'[remote "origin"]\n\turl = "ftps://{TOKEN}@files.example.com/r"\n',
+        # Twenty characters or more, whatever they are.
+        '[remote "origin"]\n\turl = https://abcdefghij0123456789@git.example.com/r\n',
+        '[remote "origin"]\n\turl = https://%61bcdefghij012345678@git.example.com/r\n',
+        # Shorter, but a token pattern knows it.
+        '[remote "origin"]\n\turl = https://sk-ant-abcdefgh@git.example.com/r\n',
+        # A token in an Azure DevOps URL, which does not name the organization.
+        f'[remote "origin"]\n\turl = https://{TOKEN}@dev.azure.com/myorg/proj/_git/repo\n',
+        # Every URL in the file is looked at.
+        '[remote "a"]\n\turl = https://user@github.com/o/r\n'
+        f'[remote "b"]\n\turl = https://{TOKEN}@github.com/o/r\n',
     ])
     def test_other_urls_with_credentials(self, tmp_path: Path, config: str) -> None:
         _repo(tmp_path, config)
         assert _found(tmp_path) == [(".git/config", "a URL with credentials in it")]
+
+    @pytest.mark.parametrize("url", [
+        # A plain user name is no token: no token format is this short.
+        "https://user@github.com/o/r",
+        '"ftps://user@files.example.com/r"',
+        # The clone URLs Bitbucket and Azure DevOps show.
+        "https://someuser@bitbucket.org/someuser/repo.git",
+        "https://myorg@dev.azure.com/myorg/proj/_git/repo",
+        "https://a-rather-long-organization@dev.azure.com/a-rather-long-organization/p/_git/r",
+    ])
+    def test_urls_with_a_plain_user_name(self, tmp_path: Path, url: str) -> None:
+        _repo(tmp_path, f'[remote "origin"]\n\turl = {url}\n')
+        assert _found(tmp_path) == []
 
     def test_a_url_section_without_credentials(self, tmp_path: Path) -> None:
         _repo(tmp_path, '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n')

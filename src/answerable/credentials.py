@@ -30,6 +30,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from urllib.parse import unquote
+
+from answerable.sanitize import has_token
 
 logger = logging.getLogger("answerable")
 
@@ -49,13 +52,20 @@ _URL_PASSWORD_RE = re.compile(
     r"^\s*(?:push)?url\s*=\s*\"?[a-z][a-z0-9+.-]*://[^/\s@:]+:[^/\s@]+@", re.IGNORECASE | re.MULTILINE,
 )
 # Any other URL with credentials, anywhere in the file: a ``[url "..."]``
-# section name, an ``insteadOf`` value, a proxy.  An http(s) or ftp(s) URL
-# counts with a user name alone, as GitHub takes a token as one (what
-# ``git clone https://$TOKEN@github.com/...`` writes); other schemes only
-# with a password, so ``ssh://git@host/...`` does not.
-_URL_CREDENTIAL_RE = re.compile(
-    r'\b(?:https?|ftps?)://[^/\s@"]+@|\b[a-z][a-z0-9+.-]*://[^/\s@:"]+:[^/\s@"]+@', re.IGNORECASE,
+# section name, an ``insteadOf`` value, a proxy.  A URL of any scheme counts
+# with a password; an http(s) or ftp(s) URL also with a user name that looks
+# like a token (:func:`_token_like_user`), as GitHub takes a token as one
+# (what ``git clone https://$TOKEN@github.com/...`` writes).  So
+# ``ssh://git@host/...`` does not, nor a plain user name such as the one
+# Bitbucket and Azure DevOps put in their clone URLs.
+_URL_PASSWORD_ANY_RE = re.compile(r'\b[a-z][a-z0-9+.-]*://[^/\s@:"]+:[^/\s@"]+@', re.IGNORECASE)
+# An http(s) or ftp(s) URL with user info: the user info (up to the last
+# ``@`` before the host), the host, and the first path segment.
+_URL_USER_RE = re.compile(
+    r'\b(?:https?|ftps?)://([^/\s"]+)@([^/\s"@]*)(?:/([^/\s"?#]*))?', re.IGNORECASE,
 )
+# A user name this long counts as a token: every common token format is.
+_TOKEN_USER_MIN_CHARS: Final = 20
 # ``path`` values: ``include.path`` and ``includeIf.<cond>.path`` load
 # another config file (actions/checkout v6 keeps its token in one).
 _INCLUDE_PATH_RE = re.compile(r'^\s*path\s*=\s*"?([^"\n]+?)"?\s*$', re.IGNORECASE | re.MULTILINE)
@@ -233,9 +243,42 @@ def _git_config_exposures(top: Path, roots: Sequence[_Root]) -> list[Exposure]:
             found.append(Exposure("an http extraheader with an Authorization header", where))
         if _URL_PASSWORD_RE.search(text):
             found.append(Exposure("a remote URL with a password in it", where))
-        elif _URL_CREDENTIAL_RE.search(text):
+        elif _has_url_credentials(text):
             found.append(Exposure("a URL with credentials in it", where))
     return found
+
+
+def _token_like_user(user_info: str, host: str, segment: str | None) -> bool:
+    """Whether the user info of an http(s) or ftp(s) URL may hold a credential.
+
+    It does with a password, or with a user name that looks like a token: one
+    of :data:`_TOKEN_USER_MIN_CHARS` characters or more, or one a token
+    pattern recognises (:func:`~answerable.sanitize.has_token`).  An Azure
+    DevOps clone URL, ``https://ORG@dev.azure.com/ORG/...``, names the
+    organization, not a token.
+    """
+    name, _, password = user_info.partition(":")
+    if password:
+        return True
+    decoded = unquote(name)
+    if not (max(len(name), len(decoded)) >= _TOKEN_USER_MIN_CHARS or has_token(decoded)):
+        return False
+    azure_org = (
+        host.partition(":")[0].lower() == "dev.azure.com"
+        and segment is not None
+        and decoded.lower() == unquote(segment).lower()
+    )
+    return not azure_org
+
+
+def _has_url_credentials(text: str) -> bool:
+    """Whether a URL anywhere in git config *text* holds credentials
+    (:data:`_URL_PASSWORD_ANY_RE`, :func:`_token_like_user`)."""
+    if _URL_PASSWORD_ANY_RE.search(text):
+        return True
+    return any(
+        _token_like_user(m.group(1), m.group(2), m.group(3)) for m in _URL_USER_RE.finditer(text)
+    )
 
 
 def find_exposed_credentials(

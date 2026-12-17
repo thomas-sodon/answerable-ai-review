@@ -67,10 +67,15 @@ finds any:
   of them includes) with an `http.<url>.extraheader` holding an `Authorization`
   header, which `actions/checkout` writes unless `persist-credentials: false`,
   or a URL with credentials in it anywhere in the file (a remote's `url` or
-  `pushurl`, a `[url "..."]` section with `insteadOf`, a proxy): an `http`,
-  `https`, `ftp` or `ftps` URL with a user name, as a token can be one
-  (`git clone https://$TOKEN@github.com/...` writes that), or any URL with a
-  password, but not `ssh://git@host/...`. That is the working directory's own
+  `pushurl`, a `[url "..."]` section with `insteadOf`, a proxy): any URL with
+  a password, or an `http`, `https`, `ftp` or `ftps` URL whose user name looks
+  like a token, as a token can be one (`git clone https://$TOKEN@github.com/...`
+  writes that): one of 20 characters or more, or a known token format such as
+  `ghp_...`. A shorter user name does not count, such as the one in the clone
+  URLs Bitbucket shows (`https://USER@bitbucket.org/...`), nor an Azure DevOps
+  URL's user name that is its organization (`https://ORG@dev.azure.com/ORG/...`),
+  nor `ssh://git@host/...`. To pass with a longer user name, take it out of the
+  URL (`git remote set-url origin https://bitbucket.org/...`). That is the working directory's own
   repository and every other git checkout inside it down to four directory
   levels, such as a second `actions/checkout` step with `path: tools`; the
   search doesn't follow symlinked directories or look inside `.git`
