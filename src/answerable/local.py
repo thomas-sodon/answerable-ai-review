@@ -11,8 +11,12 @@ Instructions, learnings and the root ``.gitattributes`` are read from the
 commit ``HEAD`` points at (:class:`GitFiles`), not from the working tree.
 
 Every ``git`` call runs without external diff drivers, text conversion, a
-pager, a file system monitor or signature checks; the diffs also run
-without the filter drivers the repository's own configuration sets
+pager, a file system monitor or signature checks, and fetches nothing: a
+partial clone's missing objects are not fetched from its promisor remote
+(that would run the upload-pack, ssh, credential or remote helper programs
+its configuration names) and no transport is allowed, so the call fails
+instead (:class:`MissingObjectsError`).  The diffs also run without the
+filter drivers the repository's own configuration sets
 (:func:`_filter_guard`) and without looking inside submodules.  So none of
 these lets the repository's configuration make git run another program.
 Filters from the user's global and system configuration, such as Git LFS,
@@ -66,6 +70,10 @@ class LocalError(Exception):
     """The local diff cannot be read: not a git repository, an unknown base, or git failed."""
 
 
+class MissingObjectsError(LocalError):
+    """git needs objects this partial clone does not have, and fetches nothing."""
+
+
 class LocalFileContentError(LocalError):
     """A file :meth:`GitFiles.get_file_text` found is not usable text.
 
@@ -87,7 +95,13 @@ def _git(
     """
     env = {
         name: value for name, value in os.environ.items() if name != "GIT_EXTERNAL_DIFF"
-    } | {"GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"}
+    } | {
+        "GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0",
+        # No fetch from a partial clone's promisor remote (git 2.44 and
+        # later), and no transport for any fetch on older git: an empty list
+        # overrides every protocol.*.allow the repository sets.
+        "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "",
+    }
     try:
         proc = subprocess.run(
             [*_GIT, *config, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
@@ -96,7 +110,13 @@ def _git(
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise LocalError(f"git could not run ({type(exc).__name__})") from exc
     if proc.returncode not in ok:
-        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        stderr = proc.stderr.decode("utf-8", "replace")
+        if "promisor remote" in stderr or "lazy fetching disabled" in stderr:
+            raise MissingObjectsError(
+                f"git {args[0]} needs objects missing from this partial clone, and a local "
+                "review fetches nothing: fetch them first (running the same git command yourself does)",
+            )
+        detail = stderr.strip().splitlines()
         raise LocalError(f"git {args[0]} failed: {detail[-1] if detail else proc.returncode}")
     return proc.stdout.decode("utf-8", "replace")
 
@@ -145,6 +165,8 @@ def _commit(root: Path, ref: str) -> str | None:
         sha = _git(
             ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"], root,
         ).strip()
+    except MissingObjectsError:
+        raise
     except LocalError:
         return None
     return sha if _SHA_RE.fullmatch(sha) else None
@@ -294,6 +316,8 @@ class GitFiles:
         spec = f"{sha}:{path}"
         try:
             kind = _git(["cat-file", "-t", spec], self._root).strip()
+        except MissingObjectsError:
+            raise
         except LocalError:
             return None
         if kind != "blob":

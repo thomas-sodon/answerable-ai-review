@@ -2,8 +2,8 @@
 
 Attack cases: a repository whose configuration names an external diff
 program, a text conversion driver, a file system monitor, a filter driver,
-a signature program, or a submodule's own such programs (none may run), an
-option-like --base, and a credential readable in the repository (the run
+a signature program, a submodule's own such programs, or a partial clone's
+promisor remote (none may run), an option-like --base, and a credential readable in the repository (the run
 stops, as in the action).
 """
 
@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from answerable import cli
+from answerable import local as local_mod
 from answerable.local import (
     MAX_UNTRACKED_BYTES,
     GitFiles,
@@ -282,6 +283,29 @@ class TestDiff:
         _git(repo, "config", "diff.submodule", "diff")
         texts = [local_diff(repo, uncommitted=True).text, local_diff(repo, base="main", uncommitted=True).text]
         assert all("+Subproject commit" in t for t in texts)
+        assert not marker.exists()
+
+    def test_a_partial_clone_fetches_nothing(self, repo: Path, tmp_path: Path) -> None:
+        # A missing object would be fetched from the promisor remote, running
+        # the upload-pack program its configuration names; the repository's
+        # own protocol.file.allow cannot let a fetch through either.
+        marker = tmp_path / "ran"
+        _git(repo, "config", "uploadpack.allowFilter", "true")
+        clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", "--filter=blob:none", "--branch", "feature", f"file://{repo}", str(clone))
+        missing = _git(clone, "rev-list", "--objects", "--missing=print", "--all")
+        assert any(line.startswith("?") for line in missing.splitlines())
+        _git(clone, "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack")
+        _git(clone, "config", "protocol.file.allow", "always")
+        with pytest.raises(LocalError, match="partial clone"):
+            local_diff(clone, base="origin/main")
+        files = GitFiles(clone, _git(clone, "rev-parse", "origin/main").strip())
+        with pytest.raises(LocalError, match="partial clone"):
+            files.get_file_text("app.py", _git(clone, "rev-parse", "origin/main").strip())
+        assert files.get_file_text("missing.md", _git(clone, "rev-parse", "origin/main").strip()) is None
+        # Older git has no GIT_NO_LAZY_FETCH; no transport is allowed at all.
+        with pytest.raises(LocalError):
+            local_mod._git(["fetch", "-q", "origin"], clone)
         assert not marker.exists()
 
     def test_repo_root(self, repo: Path) -> None:

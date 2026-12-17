@@ -416,7 +416,11 @@ from the commit `HEAD` points at, with the default file names. Credentials
 readable in the repository stop the run as in the action
 ([Claude sessions](#claude-sessions)), and `context_paths` are checked the same
 way (there is no fork to refuse them for). `git` runs with no external diff
-driver, text conversion, pager, file system monitor or signature check. Its
+driver, text conversion, pager, file system monitor or signature check, and it
+fetches nothing: in a partial clone, an object the diff or a file at `HEAD`
+needs that is not there yet is not fetched from the promisor remote (which
+would run the upload-pack, ssh, credential or remote helper programs its
+configuration names), so the run stops (exit `1`) until you fetch it. Its
 diffs run no filter driver the repository's own git configuration sets
 (`.git/config`, the files it includes, the worktree's file); filters set only
 in your global or system configuration, such as Git LFS, still run, and a
@@ -1634,7 +1638,7 @@ This is always on.
 | `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding. With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
 | `--mode command` | The command ran, was refused (not a person with push access, the reviewer itself, a fork), or had nothing to do (not a command, no such check, a skipped check, the head moved) | The event is not `issue_comment` or its payload cannot be read; a GitHub read or write failed; or the check's workflow run did not finish within 40 minutes ([Comment commands](#comment-commands)) |
-| `--local` | Nothing blocking was found, by the same gate policy as a review | At least one blocking finding; **or** the diff cannot be read (not a git repository, an unknown `--base`); **or** the review failed, as above ([Local review](#local-review)) |
+| `--local` | Nothing blocking was found, by the same gate policy as a review | At least one blocking finding; **or** the diff cannot be read (not a git repository, an unknown `--base`, objects missing from a partial clone); **or** the review failed, as above ([Local review](#local-review)) |
 
 In every mode, a settings file that can't be read from the default branch also exits `1` (see
 [Configuration](#configuration)).
