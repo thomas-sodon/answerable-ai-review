@@ -408,6 +408,23 @@ def test_persisting_alongside_new_findings() -> None:
     assert len(result.reopened) == 1
 
 
+def test_a_failed_review_still_records_the_reopened_thread() -> None:
+    node = _node("PRRT_own", OWN, author="github-actions")
+    host = _host([node])
+    host.post_pr_review.side_effect = GitHubError("HTTP 502", status=502)
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    new = ReviewFinding(file="app/b.py", line=1, severity="bug", title="Other bug",
+                        description="d", fix_plan="f")
+    pf = _persisting(node)
+
+    with pytest.raises(GitHubError):
+        reviewer.post_review(1, [new], "S", diff=None, persisting=[pf])
+
+    host.reply_to_review_comment.assert_called_once()
+    assert reviewer.partly_posted is not None
+    assert (reviewer.partly_posted.posted, reviewer.partly_posted.reopened) == ([], [pf.finding])
+
+
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
     ([_node("PRRT_h", HUMAN, replies=("See #40",))], "issue-linked now"),
     ([_node("PRRT_own", OWN, resolved=False, author="github-actions")], "the reviewer's own, open"),

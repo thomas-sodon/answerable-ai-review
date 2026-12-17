@@ -1150,6 +1150,12 @@ def _capped_note(capped: int, limit: int) -> str:
     )
 
 
+def _placed_inline(finding: ReviewFinding, valid_lines: Mapping[str, set[int]]) -> bool:
+    """Whether *finding* is posted as an inline comment: its line is one of
+    *valid_lines*.  Any other finding is an *Additional findings* line."""
+    return finding.line > 0 and finding.line in valid_lines.get(finding.file, set())
+
+
 def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any]:
     """*payload* pinned to *head_sha* (``commit_id``) when it is a commit ID."""
     if is_commit_sha(head_sha):
@@ -1669,6 +1675,8 @@ class PRReviewer:
         # whether any session has answered with a finding yet.
         self.stage = "start"
         self.findings_seen = False
+        # What post_review had posted when it raised (see there), else None.
+        self.partly_posted: PostReviewResult | None = None
         # One nonce for every prompt of the run (rule S4).
         self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
@@ -4203,8 +4211,7 @@ class PRReviewer:
         overflow: list[OverflowItem] = []
         pre = self._pre_existing_handles(findings, valid_lines)
         for finding in findings:
-            file_lines = valid_lines.get(finding.file, set())
-            if finding.line > 0 and finding.line in file_lines:
+            if _placed_inline(finding, valid_lines):
                 comments.append({
                     "path": finding.file,
                     "line": finding.line,
@@ -4244,7 +4251,7 @@ class PRReviewer:
         pre: set[str] = set()
         other: set[str] = set()
         for finding in findings:
-            if finding.line > 0 and finding.line in valid_lines.get(finding.file, set()):
+            if _placed_inline(finding, valid_lines):
                 continue
             try:
                 handle = _overflow_fingerprint(_as_gated(finding))
@@ -4268,7 +4275,7 @@ class PRReviewer:
         """The review payload, the body's pieces, and how they were fitted.
 
         ``fitted.continuations`` are the overflow lines the review body could
-        not hold, for :meth:`_post_continuations`.  The body carries a review
+        not hold, for :meth:`_post_review_payloads`.  The body carries a review
         marker from *stamp* (:func:`_stamped`), within *max_bytes*, and the
         *coverage* note.
         """
@@ -4311,11 +4318,14 @@ class PRReviewer:
         )
         return payload
 
-    def _send_review(self, pr_number: int, payload: dict[str, Any]) -> None:
+    def _send_review(
+        self, pr_number: int, payload: dict[str, Any], *, continuation: bool = False,
+    ) -> None:
         """Post one review payload once every body in it passes :func:`is_postable`.
 
         A refusal of its ``commit_id`` raises :class:`HeadMovedError`; it is
-        never posted again without one.
+        never posted again without one.  A *continuation* is refused after
+        the review itself was posted, which its message says.
         """
         _check_postable(payload.get("body", ""))
         for comment in payload.get("comments", ()):
@@ -4323,6 +4333,12 @@ class PRReviewer:
         try:
             self._host.post_pr_review(pr_number, payload)
         except GitHubError as exc:
+            if refused_commit(exc) and continuation:
+                raise HeadMovedError(
+                    "GitHub refused a continuation review's commit: the pull request's head "
+                    "moved after the review was posted, so the findings left for its "
+                    "continuations were not posted",
+                ) from exc
             if refused_commit(exc):
                 raise HeadMovedError(
                     "GitHub refused the review's commit: the pull request's head moved "
@@ -4340,16 +4356,35 @@ class PRReviewer:
         head_sha: str | None,
         stamp: ReviewStamp | None = None,
         coverage: str = "",
+        sent: list[ReviewFinding] | None = None,
     ) -> None:
         """Post the review, then any continuation reviews.
 
         A refusal as too long builds the review again at half the size and
         posts it once more; a second refusal raises.  Every body carries a
         review marker from *stamp*; a continuation's counts no inline comments.
-        The first body carries the *coverage* note.
+        The first body carries the *coverage* note.  Each body posted adds
+        the *findings* it holds to *sent* (an overflow finding by its
+        handle), so a failure part-way leaves there what went out before it.
         """
         stamp = stamp or ReviewStamp()
         limit = MAX_BODY_BYTES
+        waiting: dict[str, list[ReviewFinding]] = {}
+        for finding in findings:
+            if not _placed_inline(finding, valid_lines):
+                try:
+                    waiting.setdefault(_overflow_fingerprint(_as_gated(finding)), []).append(finding)
+                except ValueError:
+                    continue
+
+        def went_out(body: str, inline: bool = False) -> None:
+            if sent is None:
+                return
+            if inline:
+                sent.extend(f for f in findings if _placed_inline(f, valid_lines))
+            for line in _parse_overflow_findings(body, legacy=False):
+                sent.extend(waiting.pop(line.fingerprint, []))
+
         payload, parts, fitted = self._review_payloads(
             findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=limit,
             stamp=stamp, coverage=coverage,
@@ -4369,6 +4404,7 @@ class PRReviewer:
                 stamp=stamp, coverage=coverage,
             )
             self._send_review(pr_number, payload)
+        went_out(payload["body"], inline=True)
         pre = self._pre_existing_handles(findings, valid_lines)
         # Only the run's last body says end=1, so a run that stopped part-way
         # leaves no verdict to carry forward (answerable.carry).
@@ -4379,7 +4415,10 @@ class PRReviewer:
                 pre=pre, end=index == last,
             )
             try:
-                self._send_review(pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha))
+                self._send_review(
+                    pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha),
+                    continuation=True,
+                )
             except GitHubError as exc:
                 if not refused_too_long(exc):
                     raise
@@ -4388,13 +4427,17 @@ class PRReviewer:
                     parts, list(lines), max_bytes=limit // 2 - _MARKER_ROOM,
                 )
                 for number, piece in enumerate(pieces):
-                    self._send_review(pr_number, _with_commit({
-                        "event": "COMMENT",
-                        "body": _stamped(
-                            piece, stamp, inline=0, footer=parts.footer, pre=pre,
-                            end=index == last and number == len(pieces) - 1,
-                        ),
-                    }, head_sha))
+                    body = _stamped(
+                        piece, stamp, inline=0, footer=parts.footer, pre=pre,
+                        end=index == last and number == len(pieces) - 1,
+                    )
+                    self._send_review(
+                        pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha),
+                        continuation=True,
+                    )
+                    went_out(body)
+            else:
+                went_out(body)
 
     # ------------------------------------------------------------------
     # Disputed finding → issue escalation
@@ -4621,7 +4664,10 @@ class PRReviewer:
         pinned to that commit, so its comments land on the lines that were
         reviewed; GitHub refusing it raises
         :class:`~answerable.pinning.HeadMovedError`, and nothing is posted
-        without it.  Every body is cleaned again, checked by
+        without it.  When posting raises part-way (a continuation review
+        refused, say), :attr:`partly_posted` holds the findings in the bodies
+        already posted and the bugs whose threads were already reopened.
+        Every body is cleaned again, checked by
         :func:`~answerable.sanitize.is_postable` and fitted within GitHub's
         limit (:mod:`answerable.bodies`).
 
@@ -4661,6 +4707,7 @@ class PRReviewer:
         flagged as persisting on a resolved thread, filtered (tracked by
         issues), skipped (existing threads), and resolved as fixed.
         """
+        self.partly_posted = None
         if not findings and not persisting and not fixed:
             # Nothing to post, so a failed thread read must not fail the run.
             logger.info("No findings to post")
@@ -4737,13 +4784,19 @@ class PRReviewer:
         # once per thread, whichever path matched it.
         reopened_findings: list[ReviewFinding] = []
         reopened_threads: set[str] = set()
-        for finding, thread in [*reopen, *persist_reopen]:
-            if thread.thread_id in reopened_threads:
-                skip.append(finding)
-                continue
-            reopened_threads.add(thread.thread_id)
-            self._reopen_thread(pr_number, finding, thread)
-            reopened_findings.append(finding)
+        try:
+            for finding, thread in [*reopen, *persist_reopen]:
+                if thread.thread_id in reopened_threads:
+                    skip.append(finding)
+                    continue
+                reopened_threads.add(thread.thread_id)
+                self._reopen_thread(pr_number, finding, thread)
+                reopened_findings.append(finding)
+        except Exception:
+            self.partly_posted = PostReviewResult(
+                posted=[], reopened=reopened_findings, filtered=[], skipped=[],
+            )
+            raise
 
         if not new_findings:
             logger.info("No new findings to post")
@@ -4761,6 +4814,8 @@ class PRReviewer:
                 finding.severity, finding.title, finding.file, finding.line,
                 self.noise.max_findings,
             )
+        # The findings of the bodies posted so far, for partly_posted.
+        sent: list[ReviewFinding] = []
         try:
             self._post_review_payloads(
                 pr_number, new_findings, valid_lines, summary, filtered,
@@ -4770,9 +4825,19 @@ class PRReviewer:
                     capped=bool(capped),
                 ),
                 coverage=_coverage_note(coverage) + _capped_note(len(capped), self.noise.max_findings),
+                sent=sent,
             )
-        except GitHubError as exc:
-            logger.warning("Failed to post review: %s", exc)
+        except Exception as exc:
+            self.partly_posted = PostReviewResult(
+                posted=sent, reopened=reopened_findings, filtered=[], skipped=[],
+            )
+            if sent:
+                logger.warning(
+                    "Failed to post the rest of the review: %s (%d of %d finding(s) were "
+                    "posted before it stopped)", exc, len(sent), len(new_findings),
+                )
+            elif isinstance(exc, GitHubError):
+                logger.warning("Failed to post review: %s", exc)
             raise
 
         return PostReviewResult(

@@ -1128,7 +1128,9 @@ If GitHub still refuses a review as too long, the run builds it again within hal
 it. If the head moved, the diff is fetched again, at most twice more; a head that keeps moving fails the run
 (`failure_reason` `HeadMovedError`). The review is posted with that commit as `commit_id`, so its comments land on the
 lines that were reviewed. If GitHub refuses the commit (the head moved after the review was read), the run fails and
-nothing is posted; it never posts again without `commit_id`. The commit is the `reviewed-sha` output.
+nothing is posted; it never posts again without `commit_id`. If it refuses the commit of a continuation review (see
+[Body size](#body-size)), the review itself is already on the pull request: the run fails, and the findings left for
+the continuations are not posted. The commit is the `reviewed-sha` output.
 
 ### The checkout
 
@@ -1608,7 +1610,7 @@ review:
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings, blocking or not, in `replies` mode; `null` if the run failed first |
-| `posted` | Findings newly posted or reopened; `0` in a dry run and in `replies` mode; `null` if the run failed first |
+| `posted` | Findings newly posted or reopened; `0` in a dry run and in `replies` mode; `null` if the run failed first. A run that failed part-way through posting counts what it posted before it stopped |
 | `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered. A finding below `fail_on`, or a pre-existing finding with `pre_existing = "non-blocking"`, does not count; `null` if the run failed first |
 | `unanswered` | Unanswered findings in `replies` mode, blocking or not; `null` in the other modes |
 | `non_blocking_unanswered` | Unanswered findings in `replies` mode that do not block |
@@ -1672,10 +1674,12 @@ The findings file and the SARIF file are written when the run ends, and only
 after a review produced a result: a skipped run, a [carried-forward
 verdict](#carrying-a-verdict-forward), `--mode replies`, `--mode command` and a
 run that failed before the review's result write neither. A run that failed
-while posting writes them, with its findings `unposted`. A file that can't be
-written is logged as a warning, and the run's result doesn't change. The
-[outputs](#action-outputs) `findings-file-path` and `sarif-file-path` name the
-files written.
+while posting writes them, with its findings `unposted`, except those it posted
+before it stopped (a review whose continuation was refused, say), which are
+`posted`, and bugs whose threads it had already reopened, which are `reopened`.
+A file that can't be written is logged as a warning, and the run's result
+doesn't change. The [outputs](#action-outputs) `findings-file-path` and
+`sarif-file-path` name the files written.
 
 ### The findings file
 

@@ -63,6 +63,7 @@ def _main(
     post: PostReviewResult | None = None, post_error: Exception | None = None,
     review_error: Exception | None = None, meta: PRMeta | None = None, env: dict[str, str] | None = None,
     tracked: list[ReviewFinding] | None = None, skipped: list[ReviewFinding] | None = None,
+    partly: PostReviewResult | None = None,
 ) -> Run:
     record = tmp_path / "run.json"
     outputs = tmp_path / "outputs"
@@ -71,6 +72,8 @@ def _main(
     reviewer.review = AsyncMock(return_value=result, side_effect=review_error)
     if post_error is not None:
         reviewer.post_review.side_effect = post_error
+    if partly is not None:
+        reviewer.partly_posted = partly
     reviewer.post_review.return_value = post or PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
     reviewer.find_unreplied_comments.return_value = UnrepliedComments()
     reviewer._filter_tracked_findings.side_effect = lambda f, _pr=None: [x for x in f if x not in (tracked or [])]
@@ -179,6 +182,18 @@ class TestReview:
         assert run.code == 1
         assert _statuses(out / "f.json") == [("a", "unposted")]
         assert json.loads((out / "f.json").read_text())["result"] == "failed-error"
+
+    def test_a_post_that_failed_part_way_records_what_went_out(
+        self, tmp_path: Path, out: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        posted, reopened, rest = _f("posted"), _f("reopened"), _f("rest")
+        result = ReviewResult(findings=[posted, reopened, rest], diff=DIFF)
+        partly = PostReviewResult(posted=[posted], reopened=[reopened], filtered=[], skipped=[])
+        run = _main(tmp_path, capsys, "--findings-file", str(out / "f.json"), result=result,
+                    post_error=GitHubError("HTTP 502", status=502), partly=partly)
+        assert (run.code, run.record["result"], run.record["posted"]) == (1, "failed-error", 2)
+        assert run.outputs["posted-count"] == "2"
+        assert _statuses(out / "f.json") == [("posted", "posted"), ("reopened", "reopened"), ("rest", "unposted")]
 
     def test_a_failed_review_writes_nothing(self, tmp_path: Path, out: Path,
                                             capsys: pytest.CaptureFixture[str],

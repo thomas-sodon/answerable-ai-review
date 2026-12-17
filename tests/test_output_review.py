@@ -352,6 +352,58 @@ def test_a_too_long_continuation_is_split() -> None:
     assert {f.fingerprint for f in union} == {_overflow_fingerprint(f) for f in findings}
 
 
+def _many_overflow_findings(n: int = 1200) -> list[ReviewFinding]:
+    return [
+        _finding(file=f"pkg/module_{k:04d}/deeply/nested/file_name.py", line=k + 1,
+                 title=f"Finding {k} " + "t" * 60, description="d" * 900)
+        for k in range(n)
+    ]
+
+
+@pytest.mark.parametrize("refusal", [COMMIT_REFUSED, GitHubError("HTTP 502", status=502)])
+def test_a_refused_continuation_says_what_was_posted(refusal: GitHubError) -> None:
+    host = _host()
+    inline = _finding(title="Inline bug")
+    findings = [inline, *_many_overflow_findings()]
+    calls: list[dict[str, Any]] = []
+
+    def post(_pr: int, payload: dict[str, Any]) -> None:
+        calls.append(payload)
+        if len(calls) == 2:
+            raise refusal
+
+    host.post_pr_review.side_effect = post
+    reviewer = _reviewer(host)
+    with pytest.raises(GitHubError) as caught:
+        reviewer.post_review(42, findings, "Summary", diff=DIFF, head_sha=SHA)
+    assert "nothing was posted" not in str(caught.value)
+    if refusal is COMMIT_REFUSED:
+        assert isinstance(caught.value, HeadMovedError)
+        assert "after the review was posted" in str(caught.value)
+    else:
+        assert caught.value is refusal
+    # What the posted review holds is posted; the rest is not.
+    first = {f.fingerprint for f in _parse_overflow_findings(calls[0]["body"])}
+    partial = reviewer.partly_posted
+    assert partial is not None and partial.reopened == []
+    assert partial.posted[0] is inline
+    assert {_overflow_fingerprint(f) for f in partial.posted[1:]} == first
+    assert 0 < len(partial.posted) < len(findings)
+
+
+def test_a_refused_review_posted_nothing() -> None:
+    host = _host()
+    host.post_pr_review.side_effect = COMMIT_REFUSED
+    reviewer = _reviewer(host)
+    with pytest.raises(HeadMovedError, match="nothing was posted"):
+        reviewer.post_review(42, [_finding()], "s", diff=DIFF, head_sha=SHA)
+    assert reviewer.partly_posted is not None and reviewer.partly_posted.posted == []
+    # A later call that posts everything leaves nothing partial behind.
+    host.post_pr_review.side_effect = None
+    reviewer.post_review(42, [_finding()], "s", diff=DIFF, head_sha=SHA)
+    assert reviewer.partly_posted is None
+
+
 def test_a_body_that_fails_the_last_check_is_never_posted(monkeypatch: pytest.MonkeyPatch) -> None:
     host = _host()
     reviewer = _reviewer(host)

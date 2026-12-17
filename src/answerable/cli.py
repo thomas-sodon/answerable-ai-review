@@ -115,6 +115,7 @@ from answerable.review import (
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
     OverflowFinding,
+    PostReviewResult,
     PRReviewer,
     ReviewThread,
     _extract_thread_title,
@@ -458,6 +459,24 @@ def _exit(report: RunReport, decision: ExitDecision, *, always: bool) -> None:
     report.result = decision.result
     if decision.code or always:
         sys.exit(decision.code)
+
+
+def _record_partly_posted(report: RunReport, partial: object) -> None:
+    """Record what a review that failed while posting had posted before it stopped.
+
+    *partial* is :attr:`PRReviewer.partly_posted`: the findings in the bodies
+    already posted and the bugs whose threads were already reopened.  Those
+    are ``posted`` and ``reopened`` in the findings file, and counted in the
+    run record's ``posted``; the rest stay ``unposted``.  Nothing is recorded
+    when nothing went out.
+    """
+    if not isinstance(partial, PostReviewResult) or not (partial.posted or partial.reopened):
+        return
+    if report.ledger is not None:
+        report.ledger.settle(posted=partial.posted, reopened=partial.reopened)
+    actioned = partial.posted + partial.reopened
+    report.posted = len(actioned)
+    report.posted_items = [ReportItem.of_finding(f) for f in actioned]
 
 
 def _fail(report: RunReport, error: str, *, allowed: bool = False) -> NoReturn:
@@ -1283,6 +1302,7 @@ def _run(
         _say(f"Summary: {result.summary}")
         for f in result.findings:
             _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {f.description}")
+        _record_partly_posted(report, getattr(reviewer, "partly_posted", None))
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
     if report.ledger is not None:
