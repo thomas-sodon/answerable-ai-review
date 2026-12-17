@@ -233,6 +233,27 @@ def test_review_is_posted_against_the_reviewed_commit() -> None:
     assert payload["comments"][0]["path"] == "a.py"
 
 
+@pytest.mark.asyncio
+async def test_a_diff_byte_that_is_not_utf8_is_reviewed_and_posted() -> None:
+    # gh's diff read keeps such a byte as a lone surrogate (GitHubClient._run).
+    diff = DIFF.replace("+two", "+caf\udce9")
+    host = _host()
+    host.get_pr_diff.return_value = diff
+    reviewer = _reviewer(host)
+    query = AsyncMock(return_value=_answer({"summary": "s", "findings": [{
+        "file": "a.py", "line": 2, "severity": "bug", "title": "T", "description": "d",
+    }]}))
+    with patch("answerable.review.query", query):
+        result = await reviewer.review(42)
+    prompt = query.call_args.kwargs.get("prompt") or query.call_args.args[0]
+    assert "+caf<U+DCE9>" in prompt
+    prompt.encode("utf-8")
+    reviewer.post_review(42, result.findings, result.summary, diff=result.diff, head_sha=SHA)
+    (payload,) = _posted(host)
+    assert payload["comments"][0]["line"] == 2
+    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
 def test_no_commit_id_when_the_head_is_unknown() -> None:
     host = _host()
     reviewer = _reviewer(host)

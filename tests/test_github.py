@@ -10,7 +10,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from answerable.fences import Fence
 from answerable.github import DiffTooLargeError, GitHubClient, GitHubError
+from answerable.markers import diff_hash
 
 
 class TestListIssuesUsesRun:
@@ -143,6 +145,28 @@ class TestGetPrDiff:
 
         with patch("answerable.github.subprocess.run", side_effect=gh):
             assert GitHubClient(repo="owner/repo").get_pr_diff(42) == diff
+
+    def test_get_pr_diff_keeps_bytes_that_are_not_utf8(self) -> None:
+        """A Latin-1 file in the diff neither ends the run nor blurs the diff hash."""
+        head = b"diff --git a/m.properties b/m.properties\n@@ -1 +1 @@\n-name=cafe\n+name=caf"
+        real_run = subprocess.run
+
+        def read(raw: bytes) -> str:
+            def gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+                script = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+                return real_run([sys.executable, "-c", script, raw.hex()], **kwargs)
+
+            with patch("answerable.github.subprocess.run", side_effect=gh):
+                return GitHubClient(repo="owner/repo").get_pr_diff(42)
+
+        e_acute, e_grave = read(head + b"\xe9\n"), read(head + b"\xe8\n")
+        assert e_acute.endswith("+name=caf\udce9\n")
+        assert e_acute.encode("utf-8", "surrogateescape") == head + b"\xe9\n"
+        assert diff_hash(e_acute) != diff_hash(e_grave)
+        # The prompt shows the byte and holds only text that can be sent.
+        shown = Fence("0" * 16).wrap("diff", e_acute, reveal=True)
+        assert "+name=caf<U+DCE9>" in shown
+        shown.encode("utf-8")
 
     def test_get_pr_diff_read_as_bytes_still_names_a_refused_diff(self) -> None:
         error = subprocess.CalledProcessError(

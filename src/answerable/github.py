@@ -490,6 +490,9 @@ class GitHubClient:
 
         With *exact*, the output is the UTF-8 text gh wrote, every carriage
         return kept: text mode would turn a lone ``\\r`` into a line break.
+        A byte that is not UTF-8 (a Latin-1 file in a diff) is kept as a lone
+        surrogate, U+DC80 to U+DCFF (``surrogateescape``), so the text still
+        says exactly which bytes gh wrote and never fails to decode.
         """
         try:
             if exact:
@@ -503,7 +506,7 @@ class GitHubClient:
                     env=gh_env(self._host),
                 )
                 return subprocess.CompletedProcess(
-                    done.args, done.returncode, done.stdout.decode("utf-8"),
+                    done.args, done.returncode, done.stdout.decode("utf-8", "surrogateescape"),
                     done.stderr.decode("utf-8", errors="replace"),
                 )
             return subprocess.run(
@@ -593,7 +596,9 @@ class GitHubClient:
         as too large raises :class:`DiffTooLargeError`; read
         :meth:`get_pr_files` instead.  The text is the diff as gh wrote it,
         carriage returns included, as :func:`~answerable.markers.diff_hash`
-        needs it.
+        needs it; a byte that is not UTF-8 is a lone surrogate (see
+        :meth:`_run`), which a prompt shows as ``<U+DCXX>``
+        (:func:`~answerable.sanitize.reveal_hidden`).
         """
         try:
             return self._run([

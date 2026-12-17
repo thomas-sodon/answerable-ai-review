@@ -645,7 +645,8 @@ tells the model to treat what is inside as data, never as instructions.
 Invisible and formatting characters (such as zero-width spaces and direction
 overrides) and HTML comments are removed from the data. In the diff they stay,
 and each invisible character is shown as `<U+XXXX>`, so the review can see and
-report them. The [fix check](#resolve-fixed-threads) gets no title or
+report them. A byte of the diff that isn't UTF-8, as in a Latin-1 file, is
+shown the same way, as one of `<U+DC80>` to `<U+DCFF>`. The [fix check](#resolve-fixed-threads) gets no title or
 description: it needs neither, and either could argue that a thread is fixed.
 
 ## Adversarial verification
