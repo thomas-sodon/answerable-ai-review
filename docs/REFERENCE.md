@@ -339,7 +339,7 @@ either holds:
 |---|---|
 | Fixed | `fixed in`, `fixed by`, `addressed in`, `applied in` or `resolved in` (with `automatically` or `locally` before *in* if you like), then a commit, a `#` PR, a URL or `the latest push`. Or just `fixed`, by itself or before punctuation |
 | Disputed | `disputed`, `not a bug`, `not a defect` or `false positive`, then `:` or a dash, then a reason: two words or more, or one long one such as `intentional` |
-| Tracked | `tracked in`, `tracked as` or `tracked:`, then `#12`, `owner/repo#12`, a URL or a key such as `PROJ-12` |
+| Tracked | `tracked in`, `tracked by`, `tracked as` or `tracked:`, then `#12`, `owner/repo#12`, a URL or a key such as `PROJ-12` |
 | Remediation tool phrases | `Could not prove this defect`, `Could not prove this bug`, `Fixed automatically`, `Fixed locally with implementation-plan context.`, `Declined with implementation-plan context.`, `Answered with implementation-plan context.` |
 
 The answer has to start a line, in any case except that the tool phrases are
@@ -711,8 +711,10 @@ turn red. These no longer count:
 - `of-` acknowledgements by people or bots who can't answer, or in a quote or
   code block.
 
-Reviews change too. Issue links and "Could not prove this defect" replies count
-only from people and bots who can answer, and an open thread started by a person
+Reviews change too. Only a comment that says `tracked in #12`, or the like, makes
+an [issue link](#issue-links); `see #12`, or an issue named in the finding, no
+longer does. Issue links and "Could not prove this defect" replies count only from
+people and bots who can answer, and an open thread started by a person
 who can't no longer keeps a bug from being posted.
 
 To turn the check green, resolve the thread, or add a reply that starts with

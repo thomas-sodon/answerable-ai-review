@@ -2330,7 +2330,7 @@ def test_thread_has_issue_link(reply: str) -> None:
     "Removed `# TODO: tracked in #42`", "Fixed:\n```diff\n-# tracked in #42\n```", "```\ntracked in #42\n```",
     "```\nLoad the config.\n\nTracked in #42\n```", "- ~~~md\n  Done.\n\n  Tracked in #42\n  ~~~",
     "````\n```\n\nTracked in #42\n````", "```\nnever closed\n\nTracked in #42",
-    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43",
+    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43", "```\nx\n```\n    Tracked in #42",
 ])
 def test_thread_has_no_issue_link(reply: str) -> None:
     assert _reviewer()._thread_has_issue_link(_make_thread(replies=(reply,))) is False

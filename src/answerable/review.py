@@ -461,9 +461,9 @@ _UNSPACED_RE = re.compile(
 # deny it ("not tracked in #12").
 _TRACKED_RE = re.compile(
     _REPLY_START
-    + r"[*_(]*+tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:(?:github\s+)?issue\s+)?[`*_]*+"
-    r"(?:(?:\[[^\]]{0,300}\]\()?<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
-    r"|\[?`?(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_]))",
+    + r"[*_(]*+tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:(?:github\s+)?issue\s+)?[*_]*+"
+    r"(?:(?:\[(?:[^\[\]]|\[[^\[\]]{0,100}\]){0,300}\]\()?<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
+    r"|[`\[<*_]*+(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_]))",
     re.IGNORECASE,
 )
 # What follows makes it a question: "Tracked in #12, right?"; not a new sentence,
@@ -554,6 +554,7 @@ def _prose(body: str) -> list[tuple[str, str]]:
         if fence:
             if text.startswith(fence) and not text.strip(fence[0]):
                 fence = ""
+                after_blank = True
         elif marker:
             fence, previous = marker, ""
             in_list = in_list or _LIST_ITEM_RE.match(text) is not None
