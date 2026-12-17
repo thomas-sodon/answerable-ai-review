@@ -287,7 +287,6 @@ def test_persisting_alongside_new_findings() -> None:
 
 
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
-    ([], "thread gone"),
     ([_node("PRRT_h", HUMAN, resolved=False)], "already reopened"),
     ([_node("PRRT_h", HUMAN, replies=("Tracked in #40",))], "issue-linked now"),
 ])
@@ -304,6 +303,28 @@ def test_persisting_rechecked_against_fresh_threads(
     host.unresolve_review_thread.assert_not_called()
     assert result.reopened == []
     assert result.skipped == [pf.finding], reason
+
+
+@pytest.mark.parametrize("fresh_nodes", [
+    [], [_node("PRRT_h", HUMAN, resolved=False, author="stranger")],
+])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_persisting_whose_thread_holds_nothing_back_any_more_is_posted(
+    fresh_nodes: list[dict[str, Any]], tracked: bool,
+) -> None:
+    """It was deleted, or unresolved by someone who can't answer, during the review."""
+    issue = {"number": 7, "title": "AI Review: Division by zero",
+             "body": "app/a.py divides by zero", "labels": [{"name": "ai-review"}]}
+    host = _host(fresh_nodes, issues=[issue] if tracked else [])
+    host.get_permission.side_effect = lambda login: "none" if login == "stranger" else "write"
+    pf = _persisting(_node("PRRT_h", HUMAN, author="stranger"))
+
+    result = PRReviewer("owner/repo", code_host=host).post_review(1, [], "S", persisting=[pf])
+
+    assert result.posted == ([] if tracked else [pf.finding])
+    assert result.filtered == ([pf.finding] if tracked else [])
+    assert (result.skipped, result.reopened) == ([], [])
+    assert host.post_pr_review.called is not tracked
 
 
 def test_persisting_tracked_by_open_issue_is_filtered() -> None:
