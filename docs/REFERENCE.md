@@ -1149,7 +1149,7 @@ Each review body has one just above its footer:
 | Key | Meaning |
 |---|---|
 | `sha` | The head commit reviewed |
-| `patch` | SHA-256 of the pull request's diff with its `index` lines removed |
+| `patch` | SHA-256 of the pull request's diff exactly as GitHub gives it, with the `index` line of each file's header removed. Lines end only at a line feed, as git's do: a carriage return, form feed or line separator inside a line is part of it |
 | `mb` | The merge base of the base branch's head and the reviewed commit, read through the API; `-` when it could not be read |
 | `cfg` | SHA-256 of the settings that shape a review |
 | `complete` | `1` when the review covered the whole diff and every pass finished |

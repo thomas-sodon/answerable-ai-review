@@ -318,14 +318,33 @@ def strip_markers(body: str) -> str:
     return _MARKER_LINE_RE.sub("", body)
 
 
+# The line git writes in a file's header with the blob IDs, and the mode.
+_INDEX_LINE_RE = re.compile(r"index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: [0-7]{6})?")
+
+
 def diff_hash(diff: str) -> str:
     """SHA-256 of *diff* without its ``index`` lines.
 
     Paths, hunk headers, context and changed lines all count; the blob IDs
-    on ``index`` lines are left out.  Line endings are normalized.
+    on ``index`` lines are left out.  Lines end only at ``\\n``, as git's
+    do: a carriage return, form feed or line separator is part of a line.
+    Only a file header's ``index`` line is left out, one between its
+    ``diff --git`` line and its first hunk, never a line inside a hunk.
     """
-    lines = [line for line in diff.splitlines() if not line.startswith("index ")]
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    lines = diff.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    kept: list[str] = []
+    in_header = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            in_header = True
+        elif line.startswith("@@"):
+            in_header = False
+        elif in_header and _INDEX_LINE_RE.fullmatch(line):
+            continue
+        kept.append(line)
+    return hashlib.sha256("\n".join(kept).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _body_digest(body_above: str) -> str:

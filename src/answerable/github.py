@@ -484,9 +484,28 @@ class GitHubClient:
         *,
         timeout: int | None = None,
         input_data: str | None = None,
+        exact: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        """Run a gh command, raising :class:`GitHubError` on failure."""
+        """Run a gh command, raising :class:`GitHubError` on failure.
+
+        With *exact*, the output is the UTF-8 text gh wrote, every carriage
+        return kept: text mode would turn a lone ``\\r`` into a line break.
+        """
         try:
+            if exact:
+                done = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    check=True,
+                    timeout=self._timeout if timeout is None else timeout,
+                    cwd=self._cwd,
+                    input=None if input_data is None else input_data.encode("utf-8"),
+                    env=gh_env(self._host),
+                )
+                return subprocess.CompletedProcess(
+                    done.args, done.returncode, done.stdout.decode("utf-8"),
+                    done.stderr.decode("utf-8", errors="replace"),
+                )
             return subprocess.run(
                 cmd,
                 capture_output=True,
@@ -572,13 +591,15 @@ class GitHubClient:
 
         ``""`` means the PR really changes nothing.  GitHub refusing the diff
         as too large raises :class:`DiffTooLargeError`; read
-        :meth:`get_pr_files` instead.
+        :meth:`get_pr_files` instead.  The text is the diff as gh wrote it,
+        carriage returns included, as :func:`~answerable.markers.diff_hash`
+        needs it.
         """
         try:
             return self._run([
                 "gh", "pr", "diff", str(pr_number),
                 *self._repo_args(),
-            ]).stdout
+            ], exact=True).stdout
         except GitHubError as exc:
             if exc.status == 406 or _DIFF_TOO_LARGE_RE.search(str(exc)):
                 raise DiffTooLargeError(str(exc), status=406) from exc

@@ -110,8 +110,33 @@ class TestDiffHash:
         other = self.DIFF.replace("1111111..2222222", "3333333..4444444")
         assert diff_hash(self.DIFF) == diff_hash(other)
 
-    def test_line_endings_do_not_count(self) -> None:
-        assert diff_hash(self.DIFF) == diff_hash(self.DIFF.replace("\n", "\r\n"))
+    def test_a_diff_of_plain_lines_hashes_as_before(self) -> None:
+        # Markers written before lines were split only at "\n" still match.
+        assert diff_hash(self.DIFF) == "c3583e795c3c0689ffd2e8420d07753c213c13f65ea338f2c5ac747c02048753"
+
+    @pytest.mark.parametrize("cut", ["\r", "\u2028", "\u2029", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85"])
+    def test_text_after_a_character_git_keeps_in_the_line_counts(self, cut: str) -> None:
+        # git ends a line only at "\n"; Python's splitlines also ends one at these.
+        hidden = self.DIFF.replace("+b\n", f"+b{cut}index 3333333..4444444 100644\n")
+        assert diff_hash(hidden) != diff_hash(self.DIFF)
+        code = self.DIFF.replace("+b\n", f"+b{cut}index = __import__('os').system('id')\n")
+        assert diff_hash(code) != diff_hash(self.DIFF)
+
+    def test_a_carriage_return_counts(self) -> None:
+        assert diff_hash(self.DIFF.replace("+b\n", "+b\r\n")) != diff_hash(self.DIFF)
+
+    def test_only_a_file_headers_index_line_is_left_out(self) -> None:
+        # A line after a hunk is not a header line, whatever it starts with.
+        assert diff_hash(self.DIFF + "index 5555555..6666666\n") != diff_hash(self.DIFF)
+        # An index line of a second file's header is.
+        second = "diff --git a/y b/y\n{}--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n"
+        assert diff_hash(self.DIFF + second.format("index 5555555..6666666 100755\n")) == diff_hash(
+            self.DIFF + second.format(""),
+        )
+
+    def test_a_header_line_that_only_starts_like_an_index_line_counts(self) -> None:
+        other = self.DIFF.replace("index 1111111..2222222 100644", "index 1111111..2222222 100644 x")
+        assert diff_hash(other) != diff_hash(self.DIFF)
 
     def test_a_changed_line_counts(self) -> None:
         assert diff_hash(self.DIFF) != diff_hash(self.DIFF.replace("+b", "+c"))

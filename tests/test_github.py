@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -123,6 +126,23 @@ class TestGetPrDiff:
 
         with patch.object(client, "_run", return_value=MagicMock(stdout="")):
             assert client.get_pr_diff(42) == ""
+
+    def test_get_pr_diff_keeps_every_byte_of_a_line(self) -> None:
+        """A carriage return is part of a line to git, and the diff hash."""
+        diff = (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x\n"
+            "+y = 2\rindex = 1\r\n+caf\u00e9\n"
+        )
+        real_run = subprocess.run
+
+        def gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            assert cmd[:3] == ["gh", "pr", "diff"]
+            # Stands in for gh, writing the diff's bytes.
+            script = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+            return real_run([sys.executable, "-c", script, diff.encode().hex()], **kwargs)
+
+        with patch("answerable.github.subprocess.run", side_effect=gh):
+            assert GitHubClient(repo="owner/repo").get_pr_diff(42) == diff
 
     def test_get_pr_diff_no_repo_omits_flag(self) -> None:
         """get_pr_diff omits --repo when no repo is configured."""
