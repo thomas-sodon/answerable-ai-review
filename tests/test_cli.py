@@ -1193,7 +1193,8 @@ class TestRunRecord:
             "coverage_complete": None,
             "skipped_reason": None, "config_source": "none", "provider": "anthropic",
             "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
-            "instructions": [], "refuted_by_rule": {}, "context_dirs": 0, "linked_issues": None,
+            "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0,
+            "context_dirs": 0, "linked_issues": None,
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:

@@ -46,6 +46,34 @@ inputs:
     description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone; 'false' skips it. Empty means the settings file decides, else true."
     required: false
     default: ""
+  profile:
+    description: "A preset of the noise settings: standard (none), quiet (min-severity bug, min-confidence medium, max-findings 5), balanced (min-severity suggestion, max-findings 15) or thorough (effort xhigh). A setting given anywhere wins over it. Empty means the settings file decides, else standard."
+    required: false
+    default: ""
+  min-severity:
+    description: "Post only findings of this severity or higher: nit, suggestion or bug. Empty means the settings file decides, else nit (all)."
+    required: false
+    default: ""
+  min-confidence:
+    description: "Post only findings the verifier is at least this sure of: low, medium or high. Bugs, and findings with no confidence, are always posted. Empty means the settings file decides, else low (all)."
+    required: false
+    default: ""
+  ignore-categories:
+    description: "Finding categories not to post, comma or newline separated, from logic, security, concurrency, error-handling, performance, data, api, test and other. Bugs are always posted. Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  pre-existing:
+    description: "Findings in code the pull request does not change: block posts them like any other, non-blocking posts them without failing the review, omit does not post them. Empty means the settings file decides, else block."
+    required: false
+    default: ""
+  max-findings:
+    description: "Most new findings posted per run. Bugs are always posted; the lowest severities are left out first. Empty means the settings file decides, else 0 (no limit)."
+    required: false
+    default: ""
+  agent-prompt:
+    description: "'true' adds a collapsed 'Prompt for AI agents' block to each finding comment. Empty means the settings file decides, else false."
+    required: false
+    default: ""
   max-diff-chars:
     description: Maximum diff characters sent to the model (empty = the settings file, else 80000).
     required: false
@@ -233,7 +261,7 @@ outputs:
     description: Findings newly posted or reopened. 0 in a dry run and in replies mode. Empty if the run ended first.
     value: ${{ steps.answerable.outputs.posted-count }}
   blocking-count:
-    description: Findings that fail the check (posted or reopened, would be in a dry run, or unanswered). Empty if the run ended first.
+    description: Findings that fail the check (posted or reopened, would be in a dry run, or unanswered). A pre-existing finding posted with pre-existing non-blocking does not count. Empty if the run ended first.
     value: ${{ steps.answerable.outputs.blocking-count }}
   unanswered-count:
     description: Unanswered findings (replies mode only).
@@ -283,6 +311,13 @@ runs:
         INPUT_VERIFY_FINDINGS: ${{ inputs.verify-findings }}
         INPUT_DEDUPE_FINDINGS: ${{ inputs.dedupe-findings }}
         INPUT_RESOLVE_FIXED_THREADS: ${{ inputs.resolve-fixed-threads }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_MIN_SEVERITY: ${{ inputs.min-severity }}
+        INPUT_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        INPUT_IGNORE_CATEGORIES: ${{ inputs.ignore-categories }}
+        INPUT_PRE_EXISTING: ${{ inputs.pre-existing }}
+        INPUT_MAX_FINDINGS: ${{ inputs.max-findings }}
+        INPUT_AGENT_PROMPT: ${{ inputs.agent-prompt }}
         INPUT_MAX_DIFF_CHARS: ${{ inputs.max-diff-chars }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_MAX_SHARDS: ${{ inputs.max-shards }}
@@ -395,6 +430,13 @@ runs:
         bool_arg verify-findings "$INPUT_VERIFY_FINDINGS"
         bool_arg dedupe-findings "$INPUT_DEDUPE_FINDINGS"
         bool_arg resolve-fixed-threads "$INPUT_RESOLVE_FIXED_THREADS"
+        [ -n "$INPUT_PROFILE" ] && args+=(--profile "$INPUT_PROFILE")
+        [ -n "$INPUT_MIN_SEVERITY" ] && args+=(--min-severity "$INPUT_MIN_SEVERITY")
+        [ -n "$INPUT_MIN_CONFIDENCE" ] && args+=(--min-confidence "$INPUT_MIN_CONFIDENCE")
+        [ -n "$INPUT_IGNORE_CATEGORIES" ] && args+=(--ignore-categories "$INPUT_IGNORE_CATEGORIES")
+        [ -n "$INPUT_PRE_EXISTING" ] && args+=(--pre-existing "$INPUT_PRE_EXISTING")
+        [ -n "$INPUT_MAX_FINDINGS" ] && args+=(--max-findings "$INPUT_MAX_FINDINGS")
+        bool_arg agent-prompt "$INPUT_AGENT_PROMPT"
         bool_arg job-summary "$INPUT_JOB_SUMMARY"
         [ -n "$INPUT_MAX_DIFF_CHARS" ] && args+=(--max-diff-chars "$INPUT_MAX_DIFF_CHARS")
         [ -n "$INPUT_MAX_FILES" ] && args+=(--max-files "$INPUT_MAX_FILES")

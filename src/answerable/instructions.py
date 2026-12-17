@@ -388,6 +388,29 @@ class ReviewContext:
                 return rule if rule.covers(path) else None
         return None
 
+    def finding_rule(self, rule_id: object, path: object) -> str | None:
+        """The id of the path instruction or learning *rule_id* names, as the
+        run spells it, when it covers *path*; else ``None``.
+
+        This is the check behind a finding's ``rule``: an exclusion says what
+        not to report, so no finding applies one.
+        """
+        if not isinstance(rule_id, str):
+            return None
+        wanted = rule_id.strip().lower()
+        for instruction in self.path_instructions:
+            if instruction.id.lower() == wanted:
+                return instruction.id if isinstance(path, str) and instruction.applies([path]) else None
+        for rule in self.learnings:
+            if rule.id.lower() == wanted:
+                return rule.id if rule.covers(path) else None
+        return None
+
+    @property
+    def finding_rules(self) -> bool:
+        """Whether a finding may name a rule: the run has path instructions or learnings."""
+        return bool(self.path_instructions or self.learnings)
+
     @property
     def rule_ids(self) -> tuple[str, ...]:
         """Every id: exclusions, learnings and path instructions."""

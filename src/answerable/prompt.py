@@ -57,8 +57,11 @@ Respond with JSON only — no surrounding text:
       "file": "path/to/file.py",
       "line": 42,
       "severity": "bug | suggestion | nit",
+      "category": "logic | security | concurrency | error-handling | performance | data | api | test | other",
+      "pre_existing": false,
       "title": "Short title",
       "description": "What the problem is and why it matters",
+      "trigger": "optional — for a bug, what makes it happen, in one line",{finding_rule}
       "fix_plan": "Concrete steps to fix this",
       "suggested_code": "optional — replacement code for the line"
     }}
@@ -69,7 +72,13 @@ Respond with JSON only — no surrounding text:
 describe an actual defect — pick the level that reflects severity of the
 defect, not stylistic preference. If the PR looks correct with no defects,
 return an empty findings list with a positive summary. Do not manufacture
-issues where none exist.{language}
+issues where none exist.
+
+``category`` names the kind of defect; use ``other`` when none fits.
+``pre_existing`` is true only when the defect is in code this pull request
+neither adds nor changes, and the change does not cause it or make it worse.
+``trigger`` is for a bug: the input, state or order of events that makes it
+happen, in one line. Leave it out when you cannot name one.{language}
 
 ## PR Information
 {pr}
@@ -110,6 +119,17 @@ For each finding, decide one verdict:
 - ``confirmed`` — you tried to disprove it and could not, and it is accurate
   as written; the defect is real or plausibly real.
 
+Give each verdict a ``confidence``: ``high`` when you read code that shows the
+defect, ``medium`` when the defect is plausible but you could not show it, and
+``low`` when you doubt it but could not disprove it. A finding that says it is
+pre-existing, about code the pull request adds or changes, is ``revised`` with
+``pre_existing`` false.
+
+Some findings come with suggested code, shown after the finding. Judge it on
+its own, after the verdict: ``suggestion_ok`` is true only when the code is a
+correct, complete replacement for that one line and fixes the defect. Leave it
+false when you are unsure. It does not change the verdict.
+
 Refute only with evidence. A finding you merely find unconvincing, but cannot
 disprove, is ``confirmed``. Prefer ``revised`` over ``refuted`` when the
 underlying defect is real. Do not use ``revised`` to report a different,
@@ -123,12 +143,17 @@ Respond with JSON only — no surrounding text:
       "id": 0,
       "verdict": "confirmed | refuted | revised",
       "reason": "One or two sentences citing the code that supports the verdict",{rule_field}
+      "confidence": "high | medium | low",
+      "suggestion_ok": false,
       "revised": {{
         "file": "path/to/file.py",
         "line": 42,
         "severity": "bug | suggestion | nit",
+        "category": "logic | security | concurrency | error-handling | performance | data | api | test | other",
+        "pre_existing": false,
         "title": "Corrected short title",
         "description": "Corrected description",
+        "trigger": "Corrected trigger, in one line",
         "fix_plan": "Fix matching the corrected finding",
         "suggested_code": "optional — replacement code for the line"
       }}
@@ -294,6 +319,9 @@ _ISSUES_REFUTE = """
 _RULE_FIELD = """
       "rule": "only with a refutation that relies on an exclusion or learning: its id","""
 
+_FINDING_RULE_FIELD = """
+      "rule": "optional — the id of the path instruction or learning above that this finding applies","""
+
 
 def _context_dirs(context: ReviewContext) -> str:
     if not context.dirs:
@@ -373,8 +401,9 @@ def review_prompt(
         part=part_note,
         linters=_linters(context),
         extra=extra,
+        finding_rule=_FINDING_RULE_FIELD if context.finding_rules else "",
         language=_language(
-            context, "the summary and each finding's title, description and fix plan",
+            context, "the summary and each finding's title, description, trigger and fix plan",
         ),
         pr=_pr_block(fence, title, body),
         diff=fence.wrap("diff", diff, reveal=True),

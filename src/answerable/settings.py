@@ -58,6 +58,27 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # Where Claude sessions are served from (provider.py sets the CLI up for each).
 PROVIDERS = ("anthropic", "bedrock", "vertex", "foundry")
 
+# A finding's severity, lowest first (answerable.noise).
+SEVERITIES = ("nit", "suggestion", "bug")
+# What a finding is about; the model's answer outside these is "other".
+CATEGORIES = (
+    "logic", "security", "concurrency", "error-handling", "performance", "data", "api", "test",
+    "other",
+)
+# How sure the verifier is that a finding's defect is real, lowest first.
+CONFIDENCES = ("low", "medium", "high")
+# What the review does with a finding in code the pull request does not change.
+PRE_EXISTING_POLICIES = ("block", "non-blocking", "omit")
+
+# The values each ``profile`` sets.  A preset sits below the settings file in
+# :func:`resolve`: any layer that sets one of these keys wins over it.
+PROFILES: dict[str, dict[str, Any]] = {
+    "standard": {},
+    "quiet": {"min_severity": "bug", "min_confidence": "medium", "max_findings": 5},
+    "balanced": {"min_severity": "suggestion", "max_findings": 15},
+    "thorough": {"effort": "xhigh"},
+}
+
 # Provider IDs include ARNs (``:``, ``/``), Vertex versions (``@``) and
 # context-window suffixes (``[...]``).
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,255}")
@@ -89,6 +110,14 @@ def validate_link_hosts(values: list[str]) -> str | None:
     for value in values:
         if ":" in value or validate_host(value):
             return "has an entry that is not a host name such as docs.example.com"
+    return None
+
+
+def validate_categories(values: list[str]) -> str | None:
+    """Return why *values* is not a list of finding categories, or ``None``."""
+    for value in values:
+        if value.lower() not in CATEGORIES:
+            return "has an entry that is not one of " + ", ".join(CATEGORIES)
     return None
 
 
@@ -416,6 +445,54 @@ SPECS: tuple[SettingSpec, ...] = (
             "globs (empty = any branch) (comma or newline separated)"
         ),
     ),
+    # -- Findings and noise (answerable.noise) ---------------------------------
+    SettingSpec(
+        "profile", "enum", "standard", input="profile", choices=tuple(PROFILES),
+        help=(
+            "A preset: 'standard' (none), 'quiet' (min-severity bug, min-confidence "
+            "medium, max-findings 5), 'balanced' (min-severity suggestion, max-findings "
+            "15) or 'thorough' (effort xhigh). A setting given anywhere wins over it"
+        ),
+    ),
+    SettingSpec(
+        "min_severity", "enum", "nit", input="min-severity", choices=SEVERITIES,
+        help="Post only findings of this severity or higher",
+    ),
+    SettingSpec(
+        "min_confidence", "enum", "low", input="min-confidence", choices=CONFIDENCES,
+        help=(
+            "Post only findings the verifier is at least this sure of; bugs, and "
+            "findings with no confidence (verification off or no verdict), are posted"
+        ),
+    ),
+    SettingSpec(
+        "ignore_categories", "list", [], input="ignore-categories",
+        validate=validate_categories, metavar="CATEGORIES",
+        help=(
+            "Finding categories not to post, such as performance,test; bugs are "
+            "always posted (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "pre_existing", "enum", "block", input="pre-existing", choices=PRE_EXISTING_POLICIES,
+        help=(
+            "Findings in code the pull request does not change: 'block' posts them like "
+            "any other, 'non-blocking' posts them without failing the review, 'omit' "
+            "does not post them"
+        ),
+    ),
+    SettingSpec(
+        "max_findings", "int", 0, input="max-findings", validate=validate_non_negative,
+        metavar="N",
+        help=(
+            "Most new findings posted per run (0 = no limit); bugs are always posted, "
+            "and the lowest severities are left out first"
+        ),
+    ),
+    SettingSpec(
+        "agent_prompt", "bool", False, input="agent-prompt",
+        help="Add a collapsed 'Prompt for AI agents' block to each finding comment",
+    ),
     # -- Claude sessions --------------------------------------------------------
     SettingSpec(
         "model", "str", "", input="model", validate=validate_model_id, metavar="MODEL",
@@ -606,6 +683,20 @@ def _check_table(specs: Sequence[SettingSpec]) -> None:
         if not spec.cli and (spec.input or spec.aliases or not spec.file_ok):
             raise AssertionError(f"{spec.name}: a file-only setting has no input or alias")
         coerce(spec, spec.default, origin="python")
+
+
+def _check_profiles(specs: Sequence[SettingSpec], profiles: Mapping[str, Mapping[str, Any]]) -> None:
+    """Fail at import if a profile sets anything but valid values of settings a file may set."""
+    by_name = {spec.name: spec for spec in specs}
+    choices = by_name["profile"].choices if "profile" in by_name else ()
+    if set(choices) != set(profiles):
+        raise AssertionError("the profile setting's choices are not the profiles")
+    for profile, preset in profiles.items():
+        for name, value in preset.items():
+            target = by_name.get(name)
+            if target is None or not target.file_ok or name == "profile":
+                raise AssertionError(f"profile {profile} sets {name!r}, which it may not")
+            coerce(target, value, origin="python")
 
 
 # ---------------------------------------------------------------------------
@@ -944,8 +1035,11 @@ def resolve(layers: Iterable[tuple[str, Mapping[str, Any] | None]]) -> Settings:
     Each layer is ``(source name, values)``; a later layer wins wherever it
     has a key.  The usual order is ``profile``, ``file``, ``env``, ``cli``
     (a loader that merges file and environment passes one ``config`` layer).
-    A profile preset therefore loses to a value set in the file, even when
-    the profile itself was chosen on the command line.
+
+    The ``profile`` the layers choose (:data:`PROFILES`) fills in, with
+    source ``"profile"``, each of its keys that no layer sets.  A profile
+    preset therefore loses to a value set in the file, even when the
+    profile itself was chosen on the command line.
     """
     values: dict[str, Any] = {}
     sources: dict[str, str] = {}
@@ -953,7 +1047,14 @@ def resolve(layers: Iterable[tuple[str, Mapping[str, Any] | None]]) -> Settings:
         for name, value in (layer or {}).items():
             values[name] = value
             sources[name] = source
+    chosen = values.get("profile")
+    preset = PROFILES.get(chosen.strip(), {}) if isinstance(chosen, str) else {}
+    for name, value in preset.items():
+        if name not in values:
+            values[name] = value
+            sources[name] = "profile"
     return Settings(values, sources)
 
 
 _check_table(SPECS)
+_check_profiles(SPECS, PROFILES)

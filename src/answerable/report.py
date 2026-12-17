@@ -35,6 +35,7 @@ from typing import Any, Literal
 
 from answerable.config import ConfigLoad
 from answerable.gate import Result
+from answerable.noise import REASON_TEXT
 from answerable.sanitize import escape_annotation
 from answerable.sdk import RunStats, sdk_versions
 
@@ -112,8 +113,10 @@ class ReportItem:
     title: str
 
     @classmethod
-    def of_finding(cls, finding: object) -> ReportItem:
+    def of_finding(cls, finding: object, label: str | None = None) -> ReportItem:
         """From a review finding (``severity``, ``file``, ``line``, ``title``).
+
+        *label* is a fixed word shown in place of the severity.
 
         The title's entities, which cleaning wrote for posting, are decoded:
         it is shown only as inline code, where they would show as written.
@@ -121,7 +124,7 @@ class ReportItem:
         line = _int_or_none(getattr(finding, "line", None))
         file = str(getattr(finding, "file", ""))
         return cls(
-            label=str(getattr(finding, "severity", "")),
+            label=label if label is not None else str(getattr(finding, "severity", "")),
             location=f"{file}:{line}" if line else file,
             title=html.unescape(str(getattr(finding, "title", ""))),
         )
@@ -177,6 +180,12 @@ class RunReport:
     instructions: list[str] = field(default_factory=list)
     # Refutations citing each exclusion or learning id.
     refuted_by_rule: dict[str, int] = field(default_factory=dict)
+    # Findings the noise settings held back, counted by reason
+    # (answerable.noise.REASON_TEXT keys), and new findings left out past
+    # max-findings.  The items, labelled with the reason, are for the job summary.
+    suppressed: dict[str, int] = field(default_factory=dict)
+    capped: int = 0
+    not_posted_items: list[ReportItem] = field(default_factory=list)
     # Context directories given to the sessions, and linked issues read.
     context_dirs: int = 0
     linked_issues: int | None = None
@@ -264,6 +273,8 @@ class RunReport:
             "incomplete_passes": list(self.incomplete),
             "instructions": list(self.instructions),
             "refuted_by_rule": dict(self.refuted_by_rule),
+            "suppressed": dict(self.suppressed),
+            "capped": self.capped,
             "context_dirs": self.context_dirs,
             "linked_issues": self.linked_issues,
             "sdk_version": versions.get("sdk"),
@@ -362,6 +373,11 @@ class RunReport:
             if value:
                 rows.append((label, str(value)))
         rows += [(label, str(value)) for label, value in self.counts.items()]
+        held = [*self.suppressed.items(), *([("max-findings", self.capped)] if self.capped else [])]
+        rows += [
+            (f"Not posted: {REASON_TEXT.get(reason, 'held back')}", str(count))
+            for reason, count in held if count
+        ]
         stats = self._stats()
         if stats.sessions:
             rows.append(("Claude sessions", str(stats.sessions)))
@@ -379,6 +395,9 @@ class RunReport:
         if self.posted_items:
             lines += ["", f"### {md_plain(self.posted_heading)} ({len(self.posted_items)})", ""]
             lines += self._item_lines(self.posted_items, limit)
+        if self.not_posted_items:
+            lines += ["", f"### Not posted by the noise settings ({len(self.not_posted_items)})", ""]
+            lines += self._item_lines(self.not_posted_items, limit)
         if self.unanswered_items:
             lines += ["", f"### Unanswered findings ({len(self.unanswered_items)})", ""]
             lines += self._item_lines(self.unanswered_items, limit)

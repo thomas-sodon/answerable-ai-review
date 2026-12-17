@@ -72,6 +72,8 @@ def _flags(args: list[str]) -> list[str]:
 class TestDeclarations:
     @pytest.mark.parametrize("name", [
         "dry-run", "verify-findings", "dedupe-findings", "resolve-fixed-threads",
+        "profile", "min-severity", "min-confidence", "ignore-categories", "pre-existing",
+        "max-findings", "agent-prompt",
         "max-diff-chars", "max-files", "max-shards", "gh-timeout",
         "config", "config-path", "job-summary",
         "model", "fallback-model", "light-model", "effort", "max-turns", "max-cost-usd",

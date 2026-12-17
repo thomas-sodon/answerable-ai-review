@@ -73,7 +73,8 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   and bot authors can [skip the review](docs/REFERENCE.md#skipping-a-review).
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
   tools in the checked-out repository, so the model can look at surrounding
-  code. Each finding has a severity: `bug`, `suggestion` or `nit`. Your team's
+  code. Each finding has a severity (`bug`, `suggestion` or `nit`) and a
+  category, and says when its defect was already there before the PR. Your team's
   rules can go in `review-instructions`, a `REVIEW.md` on the default branch,
   per-path instructions, `exclusions` and a learnings file of known
   non-defects; see
@@ -83,8 +84,14 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   disprove each one with the same read-only tools. Findings it refutes are
   dropped; a real defect the reviewer described wrongly (wrong line, severity
   or cause) is replaced by the verifier's corrected finding; anything it cannot
-  disprove (or any verification failure) keeps the finding. Turn it off with
+  disprove (or any verification failure) keeps the finding. It says how sure
+  it is, and judges each suggested fix on its own. Turn it off with
   `verify-findings: false`.
+- **Noise control:** `min-severity`, `min-confidence`, `ignore-categories`,
+  `pre-existing` and `max-findings` hold back findings you don't want posted,
+  and `profile: quiet` sets several at once. Bugs are never held back by
+  confidence, category or the cap. See
+  [Findings and noise](docs/REFERENCE.md#findings-and-noise).
 - **Dedupe against existing feedback:** another fresh session compares the
   surviving findings with everything already on the PR — inline threads, review
   summaries and conversation comments, whether from people, other bots or

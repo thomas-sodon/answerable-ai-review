@@ -90,6 +90,8 @@ from answerable.instructions import (
     files_wanted,
 )
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.noise import CAPPED_REASON, SUPPRESS_REASONS, NoisePolicy
+from answerable.noise import REASON_TEXT as NOISE_REASON_TEXT
 from answerable.output import OutputPolicy
 from answerable.pinning import is_commit_sha
 from answerable.provider import base_url_host
@@ -939,6 +941,7 @@ def _run(
         if count:
             report.count(label, count)
     _note_rule_refutations(result, report)
+    _note_suppressed(result, log, report)
     _note_linked_issues(result, log, report)
     if result.unusable:
         # Set first, so posted findings or a posting failure override it.
@@ -977,7 +980,7 @@ def _run(
     _note_rewritten(reviewer, report)
 
     if args.dry_run:
-        _finish_dry_run(args, reviewer, report, result)
+        _finish_dry_run(args, reviewer, report, result, settings)
         return
 
     try:
@@ -989,6 +992,7 @@ def _run(
             head_sha=report.reviewed_sha,
             complete=getattr(result, "complete", False) is True,
             coverage=getattr(result, "coverage", None),
+            suppressed=[finding for finding, _ in _suppressed(result)],
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -999,9 +1003,13 @@ def _run(
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
     actioned = post_result.posted + post_result.reopened
+    # A reopened thread always blocks; a posted pre-existing finding does
+    # not when pre_existing = "non-blocking".
+    blocking = [*NoisePolicy.from_settings(settings).blocking(post_result.posted), *post_result.reopened]
     report.posted = len(actioned)
-    report.blocking = len(actioned)
+    report.blocking = len(blocking)
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
+    _note_capped(getattr(post_result, "capped", None), log, report)
     for label, count in (
         ("Tracked by open issues", len(post_result.filtered)),
         ("Matched an existing thread", len(post_result.skipped)),
@@ -1054,16 +1062,55 @@ def _run(
     # resolved thread, must be addressed before the PR proceeds. Findings
     # already tracked by open issues (filtered), escalated to issues
     # (disputed), or matching an existing review thread (skipped) are not
-    # freshly produced, so they do not block.
-    if actioned:
+    # freshly produced, so they do not block.  Nor does a pre-existing
+    # finding under pre_existing = "non-blocking".
+    if len(actioned) > len(blocking):
+        log.info(
+            "%d posted finding(s) are pre-existing and do not block (pre-existing: non-blocking)",
+            len(actioned) - len(blocking),
+        )
+    if blocking:
         report.failure_reason = "findings"
         log.error(
             "Failing review: %d comment(s) posted on PR #%d",
-            len(actioned), args.pr,
+            len(blocking), args.pr,
         )
     _exit(report, decide_exit(ExitInputs(
-        mode="review", unusable=bool(result.unusable), blocking_posted=len(actioned),
+        mode="review", unusable=bool(result.unusable), blocking_posted=len(blocking),
     )), always=False)
+
+
+def _suppressed(result: Any) -> list[tuple[Any, str]]:
+    """``(finding, reason)`` of each finding the noise settings held back
+    (``ReviewResult.suppressed``)."""
+    held = getattr(result, "suppressed", None)
+    if not isinstance(held, list):
+        return []
+    return [
+        (item.finding, item.reason) for item in held
+        if getattr(item, "reason", None) in SUPPRESS_REASONS and hasattr(item, "finding")
+    ]
+
+
+def _note_suppressed(result: Any, log: logging.Logger, report: RunReport) -> None:
+    """Count the findings the noise settings held back, by reason, and list them."""
+    for finding, reason in _suppressed(result):
+        report.suppressed[reason] = report.suppressed.get(reason, 0) + 1
+        report.not_posted_items.append(ReportItem.of_finding(finding, label=reason))
+    if report.suppressed:
+        log.info(
+            "Noise settings held back %d finding(s): %s", sum(report.suppressed.values()),
+            ", ".join(f"{count} {NOISE_REASON_TEXT[reason]}" for reason, count in report.suppressed.items()),
+        )
+
+
+def _note_capped(capped: object, log: logging.Logger, report: RunReport) -> None:
+    """Count and list the new findings left out past ``max_findings``."""
+    if not isinstance(capped, list) or not capped:
+        return
+    report.capped = len(capped)
+    report.not_posted_items += [ReportItem.of_finding(f, label=CAPPED_REASON) for f in capped]
+    log.info("Left out %d new finding(s) past max-findings", len(capped))
 
 
 def _note_rule_refutations(result: Any, report: RunReport) -> None:
@@ -1194,9 +1241,11 @@ def _finish_dry_run(
     reviewer: PRReviewer,
     report: RunReport,
     result: Any,
+    settings: Settings | None = None,
 ) -> None:
     """Print what a real run would post, and exit as it would."""
     log = logging.getLogger("answerable.cli")
+    noise = NoisePolicy.from_settings(settings if isinstance(settings, Settings) else Settings())
     # Apply the same filtering as the real run so the exit code matches.
     # _filter_tracked_findings removes findings already tracked by open
     # GitHub issues; _categorize_by_thread_state further skips findings
@@ -1205,22 +1254,27 @@ def _finish_dry_run(
     # triggers exit 1, regardless of severity.
     # Bugs the dedupe matched to a resolved thread would get a reply and
     # reopen it, so they count too unless an open issue tracks them.
+    # max_findings caps the new posts as post_review does, and a
+    # pre-existing new post does not block under pre_existing = "non-blocking".
     persisting = [p.finding for p in result.persisting]
+    capped: list[Any] = []
     try:
         filtered_findings = reviewer._filter_tracked_findings(result.findings, args.pr)
         if filtered_findings:
             new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
                 args.pr, filtered_findings,
             )
-            actioned = new_findings + [f for f, _ in reopen]
+            new_findings, capped = noise.cap(new_findings)
+            reopened = [f for f, _ in reopen]
         else:
-            actioned = []
+            new_findings, reopened = [], []
         if persisting:
-            actioned += reviewer._filter_tracked_findings(persisting, args.pr)
+            reopened += reviewer._filter_tracked_findings(persisting, args.pr)
     except Exception:
         log.exception("Dry-run filtering failed; falling back to raw findings")
-        actioned = [*result.findings, *persisting]
-    has_findings = bool(actioned)
+        new_findings, reopened, capped = list(result.findings), list(persisting), []
+    actioned = [*new_findings, *reopened]
+    blocking = [*noise.blocking(new_findings), *reopened]
 
     _say(f"Summary: {result.summary}")
     _say_coverage(getattr(result, "coverage", None))
@@ -1266,14 +1320,20 @@ def _finish_dry_run(
             where = f"{t.path}:{t.line}" if t.line else t.path
             title = _extract_thread_title(t.body or "") or "(untitled)"
             _say(f"  {where} — {title}: {ft.reason}")
+    held = [*_suppressed(result), *((f, CAPPED_REASON) for f in capped)]
+    if held:
+        _say(f"Not posted by the noise settings: {len(held)}")
+        for f, reason in held:
+            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title} ({NOISE_REASON_TEXT.get(reason, reason)})")
     report.posted = 0
-    report.blocking = len(actioned)
+    report.blocking = len(blocking)
     report.posted_heading = "Would be posted or reopened"
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
-    if has_findings:
+    _note_capped(capped, log, report)
+    if blocking:
         report.failure_reason = "findings"
     _exit(report, decide_exit(ExitInputs(
-        mode="dry-run", unusable=bool(result.unusable), blocking_posted=len(actioned),
+        mode="dry-run", unusable=bool(result.unusable), blocking_posted=len(blocking),
     )), always=True)
 
 
