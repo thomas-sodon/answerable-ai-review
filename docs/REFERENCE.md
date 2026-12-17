@@ -66,8 +66,14 @@ finds any:
 - a `.git/config` (or a submodule's or worktree's config, or a config file one
   of them includes) with an `http.<url>.extraheader` holding an `Authorization`
   header, which `actions/checkout` writes unless `persist-credentials: false`,
-  or a remote URL with a password in it. A config file outside the working
-  directory does not count unless a symlink inside it leads there;
+  or a remote URL with a password in it. That is the working directory's own
+  repository and every other git checkout inside it down to four directory
+  levels, such as a second `actions/checkout` step with `path: tools`; the
+  search doesn't follow symlinked directories or look inside `.git`
+  directories, and a directory with more than 50,000 directories in those
+  levels stops the run too, as it can't be searched in full. A config file
+  outside the working directory does not count unless a symlink inside it
+  leads there;
 - a `gha-creds-*.json` file, which `google-github-actions/auth` writes into the
   workspace by default;
 - a file inside the working directory named by `GOOGLE_APPLICATION_CREDENTIALS`,

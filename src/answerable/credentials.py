@@ -6,7 +6,9 @@ checkout, and some setups leave credentials there:
 
 - ``actions/checkout`` with ``persist-credentials: true`` (its default)
   writes the job's token into ``.git/config`` as an ``http.<url>.extraheader``
-  ``AUTHORIZATION`` header, also in each submodule's config;
+  ``AUTHORIZATION`` header, also in each submodule's config, and in the
+  ``.git/config`` of any other checkout it makes inside the directory
+  (``path:``);
 - ``google-github-actions/auth`` writes ``gha-creds-<hash>.json`` into the
   workspace by default;
 - ``GOOGLE_APPLICATION_CREDENTIALS``, ``AWS_SHARED_CREDENTIALS_FILE`` and
@@ -53,6 +55,11 @@ _MAX_INCLUDES: Final = 50
 _MAX_CONFIG_BYTES: Final = 1024 * 1024
 # Submodule configs looked at under .git/modules.
 _MAX_MODULE_CONFIGS: Final = 200
+# How many directory levels below a root are searched for other git checkouts.
+MAX_CHECKOUT_DEPTH: Final = 4
+# Directories listed in that search, per root; past it the search fails closed.
+_MAX_SEARCHED_DIRS = 50_000
+TOO_MANY_DIRS: Final = "too many directories to search them all for other git checkouts' credentials"
 
 
 @dataclass(frozen=True)
@@ -163,8 +170,33 @@ def _includes(path: Path, text: str) -> Iterator[Path]:
         yield target if target.is_absolute() else path.parent / target
 
 
-def _git_config_exposures(root: _Root, roots: Sequence[_Root]) -> list[Exposure]:
-    git_dir = _git_dir(root.given)
+def _checkout_tops(root: Path) -> tuple[list[Path], bool]:
+    """The directories in *root*, itself included and down to
+    :data:`MAX_CHECKOUT_DEPTH` levels below it, that have a ``.git`` entry;
+    and whether the search stopped at :data:`_MAX_SEARCHED_DIRS` first.
+
+    Symlinked directories are not followed (Claude Code refuses reads
+    outside the working directory through one, and a link can loop), and
+    ``.git`` directories are not searched: :func:`_git_configs` covers them.
+    """
+    tops: list[Path] = []
+    base = len(root.parts)
+    for listed, (dirpath, dirnames, filenames) in enumerate(os.walk(root), start=1):
+        if listed > _MAX_SEARCHED_DIRS:
+            return tops, True
+        here = Path(dirpath)
+        if ".git" in dirnames or ".git" in filenames:
+            tops.append(here)
+        if len(here.parts) - base >= MAX_CHECKOUT_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(name for name in dirnames if name != ".git")
+    return tops, False
+
+
+def _git_config_exposures(top: Path, roots: Sequence[_Root]) -> list[Exposure]:
+    """Credentials in the git config files of the repository whose top is *top*."""
+    git_dir = _git_dir(top)
     if git_dir is None:
         return []
     found: list[Exposure] = []
@@ -201,17 +233,24 @@ def find_exposed_credentials(
     """Credentials readable inside any of *roots* (the session's working
     directory first, then any added directories).
 
-    Looks at each root's git config files (``.git/config``, worktree and
-    submodule configs, and the files they include that lie inside a root),
-    ``gha-creds-*.json`` at each root's top, and the files that
-    :data:`CREDENTIAL_FILE_VARS` in *environ* name.  Only paths
-    and fixed descriptions come back, never content.
+    Looks at the git config files (``.git/config``, worktree and submodule
+    configs, and the files they include that lie inside a root) of each
+    root's repository and of every other checkout inside a root, down to
+    :data:`MAX_CHECKOUT_DEPTH` levels; ``gha-creds-*.json`` at each root's
+    top; and the files that :data:`CREDENTIAL_FILE_VARS` in *environ* name.
+    A root with too many directories to search fails closed
+    (:data:`TOO_MANY_DIRS`).  Only paths and fixed descriptions come back,
+    never content.
     """
     env = os.environ if environ is None else environ
     resolved = [_Root(_absolute(Path(root)), _real(Path(root))) for root in roots]
     found: list[Exposure] = []
     for root in resolved:
-        found += _git_config_exposures(root, resolved)
+        tops, cut_short = _checkout_tops(root.given)
+        for top in tops:
+            found += _git_config_exposures(top, resolved)
+        if cut_short:
+            found.append(Exposure(TOO_MANY_DIRS, "."))
         for path in sorted(root.given.glob("gha-creds-*.json")):
             if path.is_file():
                 found.append(Exposure("a google-github-actions/auth credentials file", path.name))

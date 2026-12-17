@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from answerable import credentials
 from answerable.credentials import CREDENTIAL_FILE_VARS, Exposure, find_exposed_credentials
 
 TOKEN = "ghs_notarealtoken0000000000000000000000"
@@ -146,6 +147,92 @@ class TestGitConfig:
             assert _found(tmp_path) == []
         finally:
             (git / "config").chmod(0o600)
+
+
+class TestOtherCheckouts:
+    """Another checkout inside the working directory (``actions/checkout``
+    with ``path:``) keeps its token in its own ``.git/config``."""
+
+    def test_a_nested_checkout_without_one_at_the_top(self, tmp_path: Path) -> None:
+        _repo(tmp_path / "tools", CHECKOUT_CONFIG)
+        assert _found(tmp_path) == [("tools/.git/config", HEADER)]
+
+    def test_a_nested_checkout_under_a_clean_one(self, tmp_path: Path) -> None:
+        _repo(tmp_path)
+        _repo(tmp_path / "base", CHECKOUT_CONFIG)
+        _repo(tmp_path / "clean")
+        assert _found(tmp_path) == [("base/.git/config", HEADER)]
+
+    def test_both_are_reported(self, tmp_path: Path) -> None:
+        _repo(tmp_path, CHECKOUT_CONFIG)
+        _repo(tmp_path / "tools", CHECKOUT_CONFIG)
+        assert _found(tmp_path) == [(".git/config", HEADER), ("tools/.git/config", HEADER)]
+
+    def test_a_nested_gitdir_file(self, tmp_path: Path) -> None:
+        store = tmp_path / "store" / "base.git"
+        store.mkdir(parents=True)
+        (store / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+        (tmp_path / "base").mkdir()
+        (tmp_path / "base" / ".git").write_text("gitdir: ../store/base.git\n", encoding="utf-8")
+        assert _found(tmp_path) == [("store/base.git/config", HEADER)]
+
+    def test_a_submodule_is_reported_once(self, tmp_path: Path) -> None:
+        git = _repo(tmp_path)
+        module = git / "modules" / "lib"
+        module.mkdir(parents=True)
+        (module / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+        (tmp_path / "lib").mkdir()
+        (tmp_path / "lib" / ".git").write_text("gitdir: ../.git/modules/lib\n", encoding="utf-8")
+        assert _found(tmp_path) == [(".git/modules/lib/config", HEADER)]
+
+    def test_four_levels_down(self, tmp_path: Path) -> None:
+        _repo(tmp_path / "a" / "b" / "c" / "d", CHECKOUT_CONFIG)
+        assert _found(tmp_path) == [("a/b/c/d/.git/config", HEADER)]
+
+    def test_not_five_levels_down(self, tmp_path: Path) -> None:
+        _repo(tmp_path / "a" / "b" / "c" / "d" / "e", CHECKOUT_CONFIG)
+        assert _found(tmp_path) == []
+
+    def test_in_an_added_directory(self, tmp_path: Path) -> None:
+        root, extra = tmp_path / "checkout", tmp_path / "context"
+        root.mkdir()
+        _repo(extra / "vendor", CHECKOUT_CONFIG)
+        assert _found(root, None, extra) == [("vendor/.git/config", HEADER)]
+
+    def test_a_checkout_reached_only_through_a_symlink_is_not_followed(self, tmp_path: Path) -> None:
+        # Claude Code refuses reads outside the working directory through a symlink.
+        outside = tmp_path / "outside"
+        _repo(outside, CHECKOUT_CONFIG)
+        root = tmp_path / "checkout"
+        root.mkdir()
+        (root / "link").symlink_to(outside, target_is_directory=True)
+        assert _found(root) == []
+
+    def test_a_symlink_loop_ends(self, tmp_path: Path) -> None:
+        (tmp_path / "a").mkdir()
+        (tmp_path / "a" / "loop").symlink_to(tmp_path, target_is_directory=True)
+        assert _found(tmp_path) == []
+
+    def test_git_directories_are_not_searched(self, tmp_path: Path) -> None:
+        git = _repo(tmp_path)
+        _repo(git / "inner", CHECKOUT_CONFIG)
+        assert _found(tmp_path) == []
+
+    def test_too_many_directories_to_search_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(credentials, "_MAX_SEARCHED_DIRS", 5)
+        for n in range(10):
+            (tmp_path / f"d{n}").mkdir()
+        assert _found(tmp_path) == [(".", credentials.TOO_MANY_DIRS)]
+
+    def test_as_many_directories_as_the_cap_is_fine(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(credentials, "_MAX_SEARCHED_DIRS", 5)
+        for n in range(4):
+            (tmp_path / f"d{n}").mkdir()
+        assert _found(tmp_path) == []
 
 
 class TestCredentialFiles:
