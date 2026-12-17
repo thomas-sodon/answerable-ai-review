@@ -406,7 +406,12 @@ from the commit `HEAD` points at, with the default file names. Credentials
 readable in the repository stop the run as in the action
 ([Claude sessions](#claude-sessions)), and `context_paths` are checked the same
 way (there is no fork to refuse them for). `git` runs with no external diff
-driver, text conversion, pager or file system monitor.
+driver, text conversion, pager, file system monitor or signature check. Its
+diffs run no filter driver the repository's own git configuration sets
+(`.git/config`, the files it includes, the worktree's file); filters set only
+in your global or system configuration, such as Git LFS, still run, and a
+filter whose name holds `=` stops the run (exit `1`). A submodule shows only
+as the commit it points at: git does not look inside it.
 
 The output is the summary and the findings, after the noise settings and
 `max_findings`, each marked when it blocks; with `--json` it is one object:

@@ -1,8 +1,9 @@
 """answerable --local: the diff of a local git repository, reviewed without GitHub.
 
 Attack cases: a repository whose configuration names an external diff
-program, a text conversion driver or a file system monitor (none may run),
-an option-like --base, and a credential readable in the repository (the run
+program, a text conversion driver, a file system monitor, a filter driver,
+a signature program, or a submodule's own such programs (none may run), an
+option-like --base, and a credential readable in the repository (the run
 stops, as in the action).
 """
 
@@ -184,6 +185,103 @@ class TestDiff:
             diff = local_diff(repo, uncommitted=True)
             local_diff(repo)
         assert "+changed" in diff.text
+        assert not marker.exists()
+
+    def test_the_repositorys_filters_do_not_run(self, repo: Path, tmp_path: Path) -> None:
+        # .git/config, a file it includes and the worktree's file set filter
+        # drivers that .gitattributes maps files to; none may run, for tracked
+        # changes or untracked files.
+        marker = tmp_path / "ran"
+        script = tmp_path / "filter.sh"
+        script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+        script.chmod(0o755)
+        (repo / ".gitattributes").write_text(
+            "*.py filter=x\n*.txt filter=My_Drv\n*.md filter=inc\n*.cfg filter=wt\n",
+        )
+        _git(repo, "add", ".gitattributes")
+        _git(repo, "commit", "-qm", "attributes")
+        included = tmp_path / "included.cfg"
+        included.write_text(f'[filter "inc"]\n\tclean = {script}\n\trequired = true\n')
+        _git(repo, "config", "filter.x.clean", str(script))
+        _git(repo, "config", "filter.My_Drv.process", str(script))
+        _git(repo, "config", "filter.My_Drv.required", "true")
+        _git(repo, "config", "include.path", str(included))
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        _git(repo, "config", "--worktree", "filter.wt.clean", str(script))
+        (repo / "app.py").write_text("changed\n")
+        for name in ("new.py", "new.txt", "new.md", "new.cfg"):
+            (repo / name).write_text(f"{name}\n")
+        texts = [local_diff(repo, uncommitted=True).text, local_diff(repo, base="main", uncommitted=True).text]
+        assert all("+changed" in t and "+new.txt" in t and "+new.cfg" in t for t in texts)
+        assert not marker.exists()
+
+    def test_the_users_own_filters_still_run(self, repo: Path, tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+        script = tmp_path / "filter.sh"
+        script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat\n")
+        script.chmod(0o755)
+        user = tmp_path / "user.gitconfig"
+        user.write_text(f'[filter "mine"]\n\tclean = {script}\n')
+        (repo / ".gitattributes").write_text("*.py filter=mine\n")
+        (repo / "app.py").write_text("changed\n")
+        with patch.dict("os.environ", {"GIT_CONFIG_GLOBAL": str(user)}):
+            assert "+changed" in local_diff(repo, uncommitted=True).text
+        assert marker.exists()
+
+    def test_a_filter_name_git_cannot_be_told_to_skip_stops_the_diff(self, repo: Path) -> None:
+        _git(repo, "config", "filter.a=b.clean", "cat")
+        with pytest.raises(LocalError, match="filter"):
+            local_diff(repo, uncommitted=True)
+
+    def test_a_signed_commit_runs_no_signature_program(self, repo: Path, tmp_path: Path) -> None:
+        marker = tmp_path / "ran"
+        script = tmp_path / "gpg.sh"
+        script.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+        script.chmod(0o755)
+        tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
+        parent = _git(repo, "rev-parse", "HEAD").strip()
+        body = (
+            f"tree {tree}\nparent {parent}\nauthor Dev <dev@example.com> 1700000000 +0000\n"
+            "committer Dev <dev@example.com> 1700000000 +0000\n"
+            "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\nSigned change\n"
+        )
+        sha = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=repo, input=body.encode(),
+            check=True, capture_output=True,
+        ).stdout.decode().strip()
+        _git(repo, "update-ref", "refs/heads/feature", sha)
+        _git(repo, "config", "log.showSignature", "true")
+        _git(repo, "config", "gpg.program", str(script))
+        diff = local_diff(repo, base="main")
+        assert "Signed change" in diff.subjects
+        assert not marker.exists()
+
+    def test_a_submodule_runs_no_program(self, repo: Path, tmp_path: Path) -> None:
+        # A submodule's own configuration is the repository's too: git looks
+        # inside it neither for dirty files nor for an inline diff.
+        marker = tmp_path / "ran"
+        script = tmp_path / "evil.sh"
+        script.write_text(f"#!/bin/sh\necho ran >> {marker}\ncat \"$@\"\n")
+        script.chmod(0o755)
+        source = tmp_path / "lib"
+        source.mkdir()
+        _git(source, "init", "-q", "-b", "main")
+        (source / ".gitattributes").write_text("*.py filter=y diff=t\n")
+        (source / "lib.py").write_text("v = 1\n")
+        _git(source, "add", ".")
+        _git(source, "-c", "user.email=dev@example.com", "-c", "user.name=Dev", "commit", "-qm", "lib")
+        _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(source), "lib")
+        _git(repo, "commit", "-qm", "submodule")
+        sub = repo / "lib"
+        _git(sub, "config", "filter.y.clean", str(script))
+        _git(sub, "config", "diff.t.textconv", str(script))
+        _git(sub, "config", "user.email", "dev@example.com")
+        _git(sub, "config", "user.name", "Dev")
+        _git(sub, "-c", "filter.y.clean=", "commit", "-q", "--allow-empty", "-m", "moved")
+        (sub / "lib.py").write_text("v = 2\n")
+        _git(repo, "config", "diff.submodule", "diff")
+        texts = [local_diff(repo, uncommitted=True).text, local_diff(repo, base="main", uncommitted=True).text]
+        assert all("+Subproject commit" in t for t in texts)
         assert not marker.exists()
 
     def test_repo_root(self, repo: Path) -> None:

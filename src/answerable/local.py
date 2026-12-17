@@ -11,8 +11,12 @@ Instructions, learnings and the root ``.gitattributes`` are read from the
 commit ``HEAD`` points at (:class:`GitFiles`), not from the working tree.
 
 Every ``git`` call runs without external diff drivers, text conversion, a
-pager or a file system monitor, so the repository's configuration cannot
-make it run another program.
+pager, a file system monitor or signature checks; the diffs also run
+without the filter drivers the repository's own configuration sets
+(:func:`_filter_guard`) and without looking inside submodules.  So none of
+these lets the repository's configuration make git run another program.
+Filters from the user's global and system configuration, such as Git LFS,
+still run.
 """
 
 from __future__ import annotations
@@ -41,11 +45,19 @@ MAX_SUBJECTS = 50
 GIT_TIMEOUT = 120
 
 # Options that keep git from running anything the repository configures.
-_GIT = ("git", "-c", "core.quotePath=false", "-c", "core.pager=cat", "-c", "core.fsmonitor=false")
+_GIT = (
+    "git", "-c", "core.quotePath=false", "-c", "core.pager=cat", "-c", "core.fsmonitor=false",
+    "-c", "log.showSignature=false",
+)
+# A submodule's dirty files and inline diff would run git inside it, with
+# its own configuration; it shows as the commit it points at.
 _DIFF_OPTIONS = (
     "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-    "-M", "--no-relative",
+    "-M", "--no-relative", "--submodule=short", "--ignore-submodules=dirty",
 )
+# Configuration scopes that are the user's own; a filter driver set in any
+# other (the repository's config, a file it includes, the worktree's) is off.
+_USER_SCOPES = frozenset({"system", "global", "command"})
 _REF_RE = re.compile(r"[A-Za-z0-9._/@{}^~:+-]{1,255}")
 _SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -66,14 +78,19 @@ class LocalFileContentError(LocalError):
         self.reason = reason
 
 
-def _git(args: Sequence[str], cwd: Path, *, ok: tuple[int, ...] = (0,)) -> str:
-    """Run git with *args* in *cwd* and return its output (UTF-8, errors replaced)."""
+def _git(
+    args: Sequence[str], cwd: Path, *, ok: tuple[int, ...] = (0,), config: Sequence[str] = (),
+) -> str:
+    """Run git with *args* in *cwd* and return its output (UTF-8, errors replaced).
+
+    *config* is more ``-c`` options, such as :func:`_filter_guard`'s.
+    """
     env = {
         name: value for name, value in os.environ.items() if name != "GIT_EXTERNAL_DIFF"
     } | {"GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
-            [*_GIT, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
+            [*_GIT, *config, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
             env=env, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -90,6 +107,34 @@ def repo_root(cwd: Path) -> Path:
     if not top:
         raise LocalError("not inside a git working tree")
     return Path(top)
+
+
+def _filter_guard(root: Path) -> tuple[str, ...]:
+    """``-c`` options that turn off every filter driver the repository's own
+    configuration sets (``.git/config``, the files it includes, the
+    worktree's file), so a diff of the working tree runs none of them.
+
+    A driver named in the user's global or system configuration only is
+    left alone.  A driver whose name ``-c`` cannot carry (it holds ``=``)
+    raises :class:`LocalError`.
+    """
+    out = _git(
+        ["config", "--show-scope", "--includes", "--null", "--name-only", "--get-regexp", r"^filter\."],
+        root, ok=(0, 1),
+    )
+    fields = out.split("\0")
+    names: set[str] = set()
+    for scope, key in zip(fields[0::2], fields[1::2], strict=False):
+        name = key[len("filter."):].rpartition(".")[0]
+        if scope not in _USER_SCOPES and name:
+            names.add(name)
+    options: list[str] = []
+    for name in sorted(names):
+        if "=" in name:
+            raise LocalError("the repository's git configuration sets a filter git cannot be told to skip")
+        for variable, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+            options += ["-c", f"filter.{name}.{variable}={value}"]
+    return tuple(options)
 
 
 def _commit(root: Path, ref: str) -> str | None:
@@ -148,14 +193,14 @@ def _merge_base(root: Path, base: str | None) -> tuple[str, str]:
     )
 
 
-def _untracked(root: Path) -> tuple[str, list[tuple[str, str]]]:
+def _untracked(root: Path, guard: Sequence[str] = ()) -> tuple[str, list[tuple[str, str]]]:
     """Diffs that add each untracked, not ignored file (at most
     :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`),
     and the files left out: ``(path, "size")`` for one too large,
     ``(path, "max-files")`` for those past the first files, and
     ``(path, "no-diff")`` for one git gives no diff of: a directory (a
     nested repository, a symlink to a directory) or a file that cannot be
-    read."""
+    read.  *guard* is :func:`_filter_guard`'s options."""
     names = sorted(
         n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n
     )
@@ -180,7 +225,7 @@ def _untracked(root: Path) -> tuple[str, list[tuple[str, str]]]:
                 # git exits 1 both for a diff and when it cannot read the file.
                 diff = _git(
                     ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
-                    ok=(0, 1),
+                    ok=(0, 1), config=guard,
                 )
         except OSError:
             diff = ""
@@ -202,9 +247,10 @@ def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False
     if head is None:
         raise LocalError("HEAD names no commit yet")
     omitted: list[tuple[str, str]] = []
+    guard = _filter_guard(root)
     if uncommitted and base is None:
-        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root)
-        untracked, omitted = _untracked(root)
+        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root, config=guard)
+        untracked, omitted = _untracked(root, guard)
         text += untracked
         return LocalDiff(
             text=text, base="HEAD", merge_base=None, head=head, uncommitted=True,
@@ -212,11 +258,11 @@ def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False
         )
     name, merge_base = _merge_base(root, base)
     if uncommitted:
-        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root)
-        untracked, omitted = _untracked(root)
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root, config=guard)
+        untracked, omitted = _untracked(root, guard)
         text += untracked
     else:
-        text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root)
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root, config=guard)
     subjects = _git(
         ["log", f"--max-count={MAX_SUBJECTS}", "--format=%s", f"{merge_base}..{head}", "--"], root,
     ).splitlines()
