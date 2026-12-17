@@ -237,7 +237,8 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 
 - **What the model can do.** Every Claude session gets three tools, `Read`,
   `Glob` and `Grep`. There is no shell, write, web, subagent or MCP tool, and
-  if a session calls any other tool the run fails. Versions up to 0.1.4 only
+  if a session calls any other tool the run fails (but for
+  [one harmless exception](docs/REFERENCE.md#claude-sessions)). Versions up to 0.1.4 only
   pre-approved those three and left the rest available, so Claude could also
   use others, such as read-only shell commands, and read files anywhere on the
   runner. Fetching the PR, posting comments and opening issues are done by the

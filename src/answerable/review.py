@@ -605,10 +605,29 @@ def _prose_lines(body: str) -> list[str]:
 
 
 def _tool_phrase(line: str) -> str | None:
-    """The remediation tool's phrase that *line* starts with, other than in a question."""
+    """The remediation tool's phrase that *line* starts with, other than in a
+    question or, if it says "fixed", when the line takes that back."""
     start = _REPLY_START_RE.match(line)
     phrase = _TOOL_PHRASE_RE.match(line, start.end() if start else 0)
-    return phrase.group() if phrase and not _asks(line[phrase.start():]) else None
+    if phrase is None or _asks(line[phrase.start():]):
+        return None
+    if phrase.group().startswith("Fixed"):
+        fixes = _fixes(line)
+        # A phrase that ends a sentence ends its clause too.
+        end = phrase.end() - phrase.group().endswith(".")
+        if not (_fix_stands(line[end:]) if fixes is None else fixes):
+            return None
+    return phrase.group()
+
+
+def _fix_stands(after: str) -> bool:
+    """Whether what comes *after* a fix neither plans it, asks about it nor takes
+    it back (:func:`_fixes`)."""
+    clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
+    return not (
+        _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(clause)
+        or _asks(after) or (others and _PLAN_START_RE.match(others[0]))
+    )
 
 
 def _fixes(text: str, pos: int = 0) -> bool | None:
@@ -626,12 +645,7 @@ def _fixes(text: str, pos: int = 0) -> bool | None:
     match = _REPLY_FIXED_RE.match(text, pos)
     if match is None or (pos and match.group("bare")):
         return None
-    after = _past_reference(text[match.end():])
-    clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
-    return not (
-        _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(clause)
-        or _asks(after) or (others and _PLAN_START_RE.match(others[0]))
-    )
+    return _fix_stands(_past_reference(text[match.end():]))
 
 
 def _line_fixes(line: str) -> bool | None:
