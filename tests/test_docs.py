@@ -163,3 +163,21 @@ class TestConcurrencyRecipe:
         queue = {_evaluate(group, _queue_entry(n)) for n in (1, 2)}
         assert len(queue) == 2
         assert queue.isdisjoint({_evaluate(group, _pull_request(n)) for n in (1, 2)})
+
+
+def _paragraph(text: str, start: str) -> str:
+    """The paragraph of *text* that starts with *start*, on one line."""
+    begin = text.index(start)
+    end = text.find("\n\n", begin)
+    return " ".join(text[begin: end if end >= 0 else len(text)].split())
+
+
+class TestRequiredChecks:
+    def test_the_jobs_the_review_needs_are_required_too(self) -> None:
+        # A job whose `needs` failed is skipped, a skipped job passes a
+        # required check, and the replies job then passes with no review.
+        readme = DOCS["README.md"]
+        assert any(re.search(r"^  review:\n(?:    .*\n)*?    needs: ", block, re.MULTILINE)
+                   for block in _yaml_blocks(readme))
+        assert "every job `review` needs" in _paragraph(readme, "**Make the checks required.**")
+        assert "required check" in _paragraph(readme, "**Review only once CI passes.**")

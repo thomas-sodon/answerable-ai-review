@@ -104,7 +104,9 @@ jobs:
 ```
 
 **Review only once CI passes.** Put the review in your CI workflow, after the
-jobs it waits for:
+jobs it waits for. When one of them fails, the review is skipped, and a
+skipped job passes a required check, so make each of them a required check
+too:
 
 ```yaml
 jobs:
@@ -134,8 +136,9 @@ only when a newer push cancelled the review:
 
 **Make the checks required.** In a ruleset (Settings, Rules, Rulesets) for
 your default branch, turn on *Require status checks to pass* and add `review`
-and `replies` (the job names), each with *GitHub Actions* (app ID 15368) as
-its source, so no other app or commit status can stand in for them. A pull request runs the
+and `replies` (the job names), and every job `review` needs, each with
+*GitHub Actions* (app ID 15368) as its source, so no other app or commit
+status can stand in for them. A pull request runs the
 workflow files it changes, so also require a code owner's review for
 `.github/workflows/` (a `CODEOWNERS` line) or block changes to it in the
 ruleset.
