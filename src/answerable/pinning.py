@@ -44,8 +44,10 @@ def is_commit_sha(value: object) -> bool:
 def refused_commit(exc: GitHubError) -> bool:
     """Whether GitHub refused a review (HTTP 422) over its ``commit_id``.
 
-    The head moved after the diff was read, or the commit is not part of the
-    pull request.  Never retried without ``commit_id``: that would post the
+    The commit is no longer part of the pull request, such as after a
+    force-push since the diff was read.  An ordinary push is not refused:
+    GitHub accepts an older commit still in the pull request, and the review
+    lands on it.  Never retried without ``commit_id``: that would post the
     comments against a commit nobody reviewed.
     """
     detail = refusal_detail(exc)
