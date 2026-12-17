@@ -1230,6 +1230,7 @@ class DuplicateFinding:
     existing: str  # Human-readable label of the existing item it repeats
     reason: str
     # The review thread it repeats, when the existing item is one (``T<n>``)
+    # or a reply on one set apart from it (``P<n>.<m>``)
     thread: ReviewThread | None = None
 
 
@@ -1243,10 +1244,13 @@ class ExistingFeedback(NamedTuple):
     targets: set[str]
     # The review thread each ``T`` id names.
     threads: dict[str, ReviewThread]
-    # Who wrote each target: a thread's root, a review body, a comment.
+    # Who wrote each target: a thread's root, a reply set apart from its
+    # thread, a review body, a comment.
     authors: dict[str, Authorship]
     # Every review read, a target or not.
     reviews: list[ReviewRecord]
+    # The review thread each ``P`` id, a reply set apart from its thread, is on.
+    replies: dict[str, ReviewThread]
 
 
 @dataclass
@@ -2772,21 +2776,33 @@ class PRReviewer:
         (:meth:`~answerable.trust.TrustContext.can_suppress`) gets a ``T``,
         ``R`` or ``C`` id and may be a duplicate target.  Anything else — the
         pull request's author's, edited by someone else, or by someone
-        unknown — is shown as an ``X`` item, for context only; so is such a
-        reply on a thread whose root is a target.
+        unknown — is shown as an ``X`` item, for context only.
+
+        A thread whose root is a target holds, under its ``T`` id, only the
+        root and the reviewer's own unedited replies
+        (:meth:`~answerable.trust.TrustContext.is_reviewer_item`).  Every
+        other reply on it is set apart as an item of its own: a ``P`` id
+        (``P<thread>.<reply>``) when it may suppress a finding, else an ``X``
+        item.  A thread holds a bug back by what its root says
+        (:meth:`_holds_finding`), so a defect raised only in someone else's
+        reply on it must not be matched to the thread; a ``P`` item is judged
+        by its own author, as a conversation comment is.
         """
         ctx = self._trust_context(pr_number)
         items: list[tuple[str, str, str]] = []
         targets: set[str] = set()
         by_id: dict[str, ReviewThread] = {}
         authors: dict[str, Authorship] = {}
+        replies: dict[str, ReviewThread] = {}
         context = 0
 
-        def add(item_id: str, label: str, text: str, by: Authorship) -> None:
+        def add(item_id: str, label: str, text: str, by: Authorship) -> bool:
+            """Add the item; whether it is a target."""
             nonlocal context
             if not text.strip():
-                return
-            if not ctx.can_suppress(by):
+                return False
+            target = ctx.can_suppress(by)
+            if not target:
                 item_id = f"X{context}"
                 context += 1
                 label += " (context only, not a duplicate target)"
@@ -2794,6 +2810,7 @@ class PRReviewer:
                 targets.add(item_id)
                 authors[item_id] = by
             items.append((item_id, label, self._clip(text, _DEDUPE_ITEM_CHARS)))
+            return target
 
         for idx, thread in enumerate(threads):
             where, by, state = self._thread_place(thread)
@@ -2806,7 +2823,7 @@ class PRReviewer:
             for reply, reply_by in thread.replies():
                 if not reply.strip():
                     continue
-                if target and not ctx.can_suppress(reply_by):
+                if target and not ctx.is_reviewer_item(reply_by):
                     aside.append((reply, reply_by))
                 else:
                     parts.append(f"Reply: {reply}")
@@ -2814,12 +2831,14 @@ class PRReviewer:
             add(f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "", thread.root_by)
             if target and any(p.strip() for p in parts):
                 by_id[f"T{idx}"] = thread
-            for reply, reply_by in aside:
+            for number, (reply, reply_by) in enumerate(aside):
                 who = f" by @{reply_by.author}" if reply_by.author is not None else ""
-                add(
-                    "", f"reply on review thread T{idx}",
+                reply_id = f"P{idx}.{number}"
+                if add(
+                    reply_id, f"reply on review thread T{idx}",
                     f"On {where}{who}\n\n{reply}", reply_by,
-                )
+                ):
+                    replies[reply_id] = thread
         reviews = self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)
         for idx, review in enumerate(reviews):
             add(f"R{idx}", "review summary", review.body, review.by)
@@ -2827,7 +2846,7 @@ class PRReviewer:
             self._feedback_records(self._host.get_pr_issue_comments, pr_number, CommentRecord),
         ):
             add(f"C{idx}", "conversation comment", comment.body, comment.by)
-        return ExistingFeedback(items, targets, by_id, authors, reviews)
+        return ExistingFeedback(items, targets, by_id, authors, reviews, replies)
 
     @staticmethod
     def _thread_place(thread: ReviewThread) -> tuple[str, str, str]:
@@ -3026,7 +3045,9 @@ class PRReviewer:
         Only items that may suppress a finding can be cited as the item a
         finding repeats (:meth:`_existing_feedback`); the pull request's
         author's items are shown for context only, and a citation of one is
-        ignored.
+        ignored.  Someone else's reply on a thread is an item of its own (a
+        ``P`` id), so a defect raised only in it is not held back by the
+        thread.
 
         A ``bug`` that repeats a *resolved* thread without an issue link (by any
         such author) means that thread's defect is still present, so it goes to
@@ -3104,11 +3125,16 @@ class PRReviewer:
                 result.unusable.append("dedupe")
             return
 
-        labels = {item_id: f"{item_id} ({label})" for item_id, label, _ in existing}
-        # For the log and the run's output, a thread is named with its place.
+        headings = {item_id: label for item_id, label, _ in existing}
+        labels = {item_id: f"{item_id} ({label})" for item_id, label in headings.items()}
+        # For the log and the run's output, a thread is named with its place,
+        # and so is the thread a reply set apart from it is on.
         for item_id, named in thread_by_item.items():
             where, by, state = self._thread_place(named)
             labels[item_id] = f"{item_id} (review thread on {where}{by} ({state}))"
+        for item_id, named in feedback.replies.items():
+            where, _, _ = self._thread_place(named)
+            labels[item_id] = f"{item_id} ({headings[item_id]} on {where})"
         # Only a target id counts; a context-only item never makes a duplicate.
         duplicates = self._parse_duplicates(data, targets, policy=self.output_policy)
         drop: dict[int, tuple[str, str]] = {}
@@ -3124,6 +3150,9 @@ class PRReviewer:
                 continue
             existing_id, reason = drop[idx]
             thread = thread_by_item.get(existing_id)
+            # A reply set apart from its thread holds nothing back as that
+            # thread, nor reopens it; the thread is only kept open (claimed).
+            on_thread = thread or feedback.replies.get(existing_id)
             if (
                 thread is not None
                 and thread.thread_id not in reopening
@@ -3170,7 +3199,7 @@ class PRReviewer:
                 kept.append(finding)
                 result.reposted.append(DuplicateFinding(
                     finding=finding, existing=labels[existing_id], reason=reason,
-                    thread=thread,
+                    thread=on_thread,
                 ))
                 continue
             logger.info(
@@ -3180,7 +3209,7 @@ class PRReviewer:
             )
             result.duplicates.append(DuplicateFinding(
                 finding=finding, existing=labels[existing_id], reason=reason,
-                thread=thread,
+                thread=on_thread,
             ))
         result.findings = kept
 

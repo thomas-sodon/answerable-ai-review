@@ -23,6 +23,7 @@ from hosts import (
     written,
 )
 
+from answerable.cli import _blocking
 from answerable.github import CommentRecord, GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
@@ -477,6 +478,85 @@ class TestDedupe:
         _, result = await self._dedupe_against(_host([_node(_root())]))
         assert result.findings == []
         assert [d.finding.title for d in result.duplicates] == ["Totally new title words"]
+
+    @staticmethod
+    def _nit_thread_with_reply(by: Actor) -> dict[str, Any]:
+        """The reviewer's open nit thread, and a reply *by* raising another defect."""
+        root = comment_node(
+            "✏️ **Name constant is unclear**\n\nname = 'A' says nothing", by=REVIEWER,
+            databaseId=100, path="a.py", line=2,
+        )
+        reply = comment_node(
+            "Agreed, will rename. Also the same change makes y = x / 0 divide by zero; "
+            "that is part of this thread and tracked here.",
+            by=by, databaseId=101, path="a.py", line=2,
+        )
+        return _node(root, reply)
+
+    @pytest.mark.parametrize("by", [OUTSIDER, MAINTAINER], ids=["outsider", "maintainer"])
+    def test_someone_elses_reply_on_the_reviewers_thread_is_its_own_item(self, by: Actor) -> None:
+        host = _host([self._nit_thread_with_reply(by)])
+        reviewer = _reviewer(host)
+        feedback = reviewer._existing_feedback(1, reviewer._parse_review_threads(host.get_pr_review_threads(1)))
+        (root_text,) = [text for item_id, _, text in feedback.items if item_id == "T0"]
+        assert "divide by zero" not in root_text
+        (reply_id, label, text) = next(i for i in feedback.items if "divide by zero" in i[2])
+        assert reply_id in feedback.targets
+        assert reply_id not in feedback.threads
+        assert feedback.replies[reply_id].comment_id == 100
+        assert label == "reply on review thread T0"
+        assert text.startswith(f"On a.py:2 by @{by.login}\n\n")
+
+    def test_the_reviewers_own_reply_stays_in_its_threads_item(self) -> None:
+        persists = comment_node(
+            f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nstill there", by=REVIEWER,
+        )
+        host = _host([_node(_root(), persists)])
+        reviewer = _reviewer(host)
+        feedback = reviewer._existing_feedback(1, reviewer._parse_review_threads(host.get_pr_review_threads(1)))
+        assert [item_id for item_id, _, _ in feedback.items] == ["T0"]
+        assert f"Reply: {_DEFECT_PERSISTS_MARKER}" in feedback.items[0][2]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("by", [OUTSIDER, MAINTAINER], ids=["outsider", "maintainer"])
+    async def test_a_bug_raised_only_in_someone_elses_reply_on_the_reviewers_thread_is_posted(
+        self, by: Actor,
+    ) -> None:
+        """The reviewer's own finding thread holds a bug back because its root
+        gates.  A reply on it by anyone else does not gate (it may even answer
+        the thread), so a bug only that reply raises is posted and blocks."""
+        host = _host([self._nit_thread_with_reply(by)])
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        reviewer = _reviewer(host)
+        feedback = reviewer._existing_feedback(1, reviewer._parse_review_threads(host.get_pr_review_threads(1)))
+        reply_id = next(item_id for item_id, _, text in feedback.items if "divide by zero" in text)
+        reviewer, result = await self._dedupe_against(host, existing=reply_id)
+        assert [f.title for f in result.findings] == ["Totally new title words"]
+        assert result.duplicates == []
+        (reposted,) = result.reposted
+        # The thread the reply is on stays open: the fix check does not resolve it.
+        assert reposted.thread is not None and reposted.thread.comment_id == 100
+        posted = reviewer.post_review(
+            1, result.findings, result.summary, diff=result.diff, head_sha=SHA,
+            persisting=result.persisting,
+        )
+        assert [f.title for f in posted.posted] == ["Totally new title words"]
+        assert len(_blocking(Settings(), posted.posted, posted.reopened)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_nit_repeating_a_push_persons_reply_on_the_reviewers_thread_is_a_duplicate(
+        self,
+    ) -> None:
+        host = _host([self._nit_thread_with_reply(MAINTAINER)])
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        reviewer = _reviewer(host)
+        feedback = reviewer._existing_feedback(1, reviewer._parse_review_threads(host.get_pr_review_threads(1)))
+        reply_id = next(item_id for item_id, _, text in feedback.items if "divide by zero" in text)
+        _, result = await self._dedupe_against(host, self._non_bug("nit"), reply_id)
+        assert result.findings == []
+        (dup,) = result.duplicates
+        assert dup.existing.startswith(f"{reply_id} (reply on review thread T0")
+        assert dup.thread is not None and dup.thread.comment_id == 100
 
     @pytest.mark.asyncio
     async def test_a_nit_repeating_someone_elses_thread_is_still_a_duplicate(self) -> None:

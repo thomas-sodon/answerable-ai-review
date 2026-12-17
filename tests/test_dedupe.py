@@ -165,7 +165,13 @@ async def test_dedupe_is_a_separate_session_seeing_all_feedback_kinds() -> None:
     # The host double reads a root without an author as the reviewer's.
     assert "### T1 — review thread (resolved, outdated)\n" in prompt
     assert "On app/a.py by @answerable-reviewer[bot]\n" in prompt
-    assert "Reply: fixed in abc123" in prompt
+    # Someone else's reply on a thread is an item of its own (the host double
+    # reads a reply without an author as a maintainer's).
+    assert (
+        "### P1.0 — reply on review thread T1\n" + fence
+        + '"existing item p1.0">\nOn app/a.py by @maintainer\n\nfixed in abc123' in prompt
+    )
+    assert "Reply: fixed in abc123" not in prompt
     assert "### R1 — review summary\n" + fence + '"existing item r1">\nOther-bot summary' in prompt
     assert "### R0" not in prompt  # empty review body skipped
     assert "### C0 — conversation comment\n" + fence + '"existing item c0">\nLGTM once the lock is fixed' in prompt

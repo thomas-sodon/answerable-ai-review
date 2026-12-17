@@ -708,15 +708,23 @@ severity, title, description) and every existing item:
 
 | Id | Source | Includes |
 |---|---|---|
-| `T<n>` | Inline review threads, any author, open, resolved or outdated | Path, line, author, state, root comment and replies |
+| `T<n>` | Inline review threads, any author, open, resolved or outdated | Path, line, author, state, root comment, and the reviewer's own unedited replies |
+| `P<n>.<m>` | Anyone else's replies on a `T` thread | Path, line, author, reply text |
 | `R<n>` | Submitted review bodies | Summaries, including earlier runs' *Additional findings* lists |
 | `C<n>` | PR conversation comments | Comment text |
-| `X<n>` | Items by the pull request's author, or edited by someone else, and such replies on a `T` thread | Shown as context only |
+| `X<n>` | Items by the pull request's author, or edited by someone else | Shown as context only |
 
 A finding is never a duplicate of an `X` item: it is marked *context only, not
 a duplicate target*, and an answer citing it keeps the finding (see
 [Trust and markers](#trust-and-markers)). When there are no other items the
 session is skipped.
+
+A thread holds a finding back by what its root says, so a defect raised only
+in someone else's reply on it is matched to that reply, not to the thread. A
+`P` item is judged by its own author, as a conversation comment is: it never
+holds back a bug, and holds back a nit or suggestion that fails the check only
+when that author is a person with push access. A thread whose root is an `X`
+item keeps its replies in that item.
 
 Each item is clipped to 2,000 characters and the whole context to 60,000;
 items past the budget are omitted (logged). The session has the same read-only
@@ -1194,8 +1202,8 @@ Nor does it when either identity can't be read.
   are shown to the dedupe session as context only, and a finding is never a
   duplicate of one. A bug is dropped as a duplicate only of one of the
   reviewer's own finding threads, or a thread an issue link tracks: a bug
-  that repeats anyone else's open thread, a review summary or a conversation
-  comment is posted. A nit or suggestion that fails the check is dropped
+  that repeats anyone else's open thread, a reply by anyone but the reviewer
+  on any thread, a review summary or a conversation comment is posted. A nit or suggestion that fails the check is dropped
   only as a duplicate of one of those threads, of one of the reviewer's own
   review bodies whose *Additional findings* lines at its place fail the
   check too, or of an item by a person with push access, as for an issue
