@@ -57,6 +57,10 @@ READ_ONLY_TOOLS: Final = ("Read", "Glob", "Grep")
 # it is how the model returns the structured answer.
 _STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
 
+# Makes Claude Code load the CLAUDE.md files of added directories, whatever
+# setting_sources says; set to "0" for every session that has added directories.
+_ADD_DIR_CLAUDE_MD_VAR: Final = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+
 # What every session runs with. The checkout and the prompt (PR text and diff)
 # are written by whoever opened the PR, so neither may widen this.
 #
@@ -64,10 +68,6 @@ _STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
 # path on the machine. Without it the CLI allows reads inside the working
 # directory by itself and asks about any other path, symlinks resolved, and
 # "dontAsk" turns that question into a refusal.
-# Makes Claude Code load the CLAUDE.md files of added directories, whatever
-# setting_sources says; set to "0" for every session that has added directories.
-_ADD_DIR_CLAUDE_MD_VAR = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
-
 _SESSION_LIMITS: Final[dict[str, Any]] = {
     "tools": list(READ_ONLY_TOOLS),
     "permission_mode": "dontAsk",
