@@ -64,7 +64,7 @@ _ISSUE_LIMIT = 1_000
 # isn't one either.  Anyone can post a long comment, so runs of markup are
 # possessive ("*+") and the other repeats bounded.
 _TRACKED_RE = re.compile(
-    r"(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:\[[xX]\]\s+)?[*_(]*+"
+    r"(?P<item>(?:[-*+]|\d{1,9}[.)])\s+)?(?:\[[xX]\]\s+)?[*_(]*+"
     r"tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_:]*+\s+(?:(?:github\s+)?issue\s+)?[`*_]*+"
     r"(?:(?:\[[^\]]{0,300}\]\()?<?https?://github\.com/[^/\s]+/[^/\s]+/issues/\d++"
     r"|\[?`?(?:[\w.-]+/[\w.-]+)?#\d++)(?![^\W_])"
@@ -83,7 +83,7 @@ def _says_tracked(body: str) -> bool:
     previous = ""
     for line in map(str.strip, body.splitlines()):
         match = _TRACKED_RE.match(line)
-        if match and (not previous or previous.endswith((".", "!", ":")) or line[0] in "-*+0123456789"):
+        if match and (not previous or previous.endswith((".", "!", ":")) or match["item"]):
             return True
         previous = line
     return False
