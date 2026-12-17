@@ -360,7 +360,7 @@ reason and `tracked in the backlog` don't count. Neither does:
   `:`, `;`, spaced dash or full stop, may not hold a word such as *not*, *once*,
   *will*, *until*, *pending* or *reverted*, and what follows may not start with
   one: `fixed by #50 once it merges`, `fixed: not yet`,
-  `fixed in abc1234 - reverted in 9f8e7d6`. [Findings without a thread](#findings-without-a-thread)
+  `fixed in abc1234 - reverted in 9f8e7d6`, `fixed in abc1234: still broken`. [Findings without a thread](#findings-without-a-thread)
   lists the words; *not just* and *not only* are fine. This can catch an honest
   answer, such as `fixed in abc1234 so it runs only once`. End the line after the
   commit and explain on the next one.

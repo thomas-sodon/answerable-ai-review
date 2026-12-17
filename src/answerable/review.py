@@ -293,7 +293,10 @@ _REGRESSED_RE = re.compile(
 _PLAN_START_RE = re.compile(
     r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting"
     r"|broke|caused|introduced|regressed|not(?!\s+(?:just|only)\b)|reverted|rolled\s+back|backed\s+out"
-    r"|todo|to-do|pending|wip|tbd|tomorrow|untested|unmerged|unpushed|hopefully|maybe|partial(?:ly)?)\b"
+    r"|todo|to-do|pending|wip|tbd|tomorrow|untested|unmerged|unpushed|hopefully|maybe|partial(?:ly)?|incomplete"
+    r"|(?:(?:but|and|it|this|that|is|it['\u2019]s)\s+){0,3}still\s+(?:broken|open|failing|fails|failed|happens|happening"
+    r"|reproduces|reproducible|crashes|crashing|there|present|wrong|an?\s+(?:bug|issue|problem))"
+    r"|(?:(?:but|and|it|this|that)\s+){0,2}(?:does(?:n['\u2019]?t|\s+not)|did(?:n['\u2019]?t|\s+not))\s+(?:work|help|fix))\b"
     r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
     r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)",
     re.IGNORECASE,
