@@ -21,7 +21,10 @@ strict path is a full review, which costs time but never relaxes the gate):
 * no thread the reviewer took part in was resolved, unless the reviewer
   resolved it itself as fixed (its last reply is the reviewer's own
   "resolved automatically" reply, and GitHub names the reviewer or nobody
-  as who resolved it).
+  as who resolved it) before it posted that review.  A thread a later run
+  resolved as fixed says the defect was gone from a later diff, not from
+  the marked one: a revert brings the marked diff back with the defect, so
+  it is reviewed again.  When either time is unknown it is reviewed again.
 
 A run that posts nothing leaves no marker, so after a clean review the next
 run on the same diff reviews it again.  Whether a run may try at all (review
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from answerable.github import ReviewRecord
 from answerable.markers import REVIEW_MARKER, UNKNOWN_VALUE, parse_marker
@@ -57,12 +61,15 @@ class ThreadFacts:
 
     ``reviewer_involved`` is set when the reviewer wrote its root or any
     reply, or who wrote the root is unknown; ``resolved_by_reviewer`` when the
-    reviewer resolved it as fixed.
+    reviewer resolved it as fixed, and ``resolved_at`` then says when: the
+    time GitHub gives for the reviewer's "resolved automatically" reply
+    (``""`` when unknown).
     """
 
     resolved: bool
     reviewer_involved: bool
     resolved_by_reviewer: bool
+    resolved_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -89,12 +96,31 @@ REASONS = {
     "merge-base-unknown": "the merge base could not be read",
     "merge-base-changed": "the merge base changed since the latest review",
     "thread-resolved": "someone else resolved a review thread",
+    "resolved-later": "a review thread was resolved as fixed after the latest review, or when is not known",
     "carried": "the latest review covers this diff",
 }
 
 
 def _known(value: str | None) -> bool:
     return isinstance(value, str) and bool(value) and value != UNKNOWN_VALUE
+
+
+def _time(value: object) -> datetime | None:
+    """A time as GitHub writes one (ISO 8601 with a zone), or ``None``."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        found = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return found if found.tzinfo is not None else None
+
+
+def _earlier(first: object, second: object) -> bool:
+    """Whether the time *first* is surely before the time *second*: both
+    known, and not the same (GitHub's times are whole seconds)."""
+    a, b = _time(first), _time(second)
+    return a is not None and b is not None and a < b
 
 
 def latest_marked_review(ctx: TrustContext, reviews: Sequence[ReviewRecord]) -> ReviewRecord | None:
@@ -161,8 +187,12 @@ def decide(
         if merge_base != marked_base:
             return no("merge-base-changed")
     for thread in threads:
-        if thread.resolved and thread.reviewer_involved and not thread.resolved_by_reviewer:
+        if not thread.resolved or not thread.reviewer_involved:
+            continue
+        if not thread.resolved_by_reviewer:
             return no("thread-resolved")
+        if not _earlier(thread.resolved_at, review.submitted_at):
+            return no("resolved-later")
     sha = marker.get("sha")
     commit = sha if isinstance(sha, str) and _known(sha) else UNKNOWN_VALUE
     return Carry(CarriedForward(review_id=review.database_id, commit=commit), "carried")

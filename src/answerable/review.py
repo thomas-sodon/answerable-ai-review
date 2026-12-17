@@ -1225,7 +1225,8 @@ class ReviewThread:
 
     ``root_by`` says who wrote and last edited the root comment;
     ``reply_by[i]`` the same for ``reply_bodies[i]`` (unknown where the list
-    is shorter, :meth:`reply_authorship`).
+    is shorter, :meth:`reply_authorship`), and ``reply_at[i]`` when it was
+    written (GraphQL ``createdAt``; ``""`` when unknown, :meth:`reply_time`).
     """
 
     thread_id: str       # GraphQL node ID for the resolve/unresolve mutations
@@ -1242,12 +1243,20 @@ class ReviewThread:
     reply_by: list[Authorship] = field(default_factory=list)
     resolved_by: str = ""    # Login that resolved it ("" when open or unknown)
     resolver: Actor | None = None  # Who resolved it, when GitHub said and it can be told
+    reply_at: list[str] = field(default_factory=list)
 
     def reply_authorship(self, index: int) -> Authorship:
         """Who wrote ``reply_bodies[index]``; unknown when not recorded."""
         if 0 <= index < len(self.reply_by) and index < len(self.reply_bodies or []):
             return self.reply_by[index]
         return UNKNOWN_AUTHORSHIP
+
+    def reply_time(self, index: int) -> str:
+        """When ``reply_bodies[index]`` was written; ``""`` when not recorded."""
+        if 0 <= index < len(self.reply_at) and index < len(self.reply_bodies or []):
+            value = self.reply_at[index]
+            return value if isinstance(value, str) else ""
+        return ""
 
     def replies(self) -> list[tuple[str, Authorship]]:
         """Each reply body with who wrote it, oldest first."""
@@ -1259,8 +1268,10 @@ class ReviewThread:
     def add_reply(self, body: str, by: Authorship = UNKNOWN_AUTHORSHIP) -> None:
         """Record a reply posted on the thread during this run."""
         self.reply_by = [self.reply_authorship(i) for i in range(len(self.reply_bodies))]
+        self.reply_at = [self.reply_time(i) for i in range(len(self.reply_bodies))]
         self.reply_bodies.append(body)
         self.reply_by.append(by)
+        self.reply_at.append("")
         self.all_bodies = f"{self.all_bodies}\n{body}" if self.all_bodies else body
 
 
@@ -1758,6 +1769,10 @@ class PRReviewer:
                     str(resolved_by.get("login") or "") if isinstance(resolved_by, dict) else ""
                 ),
                 resolver=actor_of(resolved_by),
+                reply_at=[
+                    c["createdAt"] if isinstance(c.get("createdAt"), str) else ""
+                    for c in comments[1:]
+                ],
             ))
         return threads
 
@@ -4275,16 +4290,19 @@ class PRReviewer:
     def _thread_facts(self, thread: ReviewThread, ctx: TrustContext) -> carry.ThreadFacts:
         """What :func:`answerable.carry.decide` needs of *thread*: whether it is
         resolved, whether the reviewer took part (or who wrote the root or a
-        reply is unknown), and whether the reviewer resolved it as fixed."""
+        reply is unknown), and whether the reviewer resolved it as fixed, and
+        then when (the time of its "resolved automatically" reply)."""
         replies = thread.replies()
         involved = (
             thread.root_by.author is None or ctx.is_reviewer(thread.root_by.author)
             or any(by.author is None or ctx.is_reviewer(by.author) for _, by in replies)
         )
+        as_fixed = self._resolved_by_reviewer(thread, replies, ctx)
         return carry.ThreadFacts(
             resolved=thread.is_resolved is True,
             reviewer_involved=involved,
-            resolved_by_reviewer=self._resolved_by_reviewer(thread, replies, ctx),
+            resolved_by_reviewer=as_fixed,
+            resolved_at=thread.reply_time(len(replies) - 1) if as_fixed else "",
         )
 
     def _recheck_persisting(

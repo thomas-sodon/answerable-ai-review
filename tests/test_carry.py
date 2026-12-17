@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -44,6 +44,10 @@ index 1111111..2222222 100644
  three
 """
 PATCH = diff_hash(DIFF)
+# When the marked review was posted, and a time before and after it, as GitHub writes them.
+POSTED = "2026-05-01T12:00:00Z"
+BEFORE = "2026-05-01T11:59:58Z"
+AFTER = "2026-05-02T09:30:00Z"
 CTX = TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1, marker_key=KEY)
 
 
@@ -58,10 +62,10 @@ def _body(
 
 
 def _review(body: str | None = None, *, by: Actor = REVIEWER, edited_by: Actor | None = None,
-            ident: int = 7) -> ReviewRecord:
+            ident: int = 7, submitted_at: str = "") -> ReviewRecord:
     return ReviewRecord(
         body=_body() if body is None else body, by=written(by, edited_by=edited_by),
-        database_id=ident, comment_count=1,
+        database_id=ident, comment_count=1, submitted_at=submitted_at,
     )
 
 
@@ -146,24 +150,43 @@ class TestDecide:
         assert _decide([_review(), reply_review]).carried == CarriedForward(review_id=7, commit=SHA)
         assert latest_marked_review(CTX, [_review(), reply_review]) is not None
 
-    @pytest.mark.parametrize(("facts", "carries"), [
-        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=False), False),
-        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=True), True),
-        (ThreadFacts(resolved=False, reviewer_involved=True, resolved_by_reviewer=False), True),
-        (ThreadFacts(resolved=True, reviewer_involved=False, resolved_by_reviewer=False), True),
+    @pytest.mark.parametrize(("facts", "reason"), [
+        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=False), "thread-resolved"),
+        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=True,
+                     resolved_at=BEFORE), "carried"),
+        (ThreadFacts(resolved=False, reviewer_involved=True, resolved_by_reviewer=False), "carried"),
+        (ThreadFacts(resolved=True, reviewer_involved=False, resolved_by_reviewer=False), "carried"),
     ])
     def test_a_thread_someone_else_resolved_does_not_carry(
-        self, facts: ThreadFacts, carries: bool,
+        self, facts: ThreadFacts, reason: str,
     ) -> None:
-        found = _decide([_review()], threads=(facts,))
-        assert (found.carried is not None) is carries
-        if not carries:
-            assert found.reason == "thread-resolved"
+        found = _decide([_review(submitted_at=POSTED)], threads=(facts,))
+        assert found.reason == reason
+        assert (found.carried is not None) is (reason == "carried")
+
+    @pytest.mark.parametrize(("resolved_at", "submitted_at"), [
+        (AFTER, POSTED),     # the reviewer resolved it as fixed in a later run
+        (POSTED, POSTED),    # in the same second: which came first can't be told
+        ("", POSTED),        # when it was resolved is not known
+        ("yesterday", POSTED),
+        (BEFORE, ""),        # when the review was posted is not known
+        (BEFORE, "junk"),
+    ])
+    def test_a_thread_resolved_as_fixed_after_the_review_does_not_carry(
+        self, resolved_at: str, submitted_at: str,
+    ) -> None:
+        # The fix check saw a later diff; the marked diff may still hold the defect.
+        facts = ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=True,
+                            resolved_at=resolved_at)
+        found = _decide([_review(submitted_at=submitted_at)], threads=(facts,))
+        assert found.carried is None
+        assert found.reason == "resolved-later"
 
     def test_every_reason_has_a_log_text(self) -> None:
         for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
                        "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
-                       "merge-base-unknown", "merge-base-changed", "thread-resolved", "carried"):
+                       "merge-base-unknown", "merge-base-changed", "thread-resolved",
+                       "resolved-later", "carried"):
             assert reason in carry.REASONS
 
 
@@ -178,12 +201,13 @@ def test_the_exit_for_a_carried_verdict_passes() -> None:
 
 
 def _thread(*, root_by: Actor | None = REVIEWER, replies: list[tuple[str, Actor | None]] = (),
-            resolved: bool = True, resolver: Actor | None = None, resolved_by: str = "") -> ReviewThread:
+            resolved: bool = True, resolver: Actor | None = None, resolved_by: str = "",
+            reply_at: list[str] | None = None) -> ReviewThread:
     return ReviewThread(
         thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**", all_bodies="",
         reply_bodies=[body for body, _ in replies], is_resolved=resolved,
         root_by=written(root_by), reply_by=[written(by) for _, by in replies],
-        resolver=resolver, resolved_by=resolved_by,
+        resolver=resolver, resolved_by=resolved_by, reply_at=reply_at or [],
     )
 
 
@@ -195,6 +219,17 @@ class TestThreadFacts:
         thread = _thread(replies=[(_AUTO_RESOLVED_MARKER + " in abc1234", REVIEWER)], resolver=REVIEWER,
                          resolved_by=REVIEWER.login)
         assert self._facts(thread) == ThreadFacts(True, True, True)
+
+    def test_when_the_reviewer_resolved_it_is_its_reply_time(self) -> None:
+        thread = _thread(
+            replies=[("A question", MAINTAINER), (_AUTO_RESOLVED_MARKER + " in abc1234", REVIEWER)],
+            resolver=REVIEWER, resolved_by=REVIEWER.login, reply_at=[BEFORE, POSTED],
+        )
+        assert self._facts(thread) == ThreadFacts(True, True, True, resolved_at=POSTED)
+        # Not resolved as fixed by the reviewer: no time is taken.
+        thread = _thread(replies=[("Done", MAINTAINER)], resolver=MAINTAINER,
+                         resolved_by=MAINTAINER.login, reply_at=[POSTED])
+        assert self._facts(thread).resolved_at == ""
 
     def test_resolved_by_a_person_without_a_word(self) -> None:
         thread = _thread(resolver=MAINTAINER, resolved_by=MAINTAINER.login)
@@ -355,6 +390,36 @@ class TestReviewerCarriesForward:
         result, full = await _run_review(_host(_post(settings, [_finding()]), threads=[node]), settings)
         assert result.carried_forward is None
         full.assert_awaited_once()
+
+    @staticmethod
+    def _auto_resolved(resolved_at: str) -> dict[str, Any]:
+        return {
+            "id": "T", "isResolved": True, "isOutdated": False,
+            "resolvedBy": {"__typename": "Bot", "login": REVIEWER.login.removesuffix("[bot]")},
+            "comments": {"nodes": [
+                comment_node("🐛 **Division by zero in parser**\n\nd", databaseId=5, path="a.py",
+                             line=2, createdAt=BEFORE),
+                comment_node(_AUTO_RESOLVED_MARKER + " in the current PR, so this thread was resolved.",
+                             databaseId=6, path="a.py", createdAt=resolved_at),
+            ], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        }
+
+    async def test_a_fix_reverted_after_its_thread_was_resolved_is_reviewed_again(self) -> None:
+        # Run 1 posts the bug at this diff. A later run, on the fixed diff,
+        # resolves its thread as fixed and posts no review, so run 1's marker
+        # is still the latest. The fix is reverted: the diff is run 1's again.
+        settings = _settings()
+        reviews = [replace(r, submitted_at=POSTED) for r in _post(settings, [_finding()])]
+        result, full = await _run_review(_host(reviews, threads=[self._auto_resolved(AFTER)]), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_a_thread_resolved_as_fixed_before_the_review_still_carries(self) -> None:
+        settings = _settings()
+        reviews = [replace(r, submitted_at=POSTED) for r in _post(settings, [_finding()])]
+        result, full = await _run_review(_host(reviews, threads=[self._auto_resolved(BEFORE)]), settings)
+        assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
+        full.assert_not_awaited()
 
     async def test_an_unknown_reviewer_means_a_full_review(self) -> None:
         settings = _settings()

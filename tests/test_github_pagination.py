@@ -59,6 +59,30 @@ class TestPagination:
         assert _arg(run.call_args_list[1][0][0], "after") == "p2"
         assert _arg(run.call_args_list[1][0][0], "pr") == "9"
 
+    def test_reviews_record_when_they_were_submitted(self) -> None:
+        client = GitHubClient(repo="o/r")
+        nodes = [
+            {"databaseId": 1, "body": "b", "author": BOT, "lastEditedAt": None,
+             "submittedAt": "2026-05-01T12:00:00Z"},
+            {"databaseId": 2, "body": "b", "author": BOT, "lastEditedAt": None, "submittedAt": None},
+            {"databaseId": 3, "body": "b", "author": BOT, "lastEditedAt": None, "submittedAt": 7},
+        ]
+        with patch.object(client, "_run", return_value=_pr("reviews", _page(nodes))) as run:
+            records = client.get_pr_reviews(9)
+        assert [r.submitted_at for r in records] == ["2026-05-01T12:00:00Z", "", ""]
+        query = _arg(run.call_args_list[0][0][0], "query") or ""
+        assert "submittedAt" in query
+
+    def test_thread_comments_say_when_they_were_written(self) -> None:
+        client = GitHubClient(repo="o/r")
+        thread = {"id": "T", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+                  "comments": _page([{"databaseId": 5, "body": "x", "createdAt": "2026-05-01T12:00:00Z"}])}
+        reply = _out({"data": {"repository": {"pullRequest": {"reviewThreads": _page([thread])}}}})
+        with patch.object(client, "_run", return_value=reply) as run:
+            client.get_pr_review_threads(9)
+        query = _arg(run.call_args_list[0][0][0], "query") or ""
+        assert "createdAt" in query
+
     def test_more_than_the_cap_fails_closed(self) -> None:
         client = GitHubClient(repo="o/r")
         endless = _pr("comments", _page([], more=True, cursor="next"))

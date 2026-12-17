@@ -122,7 +122,8 @@ class ReviewRecord:
 
     ``comment_count`` is how many inline comments the review holds now
     (``None`` when GitHub did not say); ``commit`` is the commit it was
-    posted on (``""`` when unknown).
+    posted on and ``submitted_at`` when (GraphQL ``submittedAt``), each
+    ``""`` when unknown.
     """
 
     body: str
@@ -131,6 +132,7 @@ class ReviewRecord:
     comment_count: int | None = None
     state: str = ""
     database_id: int = 0
+    submitted_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -261,7 +263,7 @@ _REST_PAGE = 100
 _ACTOR = "{__typename login}"
 _EDIT_FIELDS = f"author{_ACTOR} lastEditedAt editor{_ACTOR}"
 _PAGE_INFO = "pageInfo{hasNextPage endCursor}"
-_COMMENT_FIELDS = f"databaseId path body line originalLine {_EDIT_FIELDS}"
+_COMMENT_FIELDS = f"databaseId path body line originalLine createdAt {_EDIT_FIELDS}"
 _THREAD_COMMENTS = f"comments(first:100){{{_PAGE_INFO} nodes{{{_COMMENT_FIELDS}}}}}"
 _THREADS_QUERY = (
     "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
@@ -280,7 +282,7 @@ _REVIEWS_QUERY = (
     "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
     "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
     f"reviews(first:100,after:$after){{{_PAGE_INFO} nodes{{"
-    f"databaseId body state {_EDIT_FIELDS} commit{{oid}} comments{{totalCount}}"
+    f"databaseId body state submittedAt {_EDIT_FIELDS} commit{{oid}} comments{{totalCount}}"
     "}}}}}"
 )
 _ISSUE_COMMENTS_QUERY = (
@@ -1048,7 +1050,7 @@ class GitHubClient:
 
         Each node is GraphQL's ``{id isResolved isOutdated resolvedBy
         comments{nodes}}``; a comment carries its author (with
-        ``__typename``), ``lastEditedAt`` and ``editor``.  Threads and each
+        ``__typename``), ``createdAt``, ``lastEditedAt`` and ``editor``.  Threads and each
         thread's comments are read page by page; a PR that needs more than
         :data:`MAX_PAGES` pages raises :class:`GitHubError`, as does any
         failed or malformed read, so the gate never decides on part of them.
@@ -1152,6 +1154,7 @@ class GitHubClient:
             total = comments.get("totalCount") if isinstance(comments, dict) else None
             body = node.get("body")
             state = node.get("state")
+            submitted = node.get("submittedAt")
             records.append(ReviewRecord(
                 body=body if isinstance(body, str) else "",
                 by=authorship_of(node),
@@ -1159,6 +1162,7 @@ class GitHubClient:
                 comment_count=total if isinstance(total, int) and not isinstance(total, bool) else None,
                 state=state if isinstance(state, str) else "",
                 database_id=_int_or_zero(node.get("databaseId")),
+                submitted_at=submitted if isinstance(submitted, str) else "",
             ))
         return records
 

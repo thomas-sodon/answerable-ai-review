@@ -1161,8 +1161,11 @@ hold, and otherwise the diff is reviewed as usual:
   the same merge base as now.
 - No review thread the reviewer took part in (or whose author is unknown) was
   resolved, unless its last reply is the reviewer's own *resolved
-  automatically* reply and GitHub names the reviewer, or nobody, as who
-  resolved it.
+  automatically* reply, GitHub names the reviewer, or nobody, as who
+  resolved it, and that reply is older than the review. A thread a later
+  run resolved as fixed says the defect was gone from a later diff, not
+  from this one, so after a revert the diff is reviewed again. When either
+  time is unknown, or both fall in the same second, it is reviewed again.
 
 A run that posts no finding leaves no review, so no marker: after a clean
 review the next run on the same diff reviews it again. Any read that fails
