@@ -37,6 +37,31 @@ def _thread_permission_hint(text: str) -> str:
     return ""
 
 
+_PAGE_INFO = "pageInfo{hasNextPage endCursor}"
+_THREAD_COMMENTS = (
+    f"{_PAGE_INFO} nodes{{databaseId path body line originalLine author{{login}}}}"
+)
+
+
+def _read_page(connection: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Return a GraphQL connection's nodes and the cursor of its next page.
+
+    The cursor is ``None`` on the last page.  Raises :class:`KeyError` or
+    :class:`TypeError` for anything that leaves the page incomplete: no node
+    list, a null node, no ``pageInfo``, or a next page without a cursor.
+    """
+    nodes = connection["nodes"]
+    if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes):
+        raise TypeError("the node list is missing or has gaps")
+    info = connection["pageInfo"]
+    if info["hasNextPage"] is False:
+        return nodes, None
+    cursor = info["endCursor"]
+    if info["hasNextPage"] is not True or not isinstance(cursor, str) or not cursor:
+        raise TypeError("the next page can't be found")
+    return nodes, cursor
+
+
 class CodeHost(Protocol):
     """Protocol for GitHub review operations — allows test doubles."""
 
@@ -165,9 +190,8 @@ class GitHubClient:
         endpoint (``gh pr view``, behind the overflow review bodies and the
         ack roll-up) and the GraphQL endpoint (``gh api graphql``, behind the
         inline review threads — the audit's primary data source).
-        The GraphQL probe is skipped only when no valid repo is
-        configured, mirroring :meth:`get_pr_review_threads`, which then makes no
-        GraphQL call at all (returns ``[]`` unconditionally).
+        The GraphQL probe is skipped only when the repo isn't ``owner/repo``;
+        :meth:`get_pr_review_threads` then raises.
         """
         self._run([
             "gh", "pr", "view", str(pr_number),
@@ -247,40 +271,92 @@ class GitHubClient:
             return None
         return owner, name
 
+    def _graphql_pages(
+        self,
+        query: str,
+        args: list[str],
+        path: tuple[str, ...],
+        error: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the nodes of every page of the connection at *path*.
+
+        *query* takes an optional ``$after`` cursor and selects
+        ``pageInfo{hasNextPage endCursor}``; *args* are its other variables as
+        ``gh`` flags.  Raises :class:`GitHubError` with *error* if any page
+        can't be read in full, so a caller never takes part of a list for all.
+        """
+        nodes: list[dict[str, Any]] = []
+        seen = {after}
+        while True:
+            cmd = ["gh", "api", "graphql", "-f", f"query={query}", *args]
+            if after is not None:
+                cmd.extend(["-f", f"after={after}"])
+            stdout = self._run(cmd).stdout
+            try:
+                data = json.loads(stdout)
+                if data.get("errors"):
+                    raise TypeError("the response has errors")
+                connection = data["data"]
+                for key in path:
+                    connection = connection[key]
+                page, after = _read_page(connection)
+            except (json.JSONDecodeError, AttributeError, KeyError, TypeError) as exc:
+                raise GitHubError(f"{error}: {stdout:.500}") from exc
+            nodes.extend(page)
+            if after is None:
+                return nodes
+            if after in seen:
+                raise GitHubError(f"{error}: GitHub returned the same page cursor twice")
+            seen.add(after)
+
     def get_pr_review_threads(
         self, pr_number: int,
     ) -> list[dict[str, Any]]:
+        """Return every review thread of the PR, each with all its comments.
+
+        Raises :class:`GitHubError` if any of them can't be read: a thread or a
+        reply left out here would look answered to the reply-coverage gate.
+        """
         parts = self._valid_repo_parts()
         if parts is None:
-            return []
+            raise GitHubError(
+                f"Could not read review threads: repo must be owner/repo, not {self._repo!r}",
+            )
         owner, repo = parts
-        gql_query = (
-            "query($owner:String!,$repo:String!,$pr:Int!){"
+        error = f"Could not read all review threads for PR #{pr_number}"
+        threads = self._graphql_pages(
+            "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
             "repository(owner:$owner,name:$repo){"
             "pullRequest(number:$pr){"
-            "reviewThreads(first:100){nodes{"
+            f"reviewThreads(first:100,after:$after){{{_PAGE_INFO} nodes{{"
             "id isResolved isOutdated "
-            "comments(first:100){nodes{databaseId path body line originalLine author{login}}}"
+            f"comments(first:100){{{_THREAD_COMMENTS}}}"
             "}}"
-            "}}}"
+            "}}}",
+            ["-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"pr={pr_number}"],
+            ("repository", "pullRequest", "reviewThreads"),
+            error,
         )
-        result = self._run([
-            "gh", "api", "graphql",
-            "-f", f"query={gql_query}",
-            "-f", f"owner={owner}",
-            "-f", f"repo={repo}",
-            "-F", f"pr={pr_number}",
-        ])
-        try:
-            data = json.loads(result.stdout)
-            nodes = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-            if not isinstance(nodes, list):
-                raise TypeError("no thread list")
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
-            raise GitHubError(
-                f"Could not read review threads for PR #{pr_number}: {result.stdout:.500}",
-            ) from exc
-        return nodes
+        for thread in threads:
+            try:
+                comments, after = _read_page(thread["comments"])
+                if after is not None:
+                    comments = comments + self._graphql_pages(
+                        "query($id:ID!,$after:String){node(id:$id){"
+                        "... on PullRequestReviewThread{"
+                        f"comments(first:100,after:$after){{{_THREAD_COMMENTS}}}"
+                        "}}}",
+                        ["-f", f"id={thread['id']}"],
+                        ("node", "comments"),
+                        error,
+                        after=after,
+                    )
+            except (KeyError, TypeError) as exc:
+                raise GitHubError(f"{error}: a thread's comments are incomplete") from exc
+            thread["comments"]["nodes"] = comments
+        return threads
 
     def get_pr_review_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's submitted reviews, oldest first.

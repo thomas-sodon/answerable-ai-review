@@ -24,6 +24,7 @@ from answerable.review import (
     ReviewThread,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
+from answerable.shard import Unreviewed
 
 # ------------------------------------------------------------------
 # Helpers
@@ -569,6 +570,7 @@ class _Result:
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
 
 def test_cli_passes_fixed_and_resolving_does_not_fail_the_run(

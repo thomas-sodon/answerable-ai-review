@@ -69,10 +69,10 @@ class TestParseReviewThreadsNullBody:
 
 
 class TestMatchFindingToThreadNoneBody:
-    """Bug: _match_finding_to_thread crashes when thread.body is None.
+    """Bug: _match_findings_to_threads crashes when thread.body is None.
 
     If _parse_review_threads stores None in the body field (due to the
-    null-body bug above), then _match_finding_to_thread calls
+    null-body bug above), then _match_findings_to_threads calls
     ``thread.body.lower()`` which raises AttributeError on None.
     """
 
@@ -90,8 +90,7 @@ class TestMatchFindingToThreadNoneBody:
             all_bodies="", is_resolved=False,
         )
         # Should not raise AttributeError
-        result = PRReviewer._match_finding_to_thread(finding, [thread])
-        assert result is None
+        assert PRReviewer._match_findings_to_threads([finding], [thread]) == {}
 
 
 class TestThreadHasIssueLinkNullBodies:
