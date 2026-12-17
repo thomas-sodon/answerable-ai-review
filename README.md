@@ -66,6 +66,11 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
 
 - **Fetch:** reads the PR diff and metadata through the `gh` CLI, truncated to a
   configurable size and file count — or, with `--max-shards`, reviewed in parts.
+  Lockfiles, and generated or minified files that carry the signs of one, are
+  left out; `include-paths` and `exclude-paths` narrow it further, and the
+  posted review names the files it did not read. See
+  [Diff scope](docs/REFERENCE.md#diff-scope). Drafts, labels, base branches
+  and bot authors can [skip the review](docs/REFERENCE.md#skipping-a-review).
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
   tools in the checked-out repository, so the model can look at surrounding
   code. Each finding has a severity: `bug`, `suggestion` or `nit`.
@@ -161,7 +166,8 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   [Trust and markers](docs/REFERENCE.md#trust-and-markers).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
-  [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed. Someone who can
+  [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed (the review says
+  which). Someone who can
   change the workflow file can change or remove the review. Treat it as a check
   on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic

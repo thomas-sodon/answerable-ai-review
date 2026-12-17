@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -64,16 +65,21 @@ def read_head(host: Any, pr_number: int) -> str | None:
     return value if is_commit_sha(value) else None
 
 
-def fetch_pinned_diff(host: Any, pr_number: int) -> tuple[str, str | None]:
+def fetch_pinned_diff(
+    host: Any, pr_number: int, read: Callable[[int], str] | None = None,
+) -> tuple[str, str | None]:
     """The PR's diff and the head commit it is the diff of.
 
     Raises :class:`HeadMovedError` when the head moved during each of
     :data:`DIFF_ATTEMPTS` fetches.  The commit is ``None`` when the host
-    cannot say; the diff is then the one ``gh pr diff`` gave.
+    cannot say; the diff is then the one ``gh pr diff`` gave.  *read* reads
+    the diff (default ``host.get_pr_diff``), such as
+    :meth:`answerable.diffsource.DiffReader.read`.
     """
+    read_diff = read if read is not None else host.get_pr_diff
     before = read_head(host, pr_number)
     for attempt in range(1, DIFF_ATTEMPTS + 1):
-        diff = host.get_pr_diff(pr_number)
+        diff = read_diff(pr_number)
         after = read_head(host, pr_number) if before is not None else None
         if after == before:
             return diff, after

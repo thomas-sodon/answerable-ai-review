@@ -11,22 +11,51 @@ its text made it into any shard.  A file split at hunk boundaries whose
 later pieces did not fit is *truncated*, not omitted: it is not counted, and
 the last shard, which ends with that file's last included piece, carries a
 ``[truncated]`` marker right after it.
+
+Noise: a file is left out as noise only by a name *and* a content signature
+(:func:`noise_reason`), so a name alone never hides code from the review.  A
+lockfile is one of the exact file names in :data:`NOISE_LOCKFILES`, at any
+depth.  A generated file has a generated-code name (:data:`GENERATED_NAME_RE`)
+and adds a "generated ... do not edit" header in its first lines.  A minified
+file is ``*.min.js``, ``*.min.css`` or ``*.map`` whose added lines average more
+than :data:`MINIFIED_LINE_CHARS` characters.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-# File patterns to skip when truncating or sharding large diffs.
-_SKIP_PATTERNS = re.compile(
-    r"(^package-lock\.json$|^yarn\.lock$|^Pipfile\.lock$|^poetry\.lock$"
-    r"|\.min\.js$|\.min\.css$|\.generated\.|\.lock$)",
+# Lockfiles left out as noise, by exact file name: the package managers' own
+# lock files, whose changes the review can't judge line by line.
+NOISE_LOCKFILES: frozenset[str] = frozenset({
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock",
+    "bun.lockb", "deno.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "uv.lock", "Cargo.lock",
+    "Gemfile.lock", "composer.lock", "go.sum", "flake.lock", "Podfile.lock", "packages.lock.json",
+    "mix.lock", "pubspec.lock",
+})
+# File names that generated code has; such a file is noise only with a header.
+GENERATED_NAME_RE = re.compile(
+    r"\.generated\.|\.pb\.go$|_pb2(?:_grpc)?\.pyi?$|\.pb\.(?:cc|h|swift|dart)$"
+    r"|_(?:grpc_)?pb\.(?:js|d\.ts)$|\.g\.dart$|\.freezed\.dart$|\.designer\.cs$"
+    r"|\.g\.cs$|_generated\.go$|\.gen\.go$|^zz_generated\.",
 )
+# The header a code generator writes: "generated ... do not edit", either order.
+_GENERATED_HEADER_RE = re.compile(
+    r"\bgenerated\b.*\bdo not (?:edit|modify)\b|\bdo not (?:edit|modify)\b.*\bgenerated\b",
+    re.IGNORECASE,
+)
+# Lines at the top of a file that a generated header is looked for in.
+_HEADER_LINES = 10
+_MINIFIED_NAME_RE = re.compile(r"\.min\.(?:js|css)$|\.map$")
+# Average characters per added line above which a minified name is noise.
+MINIFIED_LINE_CHARS = 300
 
 _FILE_BOUNDARY_RE = re.compile(r"(?=^diff --git )", re.MULTILINE)
 _HUNK_BOUNDARY_RE = re.compile(r"(?=^@@ )", re.MULTILINE)
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _CHUNK_PATH_RE = re.compile(r" b/(.+)$")
+_OLD_PATH_RE = re.compile(r"^(?:--- a/|rename from |copy from )(.+)$")
 
 _TRUNCATED_MARKER = "\n[truncated]\n"
 
@@ -45,10 +74,86 @@ def chunk_path(chunk: str) -> str | None:
     return match.group(1) if match else None
 
 
+def chunk_paths(chunk: str) -> tuple[str, ...]:
+    """Every path *chunk* names: its new path, then its old one when that differs."""
+    new = chunk_path(chunk)
+    paths = [new] if new else []
+    for line in chunk.split("\n@@", 1)[0].split("\n")[1:]:
+        match = _OLD_PATH_RE.match(line)
+        if match and match.group(1) not in paths:
+            paths.append(match.group(1))
+    return tuple(paths)
+
+
+def _hunk_lines(chunk: str) -> list[tuple[str, int]]:
+    """The added (``+``) and context lines of *chunk*'s hunks, with their new line numbers.
+
+    Lines end only at ``\n``, as in git's diffs: a form feed or line
+    separator inside an added line can't start a hunk.
+    """
+    lines: list[tuple[str, int]] = []
+    number = 0
+    in_hunk = False
+    for line in chunk.split("\n"):
+        header = _HUNK_HEADER_RE.match(line)
+        if header:
+            number = int(header.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk or line.startswith("-") or line.startswith("\\"):
+            continue
+        if line.startswith(("+", " ")) or not line:
+            lines.append((line, number))
+            number += 1
+        else:
+            in_hunk = False
+    return lines
+
+
+def _added_lines(chunk: str) -> list[tuple[str, int]]:
+    return [(line[1:], number) for line, number in _hunk_lines(chunk) if line.startswith("+")]
+
+
+def has_generated_header(chunk: str) -> bool:
+    """Whether *chunk* adds a "generated ... do not edit" line in the file's first lines."""
+    return any(
+        number <= _HEADER_LINES and _GENERATED_HEADER_RE.search(text)
+        for text, number in _added_lines(chunk)
+    )
+
+
+def is_minified(chunk: str) -> bool:
+    """Whether *chunk*'s added lines average more than :data:`MINIFIED_LINE_CHARS` characters."""
+    added = _added_lines(chunk)
+    if not added:
+        return False
+    return sum(len(text) for text, _ in added) / len(added) > MINIFIED_LINE_CHARS
+
+
+def noise_reason(chunk: str) -> str | None:
+    """Why *chunk* is noise (``lockfile``, ``generated`` or ``minified``), or ``None``.
+
+    Decided from the file's paths and what the diff adds to it; see the
+    module docstring.  Every path must have the name: a file renamed from
+    ``auth.py`` to ``yarn.lock`` is reviewed.  A chunk without a
+    ``diff --git`` path is never noise.
+    """
+    paths = chunk_paths(chunk)
+    if not paths:
+        return None
+    names = [path.rsplit("/", 1)[-1] for path in paths]
+    if all(name in NOISE_LOCKFILES for name in names):
+        return "lockfile"
+    if all(GENERATED_NAME_RE.search(name) for name in names) and has_generated_header(chunk):
+        return "generated"
+    if all(_MINIFIED_NAME_RE.search(name) for name in names) and is_minified(chunk):
+        return "minified"
+    return None
+
+
 def is_noise_chunk(chunk: str) -> bool:
-    """Return ``True`` if *chunk* is a lockfile or generated/minified file."""
-    path = chunk_path(chunk)
-    return bool(path and _SKIP_PATTERNS.search(path))
+    """Return ``True`` if *chunk* is a lockfile, or a generated or minified file (:func:`noise_reason`)."""
+    return noise_reason(chunk) is not None
 
 
 def omitted_note(count: int) -> str:
@@ -68,6 +173,64 @@ class ShardPlan:
     shards: tuple[str, ...]
     files: tuple[frozenset[str], ...]
     omitted: int
+    # The paths of the omitted files, and of files cut short, in diff order.
+    omitted_paths: tuple[str, ...] = field(default=(), compare=False)
+    truncated_paths: tuple[str, ...] = field(default=(), compare=False)
+
+
+def _path_of(chunk: str) -> str:
+    return chunk_path(chunk) or ""
+
+
+@dataclass(frozen=True)
+class Truncation:
+    """A diff cut down to one review's budget, and what was left out of it.
+
+    ``omitted`` holds ``(path, reason)`` for each file none of whose text is
+    in ``text``: ``max-files`` past the file limit, ``size`` past the
+    character budget.  ``truncated`` holds the paths of files cut short.
+    """
+
+    text: str
+    omitted: tuple[tuple[str, str], ...] = ()
+    truncated: tuple[str, ...] = ()
+
+
+def truncate_diff(
+    diff: str, *, max_diff_chars: int, max_files: int, skip_noise: bool = True,
+) -> Truncation:
+    """Cut *diff* to at most *max_files* files and about *max_diff_chars* characters.
+
+    Noise files (:func:`noise_reason`) are dropped first unless *skip_noise*
+    is false.  Files past *max_files* are dropped, then the largest file,
+    one at a time, until the rest fit; a single file still over budget is
+    hard-cut with ``[truncated]``.  The text ends with the
+    :func:`omitted_note` when any file was dropped.  A non-positive
+    *max_diff_chars* keeps nothing but that note, counting every chunk.
+    """
+    if not diff:
+        return Truncation(diff)
+    chunks = split_file_chunks(diff)
+    if max_diff_chars <= 0:
+        return Truncation(
+            omitted_note(len(chunks)), tuple((_path_of(c), "size") for c in chunks),
+        )
+    kept = [c for c in chunks if not (skip_noise and is_noise_chunk(c))]
+    omitted: list[tuple[str, str]] = []
+    if len(kept) > max_files:
+        omitted += [(_path_of(c), "max-files") for c in kept[max(max_files, 0):]]
+        kept = kept[: max(max_files, 0)]
+    while sum(len(p) for p in kept) > max_diff_chars and len(kept) > 1:
+        largest = max(range(len(kept)), key=lambda i: len(kept[i]))
+        omitted.append((_path_of(kept.pop(largest)), "size"))
+    truncated: tuple[str, ...] = ()
+    if len(kept) == 1 and len(kept[0]) > max_diff_chars:
+        truncated = (_path_of(kept[0]),)
+        kept[0] = kept[0][:max_diff_chars] + _TRUNCATED_MARKER
+    text = "".join(kept)
+    if omitted:
+        text += omitted_note(len(omitted))
+    return Truncation(text, tuple(omitted), truncated)
 
 
 def _hard_cut(text: str, budget: int) -> str:
@@ -116,10 +279,12 @@ def _split_file(chunk: str, budget: int) -> list[str]:
 
 def plan_shards(
     diff: str, *, max_diff_chars: int, max_files: int, max_shards: int,
+    skip_noise: bool = True,
 ) -> ShardPlan:
     """Pack *diff* into at most *max_shards* shards.
 
-    Noise files (:data:`_SKIP_PATTERNS`) are skipped.  The remaining file
+    Noise files (:func:`noise_reason`) are skipped unless *skip_noise* is
+    false.  The remaining file
     chunks are split by :func:`_split_file` and packed next-fit, in original
     diff order, each shard holding at most *max_diff_chars* characters and
     *max_files* distinct files.  Packing stops at the first piece that does
@@ -133,18 +298,24 @@ def plan_shards(
     """
     chunks = split_file_chunks(diff)
     if max_diff_chars <= 0 or max_files <= 0 or max_shards <= 0:
-        return ShardPlan(shards=(), files=(), omitted=len(chunks))
+        return ShardPlan(
+            shards=(), files=(), omitted=len(chunks),
+            omitted_paths=tuple(_path_of(c) for c in chunks),
+        )
 
-    kept = [c for c in chunks if not is_noise_chunk(c)]
+    kept = [c for c in chunks if not (skip_noise and is_noise_chunk(c))]
     shards: list[list[str]] = []
     shard_files: list[set[str]] = []
     shard_chunks: list[set[int]] = []
     included: set[int] = set()
+    hard_cut: set[int] = set()
     done = False
     cut_short = False
     for idx, chunk in enumerate(kept):
         path = chunk_path(chunk) or ""
         for piece in _split_file(chunk, max_diff_chars):
+            if piece.endswith(_TRUNCATED_MARKER):
+                hard_cut.add(idx)
             fits = bool(shards) and (
                 sum(len(p) for p in shards[-1]) + len(piece) <= max_diff_chars
                 and (idx in shard_chunks[-1] or len(shard_chunks[-1]) < max_files)
@@ -163,6 +334,8 @@ def plan_shards(
                 shard_files[-1].add(path)
             included.add(idx)
         if done:
+            if cut_short:
+                hard_cut.add(idx)
             break
 
     omitted = len(kept) - len(included)
@@ -175,6 +348,8 @@ def plan_shards(
         shards=tuple(texts),
         files=tuple(frozenset(f) for f in shard_files),
         omitted=omitted,
+        omitted_paths=tuple(_path_of(c) for i, c in enumerate(kept) if i not in included),
+        truncated_paths=tuple(_path_of(kept[i]) for i in sorted(hard_cut & included)),
     )
 
 

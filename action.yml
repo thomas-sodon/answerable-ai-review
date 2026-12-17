@@ -86,6 +86,38 @@ inputs:
     description: "'flag' lists the sensitive files a pull request changes in the job summary and warns once; 'off' does not (empty = the settings file, else flag)."
     required: false
     default: ""
+  include-paths:
+    description: Review only the files matching one of these path globs, comma or newline separated (empty = the settings file, else every file).
+    required: false
+    default: ""
+  exclude-paths:
+    description: Leave the files matching these path globs out of the review, comma or newline separated (empty = the settings file, else none).
+    required: false
+    default: ""
+  gitattributes-filter:
+    description: "'generated' leaves out the files the default branch's root .gitattributes marks linguist-generated; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  skip-drafts:
+    description: "'true' skips the review of a draft pull request: the step exits 0 with result skipped. The workflow's pull_request types must include ready_for_review. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  skip-authors:
+    description: Skip the review when the pull request's author and every commit's author and committer are among these logins, such as dependabot[bot], and every commit is verified. Comma or newline separated (empty = the settings file, else none).
+    required: false
+    default: ""
+  skip-labels:
+    description: Skip the review when the pull request has one of these labels, comma or newline separated (empty = the settings file, else none). The workflow's pull_request types must include labeled and unlabeled.
+    required: false
+    default: ""
+  require-labels:
+    description: Skip the review unless the pull request has one of these labels, comma or newline separated (empty = the settings file, else none). The workflow's pull_request types must include labeled and unlabeled.
+    required: false
+    default: ""
+  base-branches:
+    description: Skip the review unless the pull request's base branch matches one of these globs, comma or newline separated (empty = the settings file, else any branch). The workflow's pull_request types must include edited.
+    required: false
+    default: ""
   model:
     description: Model ID for every Claude session (empty = the settings file, else the built-in model with provider anthropic). Every other provider needs one of its own IDs.
     required: false
@@ -152,7 +184,7 @@ outputs:
     description: "'passed' (the step exited 0) or 'failed'."
     value: ${{ steps.answerable.outputs.outcome }}
   result:
-    description: "What the run ended as: passed, failed-findings, failed-unanswered or failed-error."
+    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error or skipped."
     value: ${{ steps.answerable.outputs.result }}
   findings-count:
     description: Findings left after verification and dedupe (review), or unanswered findings (replies). Empty if the run ended first.
@@ -167,7 +199,7 @@ outputs:
     description: Unanswered findings (replies mode only).
     value: ${{ steps.answerable.outputs.unanswered-count }}
   omitted-files-count:
-    description: Files left out of the review. Empty until measured.
+    description: Changed files the review could not read, past the size limits or with no diff from GitHub (files the noise and path rules leave out do not count). Empty if no review ran.
     value: ${{ steps.answerable.outputs.omitted-files-count }}
   cost-usd:
     description: Estimated cost of the Claude sessions in US dollars. Empty if none reported one.
@@ -179,7 +211,7 @@ outputs:
     description: Path of the run record JSON.
     value: ${{ steps.answerable.outputs.run-record-path }}
   skipped-reason:
-    description: Why the review was skipped. Empty when it was not.
+    description: "Why the review was skipped: draft, base-branch, missing-label, label or author. Empty when it was not."
     value: ${{ steps.answerable.outputs.skipped-reason }}
 
 runs:
@@ -221,6 +253,14 @@ runs:
         INPUT_ALLOWED_LINK_DOMAINS: ${{ inputs.allowed-link-domains }}
         INPUT_SENSITIVE_PATHS: ${{ inputs.sensitive-paths }}
         INPUT_SENSITIVE_PATHS_POLICY: ${{ inputs.sensitive-paths-policy }}
+        INPUT_INCLUDE_PATHS: ${{ inputs.include-paths }}
+        INPUT_EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        INPUT_GITATTRIBUTES_FILTER: ${{ inputs.gitattributes-filter }}
+        INPUT_SKIP_DRAFTS: ${{ inputs.skip-drafts }}
+        INPUT_SKIP_AUTHORS: ${{ inputs.skip-authors }}
+        INPUT_SKIP_LABELS: ${{ inputs.skip-labels }}
+        INPUT_REQUIRE_LABELS: ${{ inputs.require-labels }}
+        INPUT_BASE_BRANCHES: ${{ inputs.base-branches }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_FALLBACK_MODEL: ${{ inputs.fallback-model }}
         INPUT_LIGHT_MODEL: ${{ inputs.light-model }}
@@ -276,10 +316,11 @@ runs:
             base_url="${INPUT_ANTHROPIC_BASE_URL:-${ANSWERABLE_ANTHROPIC_BASE_URL:-}}"
             case "$provider" in
               anthropic)
+                # answerable fails the run without a credential, after the
+                # skip rules, so a skipped pull request needs none.
                 if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] \
                   && { [ -z "$base_url" ] || [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; }; then
-                  echo "::error::mode 'review' needs anthropic-api-key or claude-code-oauth-token (or, with anthropic-base-url, ANTHROPIC_AUTH_TOKEN in the step's env)"
-                  exit 1
+                  args+=(--missing-anthropic-credential)
                 fi
                 ;;
               # answerable checks the provider's own variables before any session.
@@ -313,6 +354,14 @@ runs:
         [ -n "$INPUT_ALLOWED_LINK_DOMAINS" ] && args+=(--allowed-link-domains "$INPUT_ALLOWED_LINK_DOMAINS")
         [ -n "$INPUT_SENSITIVE_PATHS" ] && args+=(--sensitive-paths "$INPUT_SENSITIVE_PATHS")
         [ -n "$INPUT_SENSITIVE_PATHS_POLICY" ] && args+=(--sensitive-paths-policy "$INPUT_SENSITIVE_PATHS_POLICY")
+        [ -n "$INPUT_INCLUDE_PATHS" ] && args+=(--include-paths "$INPUT_INCLUDE_PATHS")
+        [ -n "$INPUT_EXCLUDE_PATHS" ] && args+=(--exclude-paths "$INPUT_EXCLUDE_PATHS")
+        [ -n "$INPUT_GITATTRIBUTES_FILTER" ] && args+=(--gitattributes-filter "$INPUT_GITATTRIBUTES_FILTER")
+        bool_arg skip-drafts "$INPUT_SKIP_DRAFTS"
+        [ -n "$INPUT_SKIP_AUTHORS" ] && args+=(--skip-authors "$INPUT_SKIP_AUTHORS")
+        [ -n "$INPUT_SKIP_LABELS" ] && args+=(--skip-labels "$INPUT_SKIP_LABELS")
+        [ -n "$INPUT_REQUIRE_LABELS" ] && args+=(--require-labels "$INPUT_REQUIRE_LABELS")
+        [ -n "$INPUT_BASE_BRANCHES" ] && args+=(--base-branches "$INPUT_BASE_BRANCHES")
         [ -n "$INPUT_MODEL" ] && args+=(--model "$INPUT_MODEL")
         [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model "$INPUT_FALLBACK_MODEL")
         [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model "$INPUT_LIGHT_MODEL")

@@ -80,7 +80,8 @@ from answerable.config import (
 )
 from answerable.credentials import find_exposed_credentials
 from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
-from answerable.github import GitHubClient, GitHubError
+from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
+from answerable.github import CommitRecord, GitHubClient, GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.output import OutputPolicy
 from answerable.pinning import is_commit_sha
@@ -98,8 +99,10 @@ from answerable.review import (
     _extract_thread_title,
 )
 from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
+from answerable.scope import REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
+from answerable.skip import decide_skip, skip_rules_set
 from answerable.trust import Tampering
 
 # What the reply-coverage gate says about an overflow finding it still counts
@@ -293,6 +296,11 @@ def _config_host(repo: str, timeout: int, host: str | None = None) -> GitHubClie
     return GitHubClient(repo, timeout=timeout, host=host)
 
 
+def _pr_host(repo: str, timeout: int, host: str | None = None) -> GitHubClient:
+    """The client that reads the pull request for the skip rules."""
+    return GitHubClient(repo, timeout=timeout, host=host)
+
+
 def _session_root() -> Path:
     """The directory Claude sessions run in and may read: the working directory."""
     return Path.cwd()
@@ -329,6 +337,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "Write a JSON summary of the run (outcome, session and tool "
             "counts, cost; no code or finding text) to PATH"
         ),
+    )
+    # Set by the action when no Anthropic credential was given, so a skip
+    # rule can still pass the run; without a skip the run fails before any
+    # session (:func:`_check_session_setup`).
+    parser.add_argument(
+        "--missing-anthropic-credential", action="store_true", help=argparse.SUPPRESS,
     )
     settings_mod.add_arguments(parser)
     return parser
@@ -477,10 +491,18 @@ def main() -> None:
         report.job_summary = settings.get_bool("job_summary")
         report.provider = settings.get_str("provider")
         _log_ignored_files(log, report)
+        gitattributes: GitAttributes | None = None
         if mode != "replies":
+            # A skip starts no session, so it is decided before the checks.
+            if _skip_review(args, settings, log, report):
+                return
             # Both before any Claude session; the replies audit starts none.
-            _check_session_setup(settings, log, report)
+            _check_session_setup(
+                settings, log, report,
+                missing_credential=getattr(args, "missing_anthropic_credential", False) is True,
+            )
             _check_credentials(settings, log, report)
+            gitattributes = _load_gitattributes(args, settings, log, report)
 
         reviewer = PRReviewer(
             github_repo=args.repo,
@@ -493,6 +515,7 @@ def main() -> None:
             resolve_fixed=settings.get_bool("resolve_fixed_threads"),
             settings=settings,
             checkout=_session_root(),
+            gitattributes=gitattributes,
         )
         report.stats = reviewer.stats
         _run(args, reviewer, log, report, settings)
@@ -540,8 +563,26 @@ def _forget_secrets(environ: MutableMapping[str, str] | None = None) -> None:
                 env.pop("INPUT_" + spec.input.upper().replace("-", "_"), None)
 
 
-def _check_session_setup(settings: Settings, log: logging.Logger, report: RunReport) -> None:
-    """End the run (exit 1) if the model or provider settings cannot start a session."""
+# The action's error when review mode has no Anthropic credential.
+_MISSING_CREDENTIAL = (
+    "mode 'review' needs anthropic-api-key or claude-code-oauth-token (or, with "
+    "anthropic-base-url, ANTHROPIC_AUTH_TOKEN in the step's env)"
+)
+
+
+def _check_session_setup(
+    settings: Settings, log: logging.Logger, report: RunReport, *,
+    missing_credential: bool = False,
+) -> None:
+    """End the run (exit 1) if the model or provider settings cannot start a session.
+
+    *missing_credential* is the action saying it was given no Anthropic
+    credential; it fails the run here, after the skip rules.
+    """
+    if missing_credential:
+        log.error("%s", _MISSING_CREDENTIAL)
+        report.annotate("error", "setup", _MISSING_CREDENTIAL)
+        _fail(report, "setup")
     problems = setup_problems(settings)
     if problems:
         message = "Claude sessions cannot start: " + "; ".join(problems) + "."
@@ -590,6 +631,128 @@ def _check_credentials(settings: Settings, log: logging.Logger, report: RunRepor
         note=f"The run stopped: credentials readable by the model in {shown}.",
     )
     _fail(report, "credentials_in_checkout")
+
+
+def _skip_review(
+    args: argparse.Namespace, settings: Settings, log: logging.Logger, report: RunReport,
+) -> bool:
+    """Whether a skip rule (:mod:`answerable.skip`) holds; if so, record it and end the run.
+
+    The pull request is read only when a rule is set.  A failed read means
+    no skip: the run goes on to review, and fails there if GitHub is down.
+    A skip exits 0 (a dry run included) with result ``skipped``.
+    """
+    if not skip_rules_set(settings):
+        return False
+    host = _pr_host(
+        args.repo, settings.get_int("gh_timeout"), settings.get_str("github_host") or None,
+    )
+    try:
+        meta = host.get_pr_meta(args.pr)
+    except Exception as exc:
+        log.warning("Could not read the pull request for the skip rules, so it is reviewed: %s",
+                    safe_log(str(exc)))
+        return False
+
+    def commits() -> list[CommitRecord] | None:
+        try:
+            return host.get_pr_commits(args.pr)
+        except Exception as exc:
+            log.warning("Could not read the pull request's commits for skip-authors, so it "
+                        "is reviewed: %s", safe_log(str(exc)))
+            return None
+
+    skip = decide_skip(settings, meta, commits)
+    if skip is None:
+        return False
+    log.warning("%s", skip.message)
+    report.skipped_reason = skip.reason
+    report.posted = 0
+    report.blocking = 0
+    report.annotate("warning", "skipped", skip.message)
+    _exit(report, decide_exit(ExitInputs(mode=_as_mode(report.mode), skipped=True)), always=True)
+    return True
+
+
+def _load_gitattributes(
+    args: argparse.Namespace, settings: Settings, log: logging.Logger, report: RunReport,
+) -> GitAttributes | None:
+    """The default branch's root ``.gitattributes``, for ``gitattributes_filter = "generated"``.
+
+    Read through the API at the commit the settings file was read at, or the
+    default branch's commit when no settings file was read from it.  A file
+    that is absent gives no rules; one that cannot be read gives no rules
+    and a warning, so every file is reviewed.
+    """
+    if settings.get_str("gitattributes_filter") != "generated":
+        return None
+    report.trusted_paths.append(".gitattributes")
+    host = _config_host(
+        args.repo, settings.get_int("gh_timeout"), settings.get_str("github_host") or None,
+    )
+    try:
+        sha = report.config.sha if report.config.source == "default-branch" else None
+        if not sha:
+            sha = host.get_default_branch_sha().sha
+        text = host.get_file_text(".gitattributes", sha, max_bytes=MAX_GITATTRIBUTES_BYTES)
+    except GitHubError as exc:
+        message = (
+            "Could not read .gitattributes from the default branch, so "
+            "gitattributes-filter leaves no file out. See the log."
+        )
+        log.warning("Could not read .gitattributes from the default branch: %s", safe_log(str(exc)))
+        report.annotate("warning", "gitattributes", message)
+        return None
+    if text is None:
+        log.info("No .gitattributes on the default branch; gitattributes-filter leaves no file out")
+        return None
+    return GitAttributes.parse(text)
+
+
+def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
+    """Record what the review did not read, and warn when it is not the whole diff.
+
+    Never fails the run.  One warning when ``include_paths`` left out more
+    than half of the changed files, another when files were left out or cut
+    short for size or for lack of a diff.
+    """
+    coverage = getattr(result, "coverage", None)
+    if not isinstance(coverage, Coverage):
+        return
+    reasons = coverage.by_reason()
+    report.not_reviewed = reasons
+    report.omitted_files = len(coverage.omitted) + coverage.unlisted
+    report.excluded_files = len(coverage.excluded)
+    report.truncated_files = len(coverage.truncated)
+    report.coverage_complete = coverage.complete
+    report.not_reviewed_items = [
+        (reason, path) for path, reason in [*coverage.omitted, *coverage.excluded]
+    ] + [("truncated", path) for path in coverage.truncated]
+    dropped = coverage.count("include-paths")
+    if dropped and dropped * 2 > coverage.files:
+        message = (
+            f"include-paths left out {dropped} of {coverage.files} changed files, so most "
+            "of this pull request was not reviewed. Check that include-paths names the "
+            "paths you mean."
+        )
+        log.warning("%s", message)
+        report.annotate("warning", "include-paths", message)
+    if coverage.complete:
+        return
+    limits = {"size", "max-files"}
+    parts = [
+        f"{REASON_TEXT[reason]}: {n}" for reason, n in reasons.items()
+        if reason in limits or reason in ("no-patch", "file-name", "api-limit")
+    ]
+    if coverage.truncated:
+        parts.append(f"reviewed in part: {len(coverage.truncated)}")
+    message = f"The review did not read every changed file in full ({', '.join(parts)})."
+    if coverage.truncated or limits & reasons.keys():
+        message += " Raise max-diff-chars or max-files, or set max-shards above 1, to review more."
+    if {"no-patch", "file-name", "api-limit"} & reasons.keys():
+        message += " GitHub gave no diff for some files, so they were not reviewed."
+    log.warning("%s", message)
+    report.annotate("warning", "coverage", message)
 
 
 def _note_incomplete(result: Any, log: logging.Logger, report: RunReport) -> None:
@@ -689,6 +852,7 @@ def _run(
         )
     _note_trusted_file_edits(result.diff, log, report)
     _note_sensitive_paths(result.diff, settings, log, report)
+    _note_coverage(result, log, report)
     _note_incomplete(result, log, report)
     _note_rewritten(reviewer, report)
 
@@ -704,6 +868,7 @@ def _run(
             fixed=result.fixed,
             head_sha=report.reviewed_sha,
             complete=getattr(result, "complete", False) is True,
+            coverage=getattr(result, "coverage", None),
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -856,6 +1021,32 @@ def _note_rewritten(reviewer: Any, report: RunReport) -> None:
         report.count("Model text rewritten for safety", count)
 
 
+# Files a dry run lists under each coverage line; the rest are counted.
+_COVERAGE_SHOWN = 50
+
+
+def _say_listing(items: list[tuple[str, str]]) -> None:
+    for reason, path in items[:_COVERAGE_SHOWN]:
+        _say(f"  [{reason}] {path}")
+    if len(items) > _COVERAGE_SHOWN:
+        _say(f"  and {len(items) - _COVERAGE_SHOWN} more")
+
+
+def _say_coverage(coverage: object) -> None:
+    """Print the files a dry run's review did not read, by reason."""
+    if not isinstance(coverage, Coverage):
+        return
+    if coverage.not_reviewed:
+        counts = ", ".join(
+            f"{REASON_TEXT.get(reason, reason)}: {n}" for reason, n in coverage.by_reason().items()
+        )
+        _say(f"Not reviewed: {coverage.not_reviewed} file(s) ({counts})")
+        _say_listing([(reason, path) for path, reason in [*coverage.omitted, *coverage.excluded]])
+    if coverage.truncated:
+        _say(f"Reviewed in part: {len(coverage.truncated)} file(s)")
+        _say_listing([("truncated", path) for path in coverage.truncated])
+
+
 def _finish_dry_run(
     args: argparse.Namespace,
     reviewer: PRReviewer,
@@ -890,6 +1081,7 @@ def _finish_dry_run(
     has_findings = bool(actioned)
 
     _say(f"Summary: {result.summary}")
+    _say_coverage(getattr(result, "coverage", None))
     _say(f"Findings: {len(result.findings)}")
     for f in result.findings:
         _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}")

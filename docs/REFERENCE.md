@@ -22,7 +22,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 
 | Variable | Needed for |
 |---|---|
-| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`). With `anthropic_base_url`, `ANTHROPIC_AUTH_TOKEN` also works. With another `provider`, that provider's credentials instead: see [Providers and gateways](#providers-and-gateways) |
+| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`, or for a [skipped review](#skipping-a-review) in the action). With `anthropic_base_url`, `ANTHROPIC_AUTH_TOKEN` also works. With another `provider`, that provider's credentials instead: see [Providers and gateways](#providers-and-gateways) |
 | `GH_TOKEN` / `GITHUB_TOKEN` (or a `gh auth login` session) | reading the PR, posting reviews, opening escalation issues. On a [GitHub Enterprise Server](#github-enterprise-server), `GH_ENTERPRISE_TOKEN` |
 
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
@@ -246,6 +246,8 @@ answerable --repo owner/repo --pr 42 --no-verify-findings        # post findings
 answerable --repo owner/repo --pr 42 --no-dedupe-findings        # don't drop findings already raised on the PR
 answerable --repo owner/repo --pr 42 --no-resolve-fixed-threads  # don't resolve threads whose defect is fixed
 answerable --repo owner/repo --pr 42 --config-source default-branch  # read answerable.toml from the default branch
+answerable --repo owner/repo --pr 42 --exclude-paths "docs/**"   # leave docs out of the review
+answerable --repo owner/repo --pr 42 --skip-drafts               # don't review draft pull requests
 ```
 
 | Option | Default | Meaning |
@@ -281,6 +283,14 @@ answerable --repo owner/repo --pr 42 --config-source default-branch  # read answ
 | `--allowed-link-domains HOSTS` | none | More hosts that links in posted model text may point to, comma or newline separated. See [Output safety](#output-safety) |
 | `--sensitive-paths GLOBS` | none | Path globs added to the built-in [sensitive paths](#sensitive-paths), comma or newline separated |
 | `--sensitive-paths-policy` | `flag` | `flag` warns once and lists the sensitive files a pull request changes; `off` does not |
+| `--include-paths GLOBS` | none (every file) | Review only the files matching one of these path globs. See [Diff scope](#diff-scope) |
+| `--exclude-paths GLOBS` | none | Leave the files matching these path globs out of the review |
+| `--gitattributes-filter` | `off` | `generated` leaves out the files the default branch's `.gitattributes` marks `linguist-generated` |
+| `--skip-drafts`, `--no-skip-drafts` | off | Skip the review of a draft pull request. See [Skipping a review](#skipping-a-review) |
+| `--skip-authors LOGINS` | none | Skip the review when the author and every commit's author and committer are listed, and every commit is verified |
+| `--skip-labels LABELS` | none | Skip the review when the pull request has one of these labels |
+| `--require-labels LABELS` | none | Skip the review unless the pull request has one of these labels |
+| `--base-branches GLOBS` | none (any branch) | Skip the review unless the base branch matches one of these globs |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
@@ -424,8 +434,9 @@ open thread is a candidate.
 ## Diff sharding
 
 By default a diff larger than `--max-diff-chars` (or with more than
-`--max-files` files) is truncated: lockfiles and generated files are dropped,
-then the largest files, until it fits — so the biggest changes go unreviewed.
+`--max-files` files) is truncated: after the [diff scope](#diff-scope) rules
+leave their files out, the largest files are dropped until it fits — so the
+biggest changes go unreviewed.
 With `--max-shards N` (N > 1), the diff is instead packed, in its original
 file order, into at most N parts, each within `--max-diff-chars` and
 `--max-files`:
@@ -448,6 +459,95 @@ file order, into at most N parts, each within `--max-diff-chars` and
 
 A diff that fits in one part is reviewed exactly as without sharding, with a
 single session, so the option costs nothing on small PRs.
+
+## Diff scope
+
+Every changed file is reviewed except those these rules leave out, checked in this order. A file's paths are its
+new path and, for a rename or copy, its old one.
+
+1. `include_paths`: when set, a file none of whose paths match one of these globs is left out.
+2. `exclude_paths`: a file all of whose paths match one of these globs is left out.
+3. `gitattributes_filter = "generated"`: a file the default branch's root `.gitattributes` marks
+   `linguist-generated` is left out (see below).
+4. Noise, which is always on:
+   - a lockfile: a file named exactly `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`,
+     `bun.lock`, `bun.lockb`, `deno.lock`, `poetry.lock`, `Pipfile.lock`, `pdm.lock`, `uv.lock`, `Cargo.lock`,
+     `Gemfile.lock`, `composer.lock`, `go.sum`, `flake.lock`, `Podfile.lock`, `packages.lock.json`, `mix.lock` or
+     `pubspec.lock`, in any directory;
+   - a generated file: a generated-code name (`.generated.` in the name, `*.pb.go`, `*_pb2.py`, `*_pb2_grpc.py`,
+     `*.pb.cc`, `*.pb.h`, `*_pb.js`, `*.g.dart`, `*.freezed.dart`, `*.designer.cs`, `*.g.cs`, `*_generated.go`,
+     `*.gen.go`, `zz_generated.*` and a few more) whose diff adds a "generated … do not edit" (or "do not modify")
+     line in the file's first 10 lines;
+   - a minified file: `*.min.js`, `*.min.css` or `*.map` whose added lines average more than 300 characters.
+
+   A name alone never leaves a file out: `api.generated.ts` without the header, or a `*.min.js` with short lines,
+   is reviewed. For a rename, every path must have the name. Up to 0.2.0 any file ending in `.lock`, `.min.js`,
+   `.min.css` or holding `.generated.` was left out by its name alone. A pull request writes its own files, so it
+   can make a new file look generated; every file left out is named in the review and the job summary.
+
+The globs work as in [`sensitive_paths`](#sensitive-paths). They come only from flags, the environment and the
+default branch's settings file, never from the pull request. When `include_paths` leaves out more than half of the
+changed files, the run warns once.
+
+`gitattributes_filter = "generated"` reads `.gitattributes` from the repository root on the default branch, through
+the API, at the commit the settings file was read at. A pull request's edits to it apply after merge. Only the
+`linguist-generated` attribute is read, with git's rules: a pattern without `/` matches a file name in any
+directory, one with `/` matches from the root, a pattern ending in `/` matches no file, and the last line that
+matches wins. `linguist-generated` and `linguist-generated=true` (any value but `false`) set it;
+`-linguist-generated`, `linguist-generated=false` and `!linguist-generated` clear it. Macros and `.gitattributes`
+files in subdirectories are not read. A file that can't be read leaves no file out, with a warning.
+
+### What the review covered
+
+The run tracks every file the review didn't read in full:
+
+- *left out*: by the rules above. These don't make the review incomplete.
+- *not reviewed*: past `max_files` or the size limits, or with no diff from GitHub (see below).
+- *reviewed in part*: cut short at the size limits, marked `[truncated]` where its text stops.
+
+A posted review ends with a line such as `**Not reviewed:** 3 files (lockfiles: 1, over the size limits: 2): …`,
+naming up to 10 files, and a `**Reviewed in part:**` line when files were cut short. The job summary lists the files
+and the reason for each. When files were not reviewed or reviewed in part, the run warns once; this never fails the
+run. When the rules leave out every changed file, no session starts and the summary says so.
+
+GitHub refuses the diff of a pull request over 300 files or 20,000 lines (HTTP 406). The run then builds the diff
+from the list of changed files GitHub gives (`pulls/{n}/files`, up to 3,000 files). A file that list gives no patch
+for, one whose name can't be written into a diff, and the files past the list's end are *not reviewed*; the run
+does not fail for them.
+
+## Skipping a review
+
+These rules skip review mode for a pull request. Each is off by default and comes only from flags, the environment
+and the default branch's settings file. A skipped run starts no Claude session, needs no Claude credential, posts
+nothing and exits `0` with result `skipped`; `skipped-reason` names the rule. The `replies` mode is never skipped.
+They are checked in this order:
+
+| Setting | Skips when | `skipped-reason` | `pull_request` types the workflow needs |
+|---|---|---|---|
+| `skip_drafts` | the pull request is a draft | `draft` | `ready_for_review` |
+| `base_branches` | its base branch matches none of these globs (`*` stays within a `/` part, `**` crosses parts, case counts) | `base-branch` | `edited` |
+| `require_labels` | it has none of these labels (case is ignored) | `missing-label` | `labeled`, `unlabeled` |
+| `skip_labels` | it has one of these labels (case is ignored) | `label` | `labeled`, `unlabeled` |
+| `skip_authors` | its author and every commit's author and committer, as GitHub links them to accounts, are all listed, and every commit's signature is verified | `author` | none |
+
+A skip leaves a passing check on the head commit, and it lasts until the workflow runs again, so the workflow must
+run when the condition ends. A skip warns once and names the types its rule needs. With all of them:
+
+```yaml
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+```
+
+`skip_authors` takes logins such as `dependabot[bot]` or `octocat`, in any case. A commit counts only when GitHub
+links both its author and its committer to listed accounts and verifies its signature, so a commit by anyone else,
+or one GitHub links to no account, means the next run reviews the pull request. Commits GitHub makes for an app,
+such as Dependabot's, name `web-flow` as committer: list it too (`dependabot[bot], web-flow`). Anyone who can push
+to the pull request's branch can add commits through the API that GitHub signs, so list only accounts whose
+branches only they and your maintainers can push to. A pull request with 250 commits or more, or whose commits
+can't be read, is reviewed.
+
+When a rule is set, the run reads the pull request before anything else. If it can't, the run reviews it.
 
 ## Output safety
 
@@ -635,7 +735,7 @@ never fails on it.
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing new was posted: no findings, an empty diff, or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
+| Review (default) | Nothing new was posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code | At least one finding (any severity) was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)) |
 | `--dry-run` | No finding would be posted or flagged as persisting after the same issue/thread filtering a real run applies | At least one finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--mode replies` | Every reviewer finding has been answered | At least one unanswered finding; **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 
@@ -643,16 +743,17 @@ In every mode, a settings file that can't be read from the default branch also e
 [Configuration](#configuration)).
 
 In review mode and dry runs, these also exit `1` before any session starts: model or provider settings that cannot
-work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), and credentials
-readable in the working directory (see [Claude sessions](#claude-sessions)). So does a review session, or a part of a
+work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), no Anthropic
+credential given to the action, and credentials readable in the working directory (see
+[Claude sessions](#claude-sessions)). A [skip rule](#skipping-a-review) that holds is checked first and exits `0`. So does a review session, or a part of a
 split review, that reaches a [session cap](#models-effort-and-caps).
 
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 
 A diff that can't be fetched fails the run; only a diff that was fetched and is
-empty passes as "No changes to review". That includes a PR whose diff GitHub
-refuses to serve because it is too large, which earlier versions passed
-unreviewed.
+empty passes as "No changes to review". A PR whose diff GitHub refuses to serve
+because it is too large is reviewed from its list of changed files instead
+([What the review covered](#what-the-review-covered)).
 
 A finding counts as **answered** when:
 
@@ -764,15 +865,20 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode) or `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, or a provider variable), `credentials_in_checkout`, `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) or `skipped` ([Skipping a review](#skipping-a-review)) |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
 | `posted` | Findings newly posted or reopened; `0` in a dry run and in `replies` mode; `null` if the run failed first |
 | `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered; `null` if the run failed first |
 | `unanswered` | Unanswered findings in `replies` mode; `null` in the other modes |
-| `omitted_files`, `skipped_reason` | Not measured yet; always `null` |
+| `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, or with no diff from GitHub. `null` if no review ran |
+| `excluded_files` | Changed files the [diff scope](#diff-scope) rules left out; `null` if no review ran |
+| `truncated_files` | Files reviewed in part; `null` if no review ran |
+| `not_reviewed` | Files not reviewed, counted by reason: `lockfile`, `generated`, `minified`, `include-paths`, `exclude-paths`, `gitattributes`, `size`, `max-files`, `no-patch`, `file-name`, `api-limit` |
+| `coverage_complete` | `true` when the review read every file it didn't leave out, in full; `null` if no review ran |
+| `skipped_reason` | Why the review was [skipped](#skipping-a-review): `draft`, `base-branch`, `missing-label`, `label` or `author`; `null` when it wasn't |
 | `config_source` | Where the settings file came from: `default-branch`, `local`, or `none` (no file, or it did not parse) |
 | `duration_seconds` | Wall-clock time |
 | `estimated_cost_usd` | Sum of the costs the SDK reported; `null` if none did |
@@ -803,7 +909,8 @@ wasn't measured is empty.
 | `cost-usd` | Estimated cost of the Claude sessions in US dollars, with four decimals |
 | `run-record-path` | Path of the run record |
 | `reviewed-sha` | The head commit the review read and posted against ([The reviewed commit](#the-reviewed-commit)). Empty in `replies` mode, or if the run ended first |
-| `omitted-files-count`, `skipped-reason` | Not measured yet; always empty |
+| `omitted-files-count` | The run record's `omitted_files` |
+| `skipped-reason` | The run record's `skipped_reason` |
 
 The step fails when the check fails, so read the outputs in a step with `if: always()`. Pass them through `env`
 rather than writing `${{ }}` inside `run`:
@@ -824,7 +931,8 @@ rather than writing `${{ }}` inside `run`:
 
 When `$GITHUB_STEP_SUMMARY` is set, as it is in GitHub Actions, each run adds a short Markdown summary to the job's
 summary page. It shows the result, a table of counts, the findings posted (or that would be, in a dry run) or left
-unanswered, notes for the warnings and errors the run annotated, and where the settings file came from. Text from the
+unanswered, the files the review did not read in full and why, notes for the warnings and errors the run annotated,
+and where the settings file came from. Text from the
 pull request or the model, such as a finding's title or file, appears only as inline code, so it can't add links or
 formatting. Each list stops at 50 items, and the summary is shortened to fit GitHub's size limit.
 
@@ -869,6 +977,14 @@ Each setting takes its value from the first of these that has one:
 | `allowed_link_domains` | list of hosts | empty (the GitHub host only) | `--allowed-link-domains` | `allowed-link-domains` |
 | `sensitive_paths` | list of globs | empty (the built-in list only) | `--sensitive-paths` | `sensitive-paths` |
 | `sensitive_paths_policy` | `flag` or `off` | `flag` | `--sensitive-paths-policy` | `sensitive-paths-policy` |
+| `include_paths` | list of globs | empty (every file) | `--include-paths` | `include-paths` |
+| `exclude_paths` | list of globs | empty (none) | `--exclude-paths` | `exclude-paths` |
+| `gitattributes_filter` | `off` or `generated` | `off` | `--gitattributes-filter` | `gitattributes-filter` |
+| `skip_drafts` | boolean | `false` | `--skip-drafts` | `skip-drafts` |
+| `skip_authors` | list of logins | empty (none) | `--skip-authors` | `skip-authors` |
+| `skip_labels` | list of labels | empty (none) | `--skip-labels` | `skip-labels` |
+| `require_labels` | list of labels | empty (none) | `--require-labels` | `require-labels` |
+| `base_branches` | list of globs | empty (any branch) | `--base-branches` | `base-branches` |
 
 `config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key` and
 `allow_credentials_in_checkout` are read only from flags and the environment, never from a settings file.
@@ -896,6 +1012,14 @@ job_summary = true                # false = write no job summary
 allowed_link_domains = []         # more hosts links in posted text may point to
 sensitive_paths = []              # globs added to the built-in sensitive paths
 sensitive_paths_policy = "flag"   # "off" = no warning for sensitive files
+include_paths = []                # review only files matching these globs
+exclude_paths = []                # leave files matching these globs out
+gitattributes_filter = "off"      # "generated" = leave out linguist-generated files
+skip_drafts = false               # true = skip draft pull requests
+skip_authors = []                 # such as ["dependabot[bot]", "web-flow"]
+skip_labels = []
+require_labels = []
+base_branches = []                # such as ["main", "release/**"]
 model = ""                        # empty = the built-in model
 effort = "high"
 max_turns = 0                     # 0 = no limit
@@ -951,7 +1075,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `github-token` | `github.token` | Token used by `gh` |
 | `repo` | current repository | `owner/repo` |
 | `pr-number` | triggering PR | Pull request number |
-| `mode` | `review` | `review` or `replies` (`--mode replies`; needs no Claude credential) |
+| `mode` | `review` | `review` or `replies` (`--mode replies`; needs no Claude credential). Without a Claude credential, `review` fails before any session unless a [skip rule](#skipping-a-review) holds |
 | `dry-run` | empty (`false`) | `true` prints findings instead of posting |
 | `verify-findings` | empty | `false` skips the [adversarial verification](#adversarial-verification) pass |
 | `dedupe-findings` | empty | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
@@ -968,6 +1092,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited or deleted Answerable's comments. See [Tampering](#tampering) |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
+| `include-paths`, `exclude-paths`, `gitattributes-filter` | empty | See [Diff scope](#diff-scope) |
+| `skip-drafts`, `skip-authors`, `skip-labels`, `require-labels`, `base-branches` | empty | See [Skipping a review](#skipping-a-review). The workflow's `pull_request` types must include the events each one needs |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
 | `python-version` | `3.14` | Python used to run the reviewer |
 

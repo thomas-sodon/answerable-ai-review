@@ -98,11 +98,25 @@ def test_max_files_per_shard() -> None:
 
 
 def test_noise_files_skipped() -> None:
+    # A minified name is noise only with long added lines (up to 0.2.0 the name sufficed).
     real = _file("app.py")
-    diff = _file("package-lock.json") + real + _file("x.min.js")
+    minified = _file("x.min.js", tag="x" * 400)
+    diff = _file("package-lock.json") + real + minified
     plan = plan_shards(diff, max_diff_chars=len(real), max_files=50, max_shards=3)
     assert plan.shards == (real,)
     assert plan.omitted == 0
+
+
+def test_noise_files_kept_when_asked() -> None:
+    real, lock = _file("app.py"), _file("yarn.lock")
+    plan = plan_shards(lock + real, max_diff_chars=10_000, max_files=50, max_shards=3, skip_noise=False)
+    assert plan.shards == (lock + real,)
+
+
+def test_short_minified_name_is_reviewed() -> None:
+    real, short = _file("app.py"), _file("x.min.js")
+    plan = plan_shards(real + short, max_diff_chars=10_000, max_files=50, max_shards=3)
+    assert plan.shards == (real + short,)
 
 
 def test_omitted_files_noted_on_last_shard() -> None:

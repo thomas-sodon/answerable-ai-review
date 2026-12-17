@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from answerable.identity import Actor, normalize_actor
+
 SettingType = Literal["int", "bool", "float", "str", "enum", "list"]
 
 ENV_PREFIX = "ANSWERABLE_"
@@ -99,6 +101,37 @@ def validate_globs(values: list[str]) -> str | None:
             return "has a glob with a backslash; use forward slashes"
         if not value.strip("/"):
             return "has an empty glob"
+    return None
+
+
+def login_actor(login: str) -> Actor | None:
+    """The account a ``skip_authors`` entry names: a bot's ends in ``[bot]``
+    (``app/<slug>`` also works), anything else is a person's."""
+    text = login.strip().lower()
+    return normalize_actor(text, text.endswith("[bot]") or text.startswith("app/"))
+
+
+def validate_logins(values: list[str]) -> str | None:
+    """Return why *values* is not a list of GitHub logins, or ``None``."""
+    for value in values:
+        if login_actor(value) is None:
+            return "has an entry that is not a login such as dependabot[bot] or octocat"
+    return None
+
+
+def validate_labels(values: list[str]) -> str | None:
+    """Return why *values* is not a list of label names, or ``None``."""
+    for value in values:
+        if len(value) > 100 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            return "has a label longer than 100 characters or with a control character"
+    return None
+
+
+def validate_branch_globs(values: list[str]) -> str | None:
+    """Return why *values* is not a list of branch-name globs, or ``None``."""
+    for value in values:
+        if len(value) > 255 or any(ord(ch) <= 32 or ord(ch) == 127 for ch in value) or "\\" in value:
+            return "has a branch glob with a space, a control character or a backslash"
     return None
 
 
@@ -271,6 +304,63 @@ SPECS: tuple[SettingSpec, ...] = (
         help=(
             "'flag' lists the sensitive files a pull request changes in the job "
             "summary and warns once; 'off' does not"
+        ),
+    ),
+    # -- Diff scope -------------------------------------------------------------
+    SettingSpec(
+        "include_paths", "list", [], input="include-paths", validate=validate_globs,
+        metavar="GLOBS",
+        help=(
+            "Review only the files matching one of these path globs (empty = every "
+            "file) (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "exclude_paths", "list", [], input="exclude-paths", validate=validate_globs,
+        metavar="GLOBS",
+        help="Leave the files matching these path globs out of the review (comma or newline separated)",
+    ),
+    SettingSpec(
+        "gitattributes_filter", "enum", "off", input="gitattributes-filter",
+        choices=("off", "generated"),
+        help=(
+            "'generated' leaves out the files the default branch's root .gitattributes "
+            "marks linguist-generated; 'off' does not"
+        ),
+    ),
+    # -- Skip rules (review mode only) ---------------------------------------
+    SettingSpec(
+        "skip_drafts", "bool", False, input="skip-drafts",
+        help="Skip the review of a draft pull request (exit 0, result skipped)",
+    ),
+    SettingSpec(
+        "skip_authors", "list", [], input="skip-authors", validate=validate_logins,
+        metavar="LOGINS",
+        help=(
+            "Skip the review when the pull request's author and every commit's author "
+            "and committer are among these logins, such as dependabot[bot], and every "
+            "commit is verified (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "skip_labels", "list", [], input="skip-labels", validate=validate_labels,
+        metavar="LABELS",
+        help="Skip the review when the pull request has one of these labels (comma or newline separated)",
+    ),
+    SettingSpec(
+        "require_labels", "list", [], input="require-labels", validate=validate_labels,
+        metavar="LABELS",
+        help=(
+            "Skip the review unless the pull request has one of these labels "
+            "(empty = no label needed) (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "base_branches", "list", [], input="base-branches", validate=validate_branch_globs,
+        metavar="GLOBS",
+        help=(
+            "Skip the review unless the pull request's base branch matches one of these "
+            "globs (empty = any branch) (comma or newline separated)"
         ),
     ),
     # -- Claude sessions --------------------------------------------------------

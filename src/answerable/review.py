@@ -25,6 +25,8 @@ from answerable.bodies import (
     utf8_len,
 )
 from answerable.caps import RunBudget, SessionCapError
+from answerable.diffsource import DiffReader
+from answerable.gitattributes import GitAttributes
 from answerable.github import CommentRecord, GitHubClient, GitHubError, IssueRecord, ReviewRecord
 from answerable.identity import (
     UNKNOWN_AUTHORSHIP,
@@ -59,6 +61,7 @@ from answerable.prompt import (
 )
 from answerable.provider import github_host
 from answerable.sanitize import after_label, code_span, is_postable, markdown_path
+from answerable.scope import Coverage, DiffScope, coverage_note
 from answerable.sdk import (
     DisallowedToolError,
     RunStats,
@@ -69,11 +72,9 @@ from answerable.settings import Settings
 from answerable.shard import (
     _TRUNCATED_MARKER,
     ShardPlan,
-    is_noise_chunk,
-    omitted_note,
     plan_shards,
     shard_header,
-    split_file_chunks,
+    truncate_diff,
 )
 from answerable.tracking import IssueTracker, issue_records, links_issue
 from answerable.trust import (
@@ -805,6 +806,14 @@ def _shown_path(path: str) -> str:
     return markdown_path(path)
 
 
+def _coverage_note(coverage: object) -> str:
+    """The review body's "Not reviewed" note for *coverage*, or ``""`` (also
+    for anything not a :class:`~answerable.scope.Coverage`)."""
+    if not isinstance(coverage, Coverage):
+        return ""
+    return coverage_note(coverage, _shown_path)
+
+
 def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any]:
     """*payload* pinned to *head_sha* (``commit_id``) when it is a commit ID."""
     if is_commit_sha(head_sha):
@@ -949,8 +958,11 @@ class ReviewResult:
     # or "unchecked" when the reviewer was given no checkout to check.
     checkout: str = "unchecked"
     # Whether the review read the whole diff: no file left out or cut short
-    # for size (files skipped as noise do not count).
+    # for size, or for lack of text (files the repository's rules leave out,
+    # and noise, do not count).
     whole_diff: bool = False
+    # What the review read of the diff, file by file (:mod:`answerable.scope`).
+    coverage: Coverage = field(default_factory=Coverage)
 
     @property
     def complete(self) -> bool:
@@ -1136,6 +1148,7 @@ class PRReviewer:
         resolve_fixed: bool | None = None,
         settings: Settings | None = None,
         checkout: Path | None = None,
+        gitattributes: GitAttributes | None = None,
     ) -> None:
         """Set up a reviewer for *github_repo*.
 
@@ -1144,6 +1157,8 @@ class PRReviewer:
         each setting has its built-in default.  *checkout* is the directory
         the sessions read files from; when given, the fix check runs only if
         it holds the pull request's head (:func:`answerable.pinning.checkout_state`).
+        *gitattributes* is the default branch's root ``.gitattributes``, which
+        ``gitattributes_filter = "generated"`` reads (:class:`~answerable.scope.DiffScope`).
         """
         overrides = {
             name: value for name, value in (
@@ -1175,6 +1190,8 @@ class PRReviewer:
             host=self.settings.get_str("github_host") or None,
         )
         self._checkout = checkout
+        self.gitattributes = gitattributes
+        self.scope = DiffScope.from_settings(self.settings, gitattributes)
         self.output_policy = OutputPolicy.from_settings(self.settings)
         self._trust: dict[int, TrustContext] = {}
         self._said_unsigned = False
@@ -1658,41 +1675,13 @@ class PRReviewer:
     def _truncate_diff(self, diff: str) -> str:
         """Truncate a diff to stay within token budget.
 
-        Splits on ``diff --git`` boundaries, removes known noisy files,
-        and drops the largest chunks until under *max_diff_chars*.
+        Splits on ``diff --git`` boundaries, removes noise files, and drops
+        the largest chunks until under *max_diff_chars*
+        (:func:`~answerable.shard.truncate_diff`).
         """
-        if not diff:
-            return diff
-
-        # A budget of zero or less means no diff content should be returned.
-        if self._max_diff_chars <= 0:
-            return omitted_note(len(split_file_chunks(diff)))
-
-        # Split into per-file chunks (keep the header with each chunk) and
-        # filter out noisy files.
-        filtered = [p for p in split_file_chunks(diff) if not is_noise_chunk(p)]
-
-        # Limit file count
-        omitted = 0
-        if len(filtered) > self._max_files:
-            omitted = len(filtered) - self._max_files
-            filtered = filtered[: self._max_files]
-
-        # Shrink by removing largest chunks until under limit
-        while sum(len(p) for p in filtered) > self._max_diff_chars and len(filtered) > 1:
-            # Remove the largest chunk
-            largest_idx = max(range(len(filtered)), key=lambda i: len(filtered[i]))
-            filtered.pop(largest_idx)
-            omitted += 1
-
-        # If a single remaining file still exceeds the budget, hard-truncate it.
-        if len(filtered) == 1 and len(filtered[0]) > self._max_diff_chars:
-            filtered[0] = filtered[0][:self._max_diff_chars] + "\n[truncated]\n"
-
-        result = "".join(filtered)
-        if omitted:
-            result += omitted_note(omitted)
-        return result
+        return truncate_diff(
+            diff, max_diff_chars=self._max_diff_chars, max_files=self._max_files,
+        ).text
 
     @staticmethod
     def _parse_diff_lines(diff: str) -> dict[str, set[int]]:
@@ -1813,13 +1802,24 @@ class PRReviewer:
         The diff is pinned to the head commit it was read at
         (:func:`~answerable.pinning.fetch_pinned_diff`), recorded as
         ``result.head_sha``.  The fix check is skipped when the checkout the
-        sessions read is not that commit (``result.checkout``).
+        sessions read is not that commit (``result.checkout``).  When GitHub
+        refuses the diff as too large, it is built from the list of changed
+        files (:class:`~answerable.diffsource.DiffReader`); ``result.coverage``
+        records the files that left out, and those the scope rules left out.
         """
-        diff, head_sha = fetch_pinned_diff(self._host, pr_number)
+        reader = DiffReader(self._host)
+        diff, head_sha = fetch_pinned_diff(self._host, pr_number, read=reader.read)
         checkout = self._check_checkout(head_sha)
         fix_check = self._resolve_fixed and checkout in _FIX_CHECK_CHECKOUTS
         if diff.strip():
-            result = await self._review_diff(pr_number, diff, fix_check=fix_check)
+            result = await self._review_diff(
+                pr_number, diff, fix_check=fix_check, listed=reader.listed,
+            )
+        elif reader.listed.not_reviewed:
+            result = ReviewResult(
+                summary="Nothing to review: GitHub gave no diff text for any changed file.",
+                coverage=reader.listed, whole_diff=reader.listed.complete,
+            )
         else:
             result = ReviewResult(summary="No changes to review.", whole_diff=True)
         result.head_sha = head_sha
@@ -1839,22 +1839,44 @@ class PRReviewer:
             )
         return state
 
-    async def _review_diff(self, pr_number: int, diff: str, *, fix_check: bool) -> ReviewResult:
-        """Review a non-empty *diff*; see :meth:`review`."""
+    async def _review_diff(
+        self, pr_number: int, diff: str, *, fix_check: bool, listed: Coverage | None = None,
+    ) -> ReviewResult:
+        """Review a non-empty *diff*; see :meth:`review`.
+
+        The files :attr:`scope` leaves out are dropped first; when that
+        leaves nothing, no session starts.  *listed* is what reading the
+        diff left out (:attr:`~answerable.diffsource.DiffReader.listed`).
+        """
+        scoped, coverage = self.scope.apply(diff)
+        if listed is not None:
+            coverage.merge(listed)
+        if not scoped.strip():
+            return ReviewResult(
+                summary="Nothing to review: every changed file was left out of the review.",
+                diff=diff, coverage=coverage, whole_diff=coverage.complete,
+            )
         info = self.get_pr_info(pr_number)
         if self._max_shards > 1:
             plan = plan_shards(
-                diff,
+                scoped,
                 max_diff_chars=self._max_diff_chars,
                 max_files=self._max_files,
                 max_shards=self._max_shards,
+                skip_noise=False,
             )
             if len(plan.shards) > 1:
+                coverage.add_plan(plan)
                 return await self._review_sharded(
-                    pr_number, diff, info, plan, fix_check=fix_check,
+                    pr_number, diff, info, plan, fix_check=fix_check, coverage=coverage,
                 )
 
-        truncated_diff = self._truncate_diff(diff)
+        truncation = truncate_diff(
+            scoped, max_diff_chars=self._max_diff_chars, max_files=self._max_files,
+            skip_noise=False,
+        )
+        coverage.add_truncation(truncation)
+        truncated_diff = truncation.text
 
         prompt = CODE_REVIEW_PROMPT.format(
             pr_title=info["title"],
@@ -1862,7 +1884,10 @@ class PRReviewer:
             diff=truncated_diff,
         )
 
-        result = ReviewResult(diff=diff, whole_diff=_covers_whole_diff([truncated_diff]))
+        result = ReviewResult(
+            diff=diff, coverage=coverage,
+            whole_diff=coverage.complete and _covers_whole_diff([truncated_diff]),
+        )
         data = await self._ask(prompt, "findings", result)
         result.findings, result.summary = self._parse_review_data(data, policy=self.output_policy)
         if self._verify_findings and result.findings:
@@ -1927,6 +1952,7 @@ class PRReviewer:
         plan: ShardPlan,
         *,
         fix_check: bool | None = None,
+        coverage: Coverage | None = None,
     ) -> ReviewResult:
         """Review *diff* as the shards of *plan*, one concurrent query each.
 
@@ -1936,11 +1962,18 @@ class PRReviewer:
         whole review.  Findings keep
         shard order, then in-shard order.  Verification and the fix check run
         per shard against that shard's diff; dedupe runs once over all
-        findings.  ``result.diff`` is the full diff.
+        findings.  ``result.diff`` is the full diff.  *coverage* is what the
+        review leaves out, the plan's omissions included (default: those alone).
         """
         texts = [shard_header(plan, i) + text for i, text in enumerate(plan.shards)]
+        if coverage is None:
+            coverage = Coverage()
+            coverage.add_plan(plan)
         result = ReviewResult(
-            diff=diff, whole_diff=plan.omitted == 0 and _covers_whole_diff(list(plan.shards)),
+            diff=diff, coverage=coverage,
+            whole_diff=(
+                plan.omitted == 0 and coverage.complete and _covers_whole_diff(list(plan.shards))
+            ),
         )
         answers = await asyncio.gather(*(
             self._ask(
@@ -2998,8 +3031,12 @@ class PRReviewer:
         filtered: list[ReviewFinding] | None,
         *,
         max_bytes: int,
+        coverage: str = "",
     ) -> tuple[list[dict[str, Any]], ReviewBodyParts]:
-        """The inline comments, and the pieces of the review body."""
+        """The inline comments, and the pieces of the review body.
+
+        *coverage* is the Python-built "Not reviewed" note (:func:`_coverage_note`).
+        """
         policy = self.output_policy
         comments: list[dict[str, Any]] = []
         overflow: list[OverflowItem] = []
@@ -3031,6 +3068,7 @@ class PRReviewer:
             ),
             filtered=filtered_lines,
             footer=_REVIEW_FOOTER,
+            coverage=coverage,
         )
         return comments, parts
 
@@ -3044,15 +3082,17 @@ class PRReviewer:
         head_sha: str | None = None,
         max_bytes: int = MAX_BODY_BYTES,
         stamp: ReviewStamp | None = None,
+        coverage: str = "",
     ) -> tuple[dict[str, Any], ReviewBodyParts, FittedReview]:
         """The review payload, the body's pieces, and how they were fitted.
 
         ``fitted.continuations`` are the overflow lines the review body could
         not hold, for :meth:`_post_continuations`.  The body carries a review
-        marker from *stamp* (:func:`_stamped`), within *max_bytes*.
+        marker from *stamp* (:func:`_stamped`), within *max_bytes*, and the
+        *coverage* note.
         """
         comments, parts = self._review_parts(
-            findings, valid_lines, summary, filtered, max_bytes=max_bytes,
+            findings, valid_lines, summary, filtered, max_bytes=max_bytes, coverage=coverage,
         )
         fitted = fit_review_bodies(
             parts, self.output_policy.reclean, max_bytes=max_bytes - _MARKER_ROOM,
@@ -3115,18 +3155,20 @@ class PRReviewer:
         filtered: list[ReviewFinding],
         head_sha: str | None,
         stamp: ReviewStamp | None = None,
+        coverage: str = "",
     ) -> None:
         """Post the review, then any continuation reviews.
 
         A refusal as too long builds the review again at half the size and
         posts it once more; a second refusal raises.  Every body carries a
         review marker from *stamp*; a continuation's counts no inline comments.
+        The first body carries the *coverage* note.
         """
         stamp = stamp or ReviewStamp()
         limit = MAX_BODY_BYTES
         payload, parts, fitted = self._review_payloads(
             findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=limit,
-            stamp=stamp,
+            stamp=stamp, coverage=coverage,
         )
         try:
             self._send_review(pr_number, payload)
@@ -3140,7 +3182,7 @@ class PRReviewer:
             )
             payload, parts, fitted = self._review_payloads(
                 findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=limit,
-                stamp=stamp,
+                stamp=stamp, coverage=coverage,
             )
             self._send_review(pr_number, payload)
         for lines in fitted.continuations:
@@ -3356,6 +3398,7 @@ class PRReviewer:
         fixed: list[FixedThread] | None = None,
         head_sha: str | None = None,
         complete: bool | None = None,
+        coverage: Coverage | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -3384,7 +3427,8 @@ class PRReviewer:
 
         Every review body ends with a review marker (:meth:`_review_stamp`);
         *complete* (:attr:`ReviewResult.complete`) is recorded in it, and
-        ``None`` records ``complete=0``.
+        ``None`` records ``complete=0``.  *coverage* (:attr:`ReviewResult.coverage`)
+        adds a "Not reviewed" line naming the files the review did not read.
 
         Returns a :class:`PostReviewResult` describing what was posted,
         flagged as persisting on a resolved thread, filtered (tracked by
@@ -3484,6 +3528,7 @@ class PRReviewer:
                 pr_number, new_findings, valid_lines, summary, filtered,
                 head_sha if is_commit_sha(head_sha) else None,
                 self._review_stamp(pr_number, diff, head_sha, complete=complete is True),
+                coverage=_coverage_note(coverage),
             )
         except GitHubError as exc:
             logger.warning("Failed to post review: %s", exc)
@@ -3512,10 +3557,14 @@ class PRReviewer:
                 "marker-key is not set, so review markers are not signed and no "
                 "later run relies on them",
             )
+        extra = (
+            [("gitattributes", self.gitattributes.digest)]
+            if self.scope.generated is not None and self.gitattributes is not None else []
+        )
         return ReviewStamp(
             sha=head_sha if is_commit_sha(head_sha) and isinstance(head_sha, str) else "-",
             patch=diff_hash(diff) if isinstance(diff, str) and diff else "-",
-            cfg=config_digest(self.settings),
+            cfg=config_digest(self.settings, extra),
             complete=complete,
             repo=self._repo,
             pr=pr_number,

@@ -79,6 +79,8 @@ class TestDeclarations:
         "allow-credentials-in-checkout", "working-directory",
         "allowed-link-domains", "sensitive-paths", "sensitive-paths-policy",
         "marker-key", "tamper-check",
+        "include-paths", "exclude-paths", "gitattributes-filter",
+        "skip-drafts", "skip-authors", "skip-labels", "require-labels", "base-branches",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -124,11 +126,16 @@ class TestMapping:
         assert "--require-comment-replies" not in args
         assert args[-1] == f"{tmp_path}/answerable-run-replies.json"
 
-    def test_review_mode_needs_a_credential(self, tmp_path: Path) -> None:
-        code, args, out = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""})
-        assert code == 1
-        assert "mode 'review' needs anthropic-api-key or claude-code-oauth-token" in out
-        assert "--repo" not in args
+    def test_review_mode_without_a_credential_is_left_to_answerable(self, tmp_path: Path) -> None:
+        # answerable fails the run itself, after the skip rules (tests/test_cli_skip.py).
+        code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""})
+        assert code == 0
+        assert _flags(args) == [
+            "--missing-anthropic-credential", "--mode", "review", "--config-source", "default-branch",
+        ]
+        assert "--missing-anthropic-credential" not in _run(tmp_path)[1]
+        _, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, mode="replies")
+        assert "--missing-anthropic-credential" not in args
 
     def test_unknown_mode(self, tmp_path: Path) -> None:
         code, _, out = _run(tmp_path, mode="comment")
@@ -252,9 +259,9 @@ class TestModelAndProviderInputs:
         assert "--provider" not in args  # answerable reads the variable itself
 
     def test_anthropic_still_needs_a_credential(self, tmp_path: Path) -> None:
-        code, _, out = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, provider="anthropic")
-        assert code == 1
-        assert "needs anthropic-api-key or claude-code-oauth-token" in out
+        code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, provider="anthropic")
+        assert code == 0
+        assert "--missing-anthropic-credential" in args
 
     def test_unknown_provider(self, tmp_path: Path) -> None:
         code, args, out = _run(tmp_path, provider="openai")
@@ -271,10 +278,27 @@ class TestModelAndProviderInputs:
         assert code == 0
 
     def test_a_gateway_token_alone_is_not_enough(self, tmp_path: Path) -> None:
-        code, _, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "t"})
-        assert code == 1
-        code, _, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, anthropic_base_url="https://gw.example.com")
-        assert code == 1
+        _, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "t"})
+        assert "--missing-anthropic-credential" in args
+        _, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, anthropic_base_url="https://gw.example.com")
+        assert "--missing-anthropic-credential" in args
+
+    def test_scope_and_skip_inputs(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, include_paths="src/**", exclude_paths="docs/**,*.md",
+            gitattributes_filter="generated", skip_drafts="true", skip_authors="dependabot[bot], web-flow",
+            skip_labels="wip", require_labels="review", base_branches="main",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--include-paths", "src/**", "--exclude-paths", "docs/**,*.md",
+            "--gitattributes-filter", "generated", "--skip-drafts",
+            "--skip-authors", "dependabot[bot], web-flow", "--skip-labels", "wip",
+            "--require-labels", "review", "--base-branches", "main",
+        ]
+        assert "--no-skip-drafts" in _run(tmp_path, skip_drafts="false")[1]
+        code, _, out = _run(tmp_path, skip_drafts="yes")
+        assert code == 1 and "must be true, false or empty" in out
 
     def test_allow_credentials_in_checkout(self, tmp_path: Path) -> None:
         assert "--allow-credentials-in-checkout" in _run(tmp_path, allow_credentials_in_checkout="true")[1]

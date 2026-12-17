@@ -34,3 +34,15 @@ def test_result_names_are_the_documented_words() -> None:
         "passed", "failed-findings", "failed-unanswered", "failed-error", "failed-incomplete",
         "observe-would-fail", "error-allowed", "carried-forward", "skipped", "withheld",
     ]
+
+
+@pytest.mark.parametrize(("inputs", "expected"), [
+    (ExitInputs(mode="review", skipped=True), (0, Result.SKIPPED)),
+    (ExitInputs(mode="dry-run", skipped=True), (0, Result.SKIPPED)),
+    # A skip never hides an error; replies mode is never skipped.
+    (ExitInputs(mode="review", skipped=True, error="GitHubError"), (1, Result.FAILED_ERROR)),
+    (ExitInputs(mode="replies", skipped=True, blocking_unanswered=1), (1, Result.FAILED_UNANSWERED)),
+    (ExitInputs(mode="replies", skipped=True), (0, Result.PASSED)),
+])
+def test_skipped(inputs: ExitInputs, expected: tuple[int, Result]) -> None:
+    assert decide_exit(inputs) == expected

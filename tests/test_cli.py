@@ -1189,6 +1189,8 @@ class TestRunRecord:
             "outcome": "passed", "result": "passed", "failure_reason": None, "sessions": 2,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
             "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
+            "excluded_files": None, "truncated_files": None, "not_reviewed": {},
+            "coverage_complete": None,
             "skipped_reason": None, "config_source": "none", "provider": "anthropic",
             "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
         }

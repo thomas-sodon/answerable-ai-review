@@ -38,6 +38,20 @@ class GitHubError(Exception):
 
 _HTTP_STATUS_RE = re.compile(r"\(HTTP (\d{3})\)")
 _COMMAND_LINE_PREFIX = "gh command failed"
+# How gh pr diff reports GitHub refusing a diff as too large (300 files or
+# 20,000 lines): "could not find pull request diff: HTTP 406: Sorry, ...".
+_DIFF_TOO_LARGE_RE = re.compile(r"\bHTTP 406\b")
+
+
+class DiffTooLargeError(GitHubError):
+    """GitHub refused to serve a pull request's diff as too large (HTTP 406)."""
+
+
+def diff_too_large(exc: BaseException) -> bool:
+    """Whether *exc* is GitHub refusing a diff as too large."""
+    return isinstance(exc, DiffTooLargeError) or (
+        isinstance(exc, GitHubError) and exc.status == 406
+    )
 
 
 def refusal_detail(exc: GitHubError) -> str | None:
@@ -116,6 +130,40 @@ class CommentRecord:
 
 
 @dataclass(frozen=True)
+class PRFile:
+    """One changed file from ``pulls/{n}/files``.
+
+    ``patch`` is the file's hunks, or ``None`` when GitHub gave none (a binary
+    file, or one too large); ``changes`` counts its added and removed lines.
+    """
+
+    path: str
+    status: str = "modified"
+    previous_path: str = ""
+    patch: str | None = None
+    changes: int = 0
+
+
+@dataclass(frozen=True)
+class PRFileList:
+    """The changed files GitHub lists, and how many the pull request has (``None``: unknown)."""
+
+    files: tuple[PRFile, ...] = ()
+    total: int | None = None
+
+
+@dataclass(frozen=True)
+class CommitRecord:
+    """A pull request commit's author and committer, as GitHub links them to
+    accounts (``None``: no account), and whether its signature is verified."""
+
+    sha: str
+    author: Actor | None
+    committer: Actor | None
+    verified: bool = False
+
+
+@dataclass(frozen=True)
 class IssueRecord:
     """An open issue, with who wrote it and who set its current title.
 
@@ -137,6 +185,10 @@ MAX_PAGES = 50
 # Most pages of open issues read.  Fewer issues only means fewer findings
 # count as tracked, so the read stops there instead of failing.
 MAX_ISSUE_PAGES = 10
+# GitHub lists at most 3,000 files of a pull request, and 250 of its commits.
+MAX_LISTED_FILES = 3000
+MAX_LISTED_COMMITS = 250
+_REST_PAGE = 100
 
 _ACTOR = "{__typename login}"
 _EDIT_FIELDS = f"author{_ACTOR} lastEditedAt editor{_ACTOR}"
@@ -183,6 +235,13 @@ _USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
 
 def _int_or_zero(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _rest_actor(user: object) -> Actor | None:
+    """The :class:`Actor` of a REST ``user`` object (``login`` and ``type``)."""
+    if not isinstance(user, dict):
+        return None
+    return normalize_actor(user.get("login"), user.get("type"))
 
 
 # GitHub refuses ``resolveReviewThread`` and ``unresolveReviewThread`` with
@@ -271,6 +330,10 @@ class CodeHost(Protocol):
     def list_open_issues(self) -> list[IssueRecord]: ...
 
     def get_push_permission(self, login: str) -> bool: ...
+
+    def get_pr_files(self, pr_number: int) -> PRFileList: ...
+
+    def get_pr_commits(self, pr_number: int) -> list[CommitRecord]: ...
 
 
 # Largest file get_file_text returns by default.
@@ -398,12 +461,88 @@ class GitHubClient:
     def get_pr_diff(self, pr_number: int) -> str:
         """Fetch the full branch diff for the PR (base branch to HEAD).
 
-        ``""`` means the PR really changes nothing.
+        ``""`` means the PR really changes nothing.  GitHub refusing the diff
+        as too large raises :class:`DiffTooLargeError`; read
+        :meth:`get_pr_files` instead.
         """
-        return self._run([
-            "gh", "pr", "diff", str(pr_number),
-            *self._repo_args(),
-        ]).stdout
+        try:
+            return self._run([
+                "gh", "pr", "diff", str(pr_number),
+                *self._repo_args(),
+            ]).stdout
+        except GitHubError as exc:
+            if exc.status == 406 or _DIFF_TOO_LARGE_RE.search(str(exc)):
+                raise DiffTooLargeError(str(exc), status=406) from exc
+            raise
+
+    def get_pr_files(self, pr_number: int) -> PRFileList:
+        """The PR's changed files with their patches, from ``pulls/{n}/files``.
+
+        Read page by page, up to the :data:`MAX_LISTED_FILES` GitHub lists;
+        ``total`` is the PR's ``changedFiles``.  Raises :class:`GitHubError`
+        on a failed or malformed read.
+        """
+        repo = self._require_repo()
+        total = self._view_pr(pr_number, "changedFiles").get("changedFiles")
+        files: list[PRFile] = []
+        for page in range(1, MAX_LISTED_FILES // _REST_PAGE + 1):
+            items = self._api_json(
+                f"repos/{repo}/pulls/{pr_number}/files?per_page={_REST_PAGE}&page={page}",
+            )
+            if not isinstance(items, list):
+                raise GitHubError(f"Could not read the files of PR #{pr_number}: no list")
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("filename"), str):
+                    raise GitHubError(f"Could not read the files of PR #{pr_number}: a file has no name")
+                status, previous, patch = item.get("status"), item.get("previous_filename"), item.get("patch")
+                files.append(PRFile(
+                    path=item["filename"],
+                    status=status if isinstance(status, str) else "modified",
+                    previous_path=previous if isinstance(previous, str) else "",
+                    patch=patch if isinstance(patch, str) and patch else None,
+                    changes=_int_or_zero(item.get("changes")),
+                ))
+            if len(items) < _REST_PAGE:
+                break
+        return PRFileList(
+            files=tuple(files),
+            total=total if isinstance(total, int) and not isinstance(total, bool) else None,
+        )
+
+    def get_pr_commits(self, pr_number: int) -> list[CommitRecord]:
+        """The PR's commits, oldest first, with their linked accounts.
+
+        From ``pulls/{n}/commits``.  GitHub lists at most
+        :data:`MAX_LISTED_COMMITS`; a PR with that many raises
+        :class:`GitHubError`, as does any failed or malformed read, since
+        the commits past them are not known.
+        """
+        repo = self._require_repo()
+        records: list[CommitRecord] = []
+        for page in range(1, MAX_LISTED_COMMITS // _REST_PAGE + 2):
+            items = self._api_json(
+                f"repos/{repo}/pulls/{pr_number}/commits?per_page={_REST_PAGE}&page={page}",
+            )
+            if not isinstance(items, list):
+                raise GitHubError(f"Could not read the commits of PR #{pr_number}: no list")
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("sha"), str):
+                    raise GitHubError(f"Could not read the commits of PR #{pr_number}: a commit has no ID")
+                commit = item.get("commit")
+                verification = commit.get("verification") if isinstance(commit, dict) else None
+                records.append(CommitRecord(
+                    sha=item["sha"],
+                    author=_rest_actor(item.get("author")),
+                    committer=_rest_actor(item.get("committer")),
+                    verified=isinstance(verification, dict) and verification.get("verified") is True,
+                ))
+            if len(items) < _REST_PAGE:
+                break
+        if len(records) >= MAX_LISTED_COMMITS:
+            raise GitHubError(
+                f"PR #{pr_number} has {MAX_LISTED_COMMITS} or more commits, more than GitHub lists",
+            )
+        return records
 
     def get_pr_head_sha(self, pr_number: int) -> str:
         """The PR's head commit, raising :class:`GitHubError` if GitHub gave none."""

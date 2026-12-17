@@ -149,7 +149,17 @@ class RunReport:
     posted: int | None = None
     blocking: int | None = None
     unanswered: int | None = None
+    # Files the review could not read (size limits, no diff from GitHub),
+    # files the scope rules left out, and files reviewed in part.
     omitted_files: int | None = None
+    excluded_files: int | None = None
+    truncated_files: int | None = None
+    # Files not reviewed, counted by reason (answerable.scope.REASON_TEXT keys).
+    not_reviewed: dict[str, int] = field(default_factory=dict)
+    # (reason, path) of files not reviewed or reviewed in part, for the job summary.
+    not_reviewed_items: list[tuple[str, str]] = field(default_factory=list)
+    # Whether the review read every file it did not leave out (None: no review).
+    coverage_complete: bool | None = None
     reviewed_sha: str | None = None
     skipped_reason: str | None = None
     # Passes after the review that stopped at a session cap.
@@ -231,6 +241,10 @@ class RunReport:
             "blocking": self.blocking,
             "unanswered": self.unanswered,
             "omitted_files": self.omitted_files,
+            "excluded_files": self.excluded_files,
+            "truncated_files": self.truncated_files,
+            "not_reviewed": dict(self.not_reviewed),
+            "coverage_complete": self.coverage_complete,
             "skipped_reason": self.skipped_reason,
             "config_source": self.config.source if self.config.found and not self.config.parse_error else "none",
             "duration_seconds": round(end - self.started, 1),
@@ -317,6 +331,8 @@ class RunReport:
         ]
         if result is Result.FAILED_ERROR and self.failure_reason:
             lines += ["", f"The run ended with {md_code(self.failure_reason, 80)}; the job log says why."]
+        if result is Result.SKIPPED and self.skipped_reason:
+            lines += ["", f"The review was skipped: {md_code(self.skipped_reason, 40)}."]
         rows: list[tuple[str, str]] = []
         for label, value, unit in (
             ("Findings after verification and dedupe", self.findings, ""),
@@ -327,6 +343,12 @@ class RunReport:
         ):
             if value is not None:
                 rows.append((label, f"{value}{unit}"))
+        for label, value in (
+            ("Files left out by noise and path rules", self.excluded_files),
+            ("Files reviewed in part", self.truncated_files),
+        ):
+            if value:
+                rows.append((label, str(value)))
         rows += [(label, str(value)) for label, value in self.counts.items()]
         stats = self._stats()
         if stats.sessions:
@@ -348,6 +370,12 @@ class RunReport:
         if self.unanswered_items:
             lines += ["", f"### Unanswered findings ({len(self.unanswered_items)})", ""]
             lines += self._item_lines(self.unanswered_items, limit)
+        if self.not_reviewed_items:
+            items = self.not_reviewed_items
+            lines += ["", f"### Files not reviewed in full ({len(items)})", ""]
+            lines += [f"- {md_code(reason, 20)} {md_code(path)}" for reason, path in items[:limit]]
+            if len(items) > limit:
+                lines.append(f"- and {len(items) - limit} more")
         if self.notes:
             lines += ["", "### Notes", ""]
             lines += [f"- {note}" for note in self.notes[:limit]]

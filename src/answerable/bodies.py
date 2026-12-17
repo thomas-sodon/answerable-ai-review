@@ -86,6 +86,8 @@ class ReviewBodyParts:
     before the overflow header to the opening sentinel, *overflow_close* from
     the closing sentinel to the end of the answer hint; *filtered* are whole
     lines whose titles are cleaned; *footer* starts with its blank line.
+    *coverage* is the "Not reviewed" note (:func:`answerable.scope.coverage_note`),
+    which starts with its blank line, or ``""``; it is never cut.
     """
 
     summary: str
@@ -95,6 +97,7 @@ class ReviewBodyParts:
     filtered_heading: str
     filtered: tuple[str, ...]
     footer: str
+    coverage: str = ""
 
 
 # (summary bytes, description chars, title chars, filtered lines) per step.
@@ -128,6 +131,8 @@ def _main_body(
         sections.append(_overflow_block(parts, lines))
     if parts.filtered:
         sections.append(_filtered_block(parts, filtered_limit))
+    if parts.coverage:
+        sections.append(parts.coverage)
     if continuation:
         sections.append(continuation)
     sections.append(parts.footer)

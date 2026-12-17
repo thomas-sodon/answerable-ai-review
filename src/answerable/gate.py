@@ -43,7 +43,9 @@ class ExitInputs:
     still lacking an answer in replies mode.  Today every such finding
     blocks, whatever its severity.  ``tampered`` is set in replies mode when
     ``tamper-check`` is ``fail`` and someone else changed the reviewer's own
-    reviews or comments (or that could not be checked).
+    reviews or comments (or that could not be checked).  ``skipped`` is set
+    when a skip rule (:mod:`answerable.skip`) held and no review ran; it is
+    ignored in replies mode, which is never skipped.
     """
 
     mode: Mode
@@ -52,6 +54,7 @@ class ExitInputs:
     blocking_posted: int = 0
     blocking_unanswered: int = 0
     tampered: bool = False
+    skipped: bool = False
 
 
 class ExitDecision(NamedTuple):
@@ -64,14 +67,17 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
 
     In order: an error that ended the run, an unusable answer, or (replies
     mode) tampering that ``tamper-check: fail`` fails on, fails
-    (``failed-error``); then a blocking finding posted, reopened or (dry run)
-    about to be (``failed-findings``); then, in replies mode, a blocking
-    unanswered finding (``failed-unanswered``); otherwise the run passes.
+    (``failed-error``); then a skipped review passes (``skipped``); then a
+    blocking finding posted, reopened or (dry run) about to be
+    (``failed-findings``); then, in replies mode, a blocking unanswered
+    finding (``failed-unanswered``); otherwise the run passes.
     """
     if inputs.error is not None or inputs.unusable:
         return ExitDecision(1, Result.FAILED_ERROR)
     if inputs.mode == "replies" and inputs.tampered:
         return ExitDecision(1, Result.FAILED_ERROR)
+    if inputs.skipped and inputs.mode != "replies":
+        return ExitDecision(0, Result.SKIPPED)
     if inputs.mode in ("review", "dry-run") and inputs.blocking_posted > 0:
         return ExitDecision(1, Result.FAILED_FINDINGS)
     if inputs.mode == "replies" and inputs.blocking_unanswered > 0:
