@@ -23,7 +23,10 @@ reply saying the defect persists and is unresolved instead.
 Another fresh session checks the reviewer's open review threads against the
 current code. Threads whose defect is gone are resolved, with a reply saying
 why; threads this run's findings match again are never resolved. When unsure,
-the thread stays open. ``--skip-resolve-fixed`` turns that pass off.
+the thread stays open. It also checks the reason of a "disputed: <reason>" answer:
+the thread is resolved if the reason holds, and gets a reply, after which it needs
+another answer, if the code contradicts it. ``--skip-resolve-fixed`` turns that
+pass off.
 
 Exits 1 whenever the reviewer produces a comment — i.e. a finding of any
 severity (bug, suggestion, or nit) is newly posted, or a bug is flagged as
@@ -412,7 +415,7 @@ def main() -> None:
         ),
         help=(
             "Skip the session that resolves the reviewer's open threads whose "
-            "defect is no longer in the current code"
+            "defect is no longer in the current code, and checks disputes"
         ),
     )
     parser.add_argument(
@@ -573,9 +576,11 @@ def _run(
         )
     if result.fixed:
         log.info(
-            "Fix check found %d open thread(s) fixed in the current code",
+            "Fix check found %d open thread(s) fixed in the current code or rightly disputed",
             len(result.fixed),
         )
+    if result.rejected:
+        log.info("Fix check found %d dispute(s) that the code contradicts", len(result.rejected))
 
     if args.dry_run:
         # Apply the same filtering as the real run so the exit code matches.
@@ -637,10 +642,15 @@ def _run(
                     f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
                     f"(repeats {d.existing}): {d.reason}"
                 )
-        if result.fixed:
-            # Resolving a thread posts no finding, so it never fails the run.
-            print(f"Fixed in the current code (would resolve): {len(result.fixed)}")
-            for ft in result.fixed:
+        # Settling a thread posts no finding, so it never fails the run.
+        for heading, settled in (
+            ("Fixed in the current code (would resolve)", [ft for ft in result.fixed if not ft.disputed]),
+            ("Rightly disputed (would resolve)", [ft for ft in result.fixed if ft.disputed]),
+            ("Wrongly disputed (would reply)", result.rejected),
+        ):
+            if settled:
+                print(f"{heading}: {len(settled)}")
+            for ft in settled:
                 t = ft.thread
                 where = f"{t.path}:{t.line}" if t.line else t.path
                 title = _extract_thread_title(t.body or "") or "(untitled)"
@@ -656,6 +666,7 @@ def _run(
             persisting=result.persisting,
             fixed=result.fixed,
             unreviewed=result.unreviewed,
+            rejected=result.rejected,
         )
     except Exception as exc:
         record["failure_reason"] = type(exc).__name__
@@ -682,8 +693,14 @@ def _run(
 
     if post_result.resolved:
         log.info(
-            "Resolved %d review thread(s) whose defect is fixed",
+            "Resolved %d review thread(s) whose defect is fixed or whose dispute is right",
             len(post_result.resolved),
+        )
+
+    if post_result.rejected:
+        log.warning(
+            "Replied on %d review thread(s) that the code contradicts the dispute; they need another answer",
+            len(post_result.rejected),
         )
 
     # A refused resolve does not fail the run (resolving is best-effort), but
@@ -691,7 +708,7 @@ def _run(
     if post_result.unresolvable:
         message = (
             f"Could not resolve {len(post_result.unresolvable)} review thread(s) "
-            "whose defect is fixed; they stay open. If GitHub refused the "
+            "whose defect is fixed or whose dispute is right; they stay open. If GitHub refused the "
             "resolve as FORBIDDEN, give the token contents: write as well as "
             "pull-requests: write."
         )

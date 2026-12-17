@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -579,6 +579,7 @@ class _Result:
     revised: list[object] = field(default_factory=list)
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
+    rejected: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
@@ -645,7 +646,7 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
         patch("answerable.cli.PRReviewer") as mock_cls,
         patch("answerable.cli.asyncio") as mock_asyncio,
     ):
-        mock_asyncio.run.return_value = _Result([ft])
+        mock_asyncio.run.return_value = _Result([ft, replace(ft, disputed=True)], rejected=[ft])
         mock_cls.return_value._filter_tracked_findings.side_effect = lambda f: f
         with pytest.raises(SystemExit) as exc:
             cli.main()
@@ -653,6 +654,8 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "Fixed in the current code (would resolve): 1" in out
+    assert "Rightly disputed (would resolve): 1" in out
+    assert "Wrongly disputed (would reply): 1" in out
     assert "app/a.py:2 — Division by zero: guarded at line 2" in out
     mock_cls.return_value.post_review.assert_not_called()
 

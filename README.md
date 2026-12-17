@@ -10,7 +10,8 @@ for a structured review, and posts the findings as inline review comments.
 To answer a finding, someone with write access resolves its thread or replies
 `fixed in <commit>`, `disputed: <reason>` or `tracked in #<issue>`. "ok" or a
 question isn't an answer. The check reads the words, not the code: it doesn't
-check that the commit fixes the bug or that the reason is right. See
+check that the commit fixes the bug. The next review does
+[check a dispute's reason](docs/REFERENCE.md#disputed-threads). See
 [what counts as answered](docs/REFERENCE.md#what-counts-as-answered).
 
 Upgrading from 0.2.x or earlier?
@@ -216,8 +217,9 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
   replying with the evidence. A thread that a finding from this run matches is
-  never resolved, and when the session is unsure the thread stays open. Turn
-  it off with `resolve-fixed-threads: false`.
+  never resolved, and when the session is unsure the thread stays open. If you
+  disputed a finding, it checks your reason: it resolves the thread if you are
+  right, and replies if the code contradicts you. Turn it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** skips a finding that an open thread already raises under the
   same title near the same line, and replies on and unresolves a resolved thread
   whose bug is still there (whoever opened the thread). An open thread started by

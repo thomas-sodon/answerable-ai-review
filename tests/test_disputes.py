@@ -1,0 +1,273 @@
+"""A "disputed: <reason>" answer is checked against the code."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from answerable.markers import (
+    _AUTO_RESOLVED_MARKER,
+    _DEFECT_PERSISTS_MARKER,
+    _DISPUTE_ACCEPTED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
+)
+from answerable.review import PostReviewResult, PRReviewer, ReviewResult, _states_dispute
+from answerable.sdk import QueryResult, QueryUsage
+
+DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n x = 1\n+y = x / 1\n z = 2\n"
+FINDING = "\U0001f41b **Division by zero**\n\ny divides by zero"
+BUG = {"file": "a.py", "line": 2, "severity": "bug", "title": "Division by zero", "description": "d", "fix_plan": "f"}
+DISPUTE = "Disputed: x is checked two lines above."
+RIGHT = {"id": 0, "verdict": "dispute_right", "reason": "line 1 sets x"}
+WRONG = {"id": 0, "verdict": "dispute_wrong", "reason": "nothing checks x"}
+ACCEPTED = f"{_DISPUTE_ACCEPTED_MARKER}, so this thread was resolved.\n\nr"
+REJECTED = f"{_DISPUTE_REJECTED_MARKER}, so this thread needs another answer.\n\nr"
+
+
+def _author(login: str) -> dict[str, str]:
+    bot = login.endswith("[bot]")
+    return {"__typename": "Bot" if bot else "User", "login": login.removesuffix("[bot]")}
+
+
+def _node(*replies: tuple[str, str], root: str = FINDING, by: str = "reviewer[bot]") -> dict[str, Any]:
+    return {
+        "id": "T1", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+        "comments": {"nodes": [
+            {"databaseId": 1, "path": "a.py", "line": 2, "body": root, "author": _author(by)},
+            *({"body": body, "author": _author(login)} for login, body in replies),
+        ]},
+    }
+
+
+def _host(node: dict[str, Any]) -> MagicMock:
+    """A host that keeps what the reviewer does to the thread."""
+    host = MagicMock()
+    host.get_pr_diff.return_value = DIFF
+    host.get_pr_info.return_value = {"title": "t", "body": ""}
+    host.get_pr_review_threads.return_value = [node]
+    host.get_pr_review_bodies.return_value = []
+    host.get_pr_comments.return_value = []
+    host.list_issues.return_value = []
+    host.create_issue.return_value = 9
+    host.get_permission.side_effect = {"dev": "write", "stranger": "none"}.__getitem__
+
+    def reply(pr: int, comment_id: int, body: str) -> bool:
+        node["comments"]["nodes"].append({"body": body, "author": _author("reviewer[bot]")})
+        return True
+
+    def resolve(thread_id: str) -> bool:
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "reviewer[bot]"})
+        return True
+
+    host.reply_to_review_comment.side_effect = reply
+    host.resolve_review_thread.side_effect = resolve
+    return host
+
+
+def _answer(data: object) -> QueryResult:
+    return QueryResult(response=json.dumps(data), usage=QueryUsage())
+
+
+def _run(
+    host: MagicMock, *verdicts: dict[str, Any], finding: dict[str, Any] | None = None, **kwargs: Any,
+) -> tuple[ReviewResult, PostReviewResult, str]:
+    """Review the PR and post; also return the fix-check prompt, if there was one."""
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False, **kwargs)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": [finding] if finding else []}), _answer({"verdicts": list(verdicts)}),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    posted = reviewer.post_review(
+        1, result.findings, result.summary, diff=DIFF, fixed=result.fixed, rejected=result.rejected,
+    )
+    prompts = [c.kwargs["prompt"] for c in query.await_args_list]
+    return result, posted, prompts[1] if len(prompts) > 1 else ""
+
+
+def _why(host: MagicMock, **kwargs: Any) -> str | None:
+    """Why the reply check fails, or ``None`` if it passes."""
+    return PRReviewer("o/r", code_host=host, **kwargs).find_unreplied_comments(1).inline_notes.get("T1")
+
+
+def _last(node: dict[str, Any]) -> str:
+    return str(node["comments"]["nodes"][-1]["body"])
+
+
+@pytest.mark.parametrize("finding", [None, BUG])
+def test_a_right_dispute_resolves_the_thread(finding: dict[str, Any] | None) -> None:
+    """Also when the review, which doesn't know the reason, finds the bug again."""
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    _, posted, prompt = _run(host, RIGHT, finding=finding)
+    assert f"#### Dispute of thread 0\n{DISPUTE}" in prompt
+    assert f"Reply: {DISPUTE}" not in prompt
+    assert node["isResolved"]
+    assert _last(node).startswith(_DISPUTE_ACCEPTED_MARKER)
+    assert "line 1 sets x" in _last(node)
+    assert [t.thread_id for t in posted.resolved] == ["T1"]
+    assert not posted.posted and not posted.reopened
+    assert _why(host) is None
+
+
+def test_an_accepted_dispute_keeps_the_thread_shut_when_the_bug_is_found_again() -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    _run(host, RIGHT)
+    _, posted, prompt = _run(host, finding=BUG)
+    assert prompt == ""
+    assert (len(posted.skipped), posted.reopened, posted.posted) == (1, [], [])
+    host.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("finding", [None, BUG])
+def test_a_wrong_dispute_no_longer_answers_the_finding(finding: dict[str, Any] | None) -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    assert _why(host) is None
+    _, posted, _ = _run(host, WRONG, finding=finding)
+    assert not node["isResolved"]
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+    assert "nothing checks x" in _last(node)
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert "code contradicts it" in (_why(host) or "")
+    # It is told once, not on every push.
+    _run(host, WRONG, finding=finding)
+    assert host.reply_to_review_comment.call_count == 1
+
+
+@pytest.mark.parametrize("settled", ["again", "fixed", "resolved"])
+def test_a_rejected_dispute_can_be_answered_again(settled: str) -> None:
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", REJECTED))
+    host = _host(node)
+    assert _why(host)
+    if settled == "resolved":  # a person overrules the reviewer
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "dev"})
+    else:
+        body = "Disputed: the type checker forbids None there." if settled == "again" else "Fixed in abc1234"
+        node["comments"]["nodes"].append({"body": body, "author": _author("dev")})
+    assert _why(host) is None
+    if settled == "again":
+        _, _, prompt = _run(host, RIGHT)
+        assert "#### Dispute of thread 0\nDisputed: the type checker" in prompt
+        assert node["isResolved"]
+
+
+def test_a_rejected_dispute_is_resolved_once_the_defect_is_fixed() -> None:
+    for root, by, first in ((FINDING, "reviewer[bot]", ()), ("Careful here", "stranger", (
+        ("reviewer[bot]", f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{FINDING}"),
+    ))):
+        node = _node(*first, ("dev", DISPUTE), ("reviewer[bot]", REJECTED), root=root, by=by)
+        _run(_host(node), {"id": 0, "verdict": "fixed", "reason": "guarded"})
+        assert node["isResolved"]
+        assert _last(node).startswith(_AUTO_RESOLVED_MARKER)
+
+
+@pytest.mark.parametrize("verdict", [
+    {"id": 0, "verdict": "unsure", "reason": "r"}, {"id": 0, "verdict": "present", "reason": "r"},
+    {**RIGHT, "reason": ""}, {**WRONG, "reason": " "}, {"id": 1, "verdict": "dispute_wrong", "reason": "r"},
+])
+def test_a_dispute_that_is_not_settled_stands(verdict: dict[str, Any]) -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    result, _, _ = _run(host, verdict)
+    assert (result.fixed, result.rejected) == ([], [])
+    host.reply_to_review_comment.assert_not_called()
+    assert _why(host) is None
+
+
+def test_a_disputed_thread_this_review_finds_again_is_not_called_fixed() -> None:
+    node = _node(("dev", DISPUTE))
+    result, _, _ = _run(_host(node), {"id": 0, "verdict": "fixed", "reason": "r"}, finding=BUG)
+    assert result.fixed == []
+    assert not node["isResolved"]
+
+
+@pytest.mark.parametrize("replies", [
+    [("stranger", DISPUTE)], [("app[bot]", DISPUTE)], [("dev", "Is this right?")],
+    [("dev", DISPUTE), ("dev", "Reopened: I misread it")], [("dev", DISPUTE), ("dev", "Fixed in abc1234")],
+    [("dev", f"Fixed in abc1234.\n\n{DISPUTE}")], [("dev", f"> {DISPUTE}")],
+    [("dev", DISPUTE), ("reviewer[bot]", REJECTED)],
+])
+@pytest.mark.parametrize("verdict", [RIGHT, WRONG])
+def test_only_a_standing_dispute_is_judged(replies: list[tuple[str, str]], verdict: dict[str, Any]) -> None:
+    node = _node(*replies)
+    host = _host(node)
+    result, _, prompt = _run(host, verdict)
+    assert "#### Dispute of thread" not in prompt
+    assert (result.fixed, result.rejected) == ([], [])
+    host.reply_to_review_comment.assert_not_called()
+
+
+def test_later_chatter_and_copied_notes_do_not_hide_a_dispute() -> None:
+    node = _node(("dev", DISPUTE), ("dev", "Thanks"), ("stranger", REJECTED), ("stranger", "Fixed in abc1234"))
+    host = _host(node)
+    assert _why(host) is None
+    _run(host, RIGHT)
+    assert node["isResolved"]
+
+
+def test_a_trusted_bots_dispute_is_judged() -> None:
+    node = _node(("app[bot]", "Could not prove this defect with a failing test."))
+    _run(_host(node), RIGHT, trusted_bots="app")
+    assert node["isResolved"]
+
+
+def test_a_wrong_could_not_prove_gets_a_reply_and_opens_no_issue() -> None:
+    node = _node(("dev", "Could not prove this defect with a failing test."))
+    host = _host(node)
+    _run(host, WRONG, finding=BUG)
+    host.create_issue.assert_not_called()
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+
+
+def test_a_thread_unresolved_after_an_accepted_dispute_stays_open() -> None:
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED))
+    host = _host(node)
+    assert _why(host)
+    _, _, prompt = _run(host, {"id": 0, "verdict": "fixed", "reason": "r"})
+    assert prompt == ""
+    assert not node["isResolved"]
+
+
+@pytest.mark.parametrize("change", ["reply", "resolved", "gone", "failed"])
+def test_a_dispute_that_changed_since_the_check_gets_no_reply(change: str) -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": [WRONG]})]
+        result = asyncio.run(reviewer.review(1))
+    assert len(result.rejected) == 1
+    if change == "reply":
+        node["comments"]["nodes"].append({"body": "Fixed in abc1234", "author": _author("dev")})
+    elif change == "resolved":
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "dev"})
+    elif change == "gone":
+        host.get_pr_review_threads.return_value = []
+    else:
+        host.reply_to_review_comment.side_effect = RuntimeError("HTTP 502")
+    posted = reviewer.post_review(1, [], "s", diff=DIFF, rejected=result.rejected)
+    assert posted.rejected == []
+    assert _why(host) is None
+
+
+def test_switched_off_judges_nothing() -> None:
+    host = _host(_node(("dev", DISPUTE)))
+    _, _, prompt = _run(host, WRONG, resolve_fixed=False)
+    assert prompt == ""
+    assert _why(host) is None
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    (DISPUTE, True), ("Not a bug: callers pass a list", True), ("Disputed:\n\nThe caller holds the lock.", True),
+    ("Could not prove this defect with a failing test.", True), ("Intro.\n\n- false positive: guarded above", True),
+    ("Declined with implementation-plan context.\n\nLatent.", False), ("Tracked in #12", False),
+    (f"{DISPUTE}\n\nTracked in #12", False), ("disputed", False), ("", False),
+])
+def test_what_states_a_dispute(body: str, expected: bool) -> None:
+    assert _states_dispute(body) is expected

@@ -216,7 +216,8 @@ sessions, checks the reviewer's open review threads against the current code.
 It receives the PR title and description, the same truncated diff, and each
 candidate thread's path, line, outdated state, root comment and replies. It
 reads the code at the PR's head with the same read-only tools and answers one
-verdict per thread: `fixed`, `present` or `unsure`.
+verdict per thread: `fixed`, `present` or `unsure`. On a disputed thread it can
+also say whether [the dispute is right](#disputed-threads).
 
 A thread is a candidate when it is unresolved, has no
 [issue link](#issue-links), and is the reviewer's to close:
@@ -255,7 +256,29 @@ candidate.
   [unusable twice](#claude-sessions) does. `--dry-run` lists the threads under
   *Fixed in the current code (would resolve)* and resolves none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
-  `resolve-fixed-threads: false` action input.
+  `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
+
+### Disputed threads
+
+When a thread's standing [answer](#what-counts-as-answered) is a dispute
+(`disputed: <reason>`, `not a bug: <reason>` and so on, or `Could not prove this
+defect`), the same session checks the reason against the code:
+
+| The reason | What happens |
+|---|---|
+| Holds up | The thread is resolved with a reply starting *"Dispute accepted"* that cites the code. The reviewer doesn't reopen it, even if a later change brings the defect about |
+| Is contradicted by the code | The thread stays open and gets a reply starting *"Dispute not accepted"* that says why. The dispute no longer counts, so the reply check fails until someone answers again or resolves the thread |
+| Can't be settled | Nothing. The dispute stands as an answer |
+
+Someone who [can answer](#who-can-answer) always has the last word: resolving the
+thread overrules the reviewer. A new dispute is checked again. One reply that also
+says `fixed` or `tracked` isn't checked.
+
+This happens when the review runs, on a push or a re-run, not when the reply is
+posted. Until then the dispute counts, so a pull request can be merged before its
+last disputes are checked. A disputed thread is checked even if a finding from this
+run matches it, as the review may not have known the reason. A dispute of a
+[finding without a thread](#findings-without-a-thread) isn't checked.
 
 ## Diff sharding
 
@@ -366,12 +389,14 @@ reason and `tracked in the backlog` don't count. Neither does:
   commit and explain on the next one.
 
 **The newest reply that says something decides.** Later chatter doesn't undo an
-answer. Three things do:
+answer. Four things do:
 
 - the reviewer's *"This finding was previously resolved, but the defect
   persists"* reply, when it finds the bug again on a resolved thread;
-- its *"Resolved automatically"* reply, if someone unresolves the thread after
-  it;
+- its *"Resolved automatically"* or *"Dispute accepted"* reply, if someone
+  unresolves the thread after it;
+- its *"Dispute not accepted"* reply, when [the code contradicts a
+  dispute](#disputed-threads);
 - a line starting with `reopened`, `reopened this` or `reopened it`, then
   punctuation, *because*, *since* or the end of the line, by someone who can
   answer.
@@ -409,8 +434,9 @@ for a bot's reply, so after one, re-run the failed check.
 
 ### What is not checked
 
-- A commit named in a reply isn't checked to exist or to fix the bug, a
-  dispute's reason isn't judged, and an issue isn't checked to exist.
+- A commit named in a reply isn't checked to exist or to fix the bug, and an
+  issue isn't checked to exist. A dispute's reason is [checked by the
+  review](#disputed-threads), not by the reply check.
 - Resolving a thread needs no reason.
 - If a bug is found again on an open thread already answered `fixed`, nothing
   reopens it. The same goes for an answered thread that someone who can't answer

@@ -47,7 +47,7 @@ inputs:
     required: false
     default: "true"
   resolve-fixed-threads:
-    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone; 'false' skips it."
+    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; 'false' skips it."
     required: false
     default: "true"
   max-diff-chars:
