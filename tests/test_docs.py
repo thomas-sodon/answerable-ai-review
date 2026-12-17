@@ -7,10 +7,12 @@ lines it needs.
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_action import _input_block, _run
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = {name: (ROOT / name).read_text(encoding="utf-8") for name in ("README.md", "docs/REFERENCE.md")}
@@ -220,3 +222,55 @@ class TestIncompleteReview:
         assert failing
         for sentence in failing:
             assert "`fail-on-incomplete: true`" in sentence, sentence
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestTranscriptExample:
+    def _block(self) -> str:
+        blocks = _yaml_blocks(_section(DOCS["docs/REFERENCE.md"], "### Session transcripts"))
+        assert len(blocks) == 1
+        return blocks[0]
+
+    def _step_inputs(self, block: str) -> dict[str, str]:
+        """The ``with:`` of the example's Answerable step."""
+        lines = block.splitlines()
+        start = next(i for i, line in enumerate(lines) if "uses: thomas-sodon/answerable-ai-review@" in line)
+        indent = len(lines[start]) - len(lines[start].lstrip(" -"))
+        inputs: dict[str, str] = {}
+        inside = False
+        for line in lines[start + 1:]:
+            if not line.strip():
+                continue
+            depth = len(line) - len(line.lstrip(" "))
+            if depth < indent:  # the next step
+                break
+            if depth == indent:
+                inside = line.strip() == "with:"
+            elif inside:
+                key, value = line.strip().split(":", 1)
+                inputs[key] = value.strip()
+        return inputs
+
+    def test_runs_on_the_event_it_uploads_for(self, tmp_path: Path) -> None:
+        block = self._block()
+        assert "workflow_dispatch" in block
+        context = {
+            "github": {"event_name": "workflow_dispatch", "event": {"inputs": {"pr-number": "5"}}},
+            "inputs": {"pr-number": "5"},
+            "secrets": {"ANTHROPIC_API_KEY": "k"},
+            "runner": {"temp": str(tmp_path)},
+        }
+        given = {k: _evaluate(v, context) for k, v in self._step_inputs(block).items()}
+        default_pr = re.search(r"default: (.*)", _input_block("pr-number"))
+        assert default_pr
+        # A workflow_dispatch event names no pull request, so the default is empty.
+        pr = given.get("pr-number", _evaluate(default_pr.group(1), context))
+        code, args, out = _run(
+            tmp_path, env={"GITHUB_EVENT_NAME": "workflow_dispatch"},
+            pr=pr, mode=given.get("mode", "review"),
+            debug_transcript_dir=given["debug-transcript-dir"],
+        )
+        assert code == 0, out
+        assert args[:4] == ["--repo", "o/r", "--pr", "5"]
+        upload = re.search(r"uses: actions/upload-artifact@\S+\n(?:\s+.*\n)*?\s+path: (.*)", block)
+        assert upload and _evaluate(upload.group(1), context) == given["debug-transcript-dir"]

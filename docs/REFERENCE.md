@@ -1632,15 +1632,39 @@ fails for it. The run warns once, in the log and as an annotation, that transcri
 
 The files hold the prompts, the pull request's title, description and diff, and every file the model read.
 Never upload them as an artifact from a run on a pull request to a public repository, where anyone can download
-the artifact. Turn them on for a run you start yourself, and keep the artifact short-lived:
+the artifact. Turn them on in a workflow you start yourself, for one pull request, and keep the artifact
+short-lived. A `workflow_dispatch` event names no pull request, so the workflow takes its number, checks out its
+head and passes `pr-number`:
 
 ```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request to review
+        required: true
+        type: number
+
+permissions:
+  contents: write       # resolving a fixed thread needs it; nothing is pushed
+  pull-requests: write
+  issues: write
+
+jobs:
+  transcripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ inputs.pr-number }}/head
+          persist-credentials: false
       - uses: thomas-sodon/answerable-ai-review@v0
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          pr-number: ${{ inputs.pr-number }}
           debug-transcript-dir: ${{ runner.temp }}/answerable-transcripts
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'workflow_dispatch'
+        if: always()
         with:
           name: answerable-transcripts
           path: ${{ runner.temp }}/answerable-transcripts
