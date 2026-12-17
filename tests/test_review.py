@@ -336,6 +336,26 @@ def test_parse_diff_lines_new_file_mode_not_counted() -> None:
     assert lines["brand_new.py"] == {1, 2}
 
 
+def test_parse_diff_lines_reads_names_as_git_writes_them() -> None:
+    """git ends a "+++" line with a tab after a name with a space, and C-quotes
+    a name with bytes outside ASCII: the lines are the file's own."""
+    diff = (
+        "diff --git a/docs/a b.txt b/docs/a b.txt\n"
+        "--- a/docs/a b.txt\t\n"
+        "+++ b/docs/a b.txt\t\n"
+        "@@ -1 +1,2 @@\n"
+        " a\n"
+        "+b\n"
+        'diff --git "a/caf\\303\\251 x.py" "b/caf\\303\\251 x.py"\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        '+++ "b/caf\\303\\251 x.py"\t\n'
+        "@@ -0,0 +1 @@\n"
+        "+c\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"docs/a b.txt": {1, 2}, "café x.py": {1}}
+
+
 # ------------------------------------------------------------------
 # review (async)
 # ------------------------------------------------------------------

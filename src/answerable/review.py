@@ -66,6 +66,7 @@ from answerable.markers import (
 from answerable.noise import (
     DiffFacts,
     NoisePolicy,
+    git_name,
     normalize_category,
     normalize_confidence,
 )
@@ -2095,9 +2096,11 @@ class PRReviewer:
 
         for raw_line in diff.splitlines():
             # Detect file header: "diff --git a/old b/new" or "+++ b/path"
+            # (the name as git writes it: C-quoted, or with a tab after a space).
             if raw_line.startswith("+++ "):
-                if raw_line.startswith("+++ b/"):
-                    current_file = raw_line[6:]
+                name = git_name(raw_line[4:])
+                if name.startswith("b/") and name[2:]:
+                    current_file = name[2:]
                     result.setdefault(current_file, set())
                 else:
                     # Deleted file (+++ /dev/null) — clear current_file so
