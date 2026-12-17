@@ -1023,6 +1023,15 @@ class TestPostedMarkers:
             reviewer.post_review(1, [_finding(title="Other bug here now")], "s", diff=DIFF, head_sha=SHA)
         assert caplog.text.count("marker-key is not set") == 1
 
+    def test_unsigned_says_only_what_needs_a_signature(self, caplog: pytest.LogCaptureFixture) -> None:
+        # The replies check still reads an unsigned marker's pre, inline and
+        # overflow (the reviewer wrote it, nobody edited it); only carrying a
+        # verdict forward needs the mac.
+        with caplog.at_level("INFO", logger="answerable"):
+            _reviewer(_host()).post_review(1, [_finding()], "s", diff=DIFF, head_sha=SHA)
+        assert "no later run carries a verdict forward from them" in caplog.text
+        assert "relies on" not in caplog.text
+
     def test_the_marker_is_above_the_footer(self) -> None:
         host = _host()
         _reviewer(host).post_review(1, [_finding()], "Summary", diff=DIFF, head_sha=SHA)

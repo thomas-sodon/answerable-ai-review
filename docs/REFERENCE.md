@@ -1303,9 +1303,12 @@ Each review body has one just above its footer:
 A value that is not known is `-`. Only the last marker line of a body is
 read; an unknown key is ignored, and a missing one reads as the strict
 value. A marker counts only on an object the reviewer wrote and nobody else
-edited. Without `marker-key` the markers are not signed, and no later run
-relies on a review marker (the log says so once). Text the model writes can
-never contain `<!--`.
+edited. Without `marker-key` the markers are not signed: no verdict is
+[carried forward](#carrying-a-verdict-forward) (the log says so once). The
+replies check still reads a review marker's `pre` list, and the
+[tamper check](#tampering) its `inline` and `overflow` counts, trusting them
+because the reviewer wrote the review and nobody else edited it. Text the
+model writes can never contain `<!--`.
 
 To sign them, store a random value of at least 16 characters as a repository
 secret and pass it as `marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}` in

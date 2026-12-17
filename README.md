@@ -178,15 +178,17 @@ passes: review a fork's pull request yourself.
 
 **Sign the markers.** Set `marker-key` from a secret in both jobs. It signs the
 hidden marker on each review, which lets a review on an unchanged diff carry
-the last verdict forward without a Claude session, and lets
-`tamper-check: fail` fail the gate when someone else edits Answerable's
-reviews or comments, or deletes inline comments or overflow findings from
-one of its reviews ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
+the last verdict forward without a Claude session
+([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
 
 ```yaml
         with:
           marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}
 ```
+
+`tamper-check: fail`, which fails the gate when someone else edits
+Answerable's reviews or comments, or deletes inline comments or overflow
+findings from one of its reviews, works with or without it.
 
 **Post under your own app.** Answerable trusts only what its own account
 wrote, and that account is the one the job's token belongs to. If the review

@@ -4894,7 +4894,7 @@ class PRReviewer:
             self._said_unsigned = True
             logger.info(
                 "marker-key is not set, so review markers are not signed and no "
-                "later run relies on them",
+                "later run carries a verdict forward from them",
             )
         sha = head_sha if is_commit_sha(head_sha) and isinstance(head_sha, str) else None
         return ReviewStamp(
