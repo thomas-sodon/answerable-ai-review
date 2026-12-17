@@ -92,13 +92,14 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
 Each recipe is a change to the quickstart workflow.
 
 **One review per pull request at a time.** A newer push cancels the older
-review:
+review. A `merge_group` event names no pull request, so there the group falls
+back to the queue branch, and merge queue entries never cancel each other:
 
 ```yaml
 jobs:
   review:
     concurrency:
-      group: answerable-review-${{ github.event.pull_request.number }}
+      group: answerable-review-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
 ```
 

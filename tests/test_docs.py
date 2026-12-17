@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -83,3 +84,82 @@ class TestYamlExamples:
             "        name: 'a: b'\n        if: ${{ always() }}\n"
         )
         assert _yaml_problems(good) == []
+
+
+SHA = "a" * 40
+
+
+def _evaluate(template: str, context: dict[str, Any]) -> str:
+    """*template* with each ``${{ }}`` expression replaced as GitHub would.
+
+    Only context paths, string literals and ``||`` are understood: anything
+    else fails the test, so an example that uses more is not misread.
+    """
+
+    def lookup(path: str) -> Any:
+        value: Any = context
+        for part in path.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        return value
+
+    def one(match: re.Match[str]) -> str:
+        value: Any = None
+        for operand in (o.strip() for o in match.group(1).split("||")):
+            if re.fullmatch(r"'[^']*'", operand):
+                value = operand[1:-1]
+            elif re.fullmatch(r"[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*", operand):
+                value = lookup(operand)
+            else:
+                raise AssertionError(f"expression not supported by this test: {match.group(1)!r}")
+            if value:
+                break
+        return "" if value is None else str(value)
+
+    return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", one, template)
+
+
+def _concurrency_groups() -> list[str]:
+    groups = []
+    for _, _, block in _all_yaml_blocks():
+        lines = block.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip() == "concurrency:":
+                indent = len(line) - len(line.lstrip())
+                for inner in lines[i + 1:]:
+                    if inner.strip() and len(inner) - len(inner.lstrip()) <= indent:
+                        break
+                    if inner.strip().startswith("group:"):
+                        groups.append(inner.split("group:", 1)[1].strip())
+    return groups
+
+
+def _pull_request(number: int) -> dict[str, Any]:
+    return {"github": {
+        "event_name": "pull_request", "ref": f"refs/pull/{number}/merge",
+        "event": {"pull_request": {"number": number}},
+    }}
+
+
+def _queue_entry(number: int) -> dict[str, Any]:
+    ref = f"refs/heads/gh-readonly-queue/main/pr-{number}-{SHA}"
+    # A merge_group payload has no pull_request object.
+    return {"github": {"event_name": "merge_group", "ref": ref, "event": {"merge_group": {"head_ref": ref}}}}
+
+
+class TestConcurrencyRecipe:
+    def test_there_is_one(self) -> None:
+        assert _concurrency_groups()
+
+    @pytest.mark.parametrize("group", _concurrency_groups())
+    def test_a_push_cancels_only_its_own_pull_requests_review(self, group: str) -> None:
+        assert _evaluate(group, _pull_request(1)) == _evaluate(group, _pull_request(1))
+        assert _evaluate(group, _pull_request(1)) != _evaluate(group, _pull_request(2))
+
+    @pytest.mark.parametrize("group", _concurrency_groups())
+    def test_merge_queue_entries_never_share_a_group(self, group: str) -> None:
+        # The merge queue recipe adds merge_group to the same workflow, and
+        # the queue runs its entries at the same time: a shared group would
+        # cancel one entry's required check.
+        queue = {_evaluate(group, _queue_entry(n)) for n in (1, 2)}
+        assert len(queue) == 2
+        assert queue.isdisjoint({_evaluate(group, _pull_request(n)) for n in (1, 2)})
