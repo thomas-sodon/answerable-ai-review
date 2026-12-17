@@ -172,6 +172,43 @@ class TestDedupeThreadHolds:
         result = _post(host, duplicates=[_dup(bug, node=_node())])
         assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
 
+    def test_own_open_thread_far_from_the_line_does_not_hold_its_title_either(self) -> None:
+        # Two defects in one file often get one title: 13 lines away, the
+        # thread's own title does not put the finding at its place.
+        host = _host([_node()])
+        bug = _bug(line=15)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
+
+    @staticmethod
+    def _outdated_nit_node() -> dict[str, Any]:
+        # GitHub gives an outdated comment no line, only the line it was made
+        # on in its own commit.
+        node = _node(body=OWN_NIT, outdated=True)
+        root = node["comments"]["nodes"][0]
+        root["line"], root["originalLine"] = None, 2
+        return node
+
+    @pytest.mark.parametrize(("line", "held"), [(5, True), (12, False)])
+    def test_a_reworded_nit_on_an_outdated_thread_is_held_only_near_its_original_line(
+        self, line: int, held: bool,
+    ) -> None:
+        node = self._outdated_nit_node()
+        host = _host([node])
+        nit = _nit("Unclear wording in the error text", line=line)
+        result = _post(host, duplicates=[_dup(nit, node=node)])
+        if held:
+            assert result.posted == [] and result.audited == []
+        else:
+            assert result.posted == [nit] and _reasons(result) == ["elsewhere"]
+
+    def test_a_nit_on_an_outdated_thread_with_its_title_is_held_wherever_it_moved(self) -> None:
+        node = self._outdated_nit_node()
+        host = _host([node])
+        nit = _nit(line=40)
+        result = _post(host, duplicates=[_dup(nit, node=node)])
+        assert result.posted == [] and result.audited == []
+
     def test_a_thread_whose_root_the_pr_author_wrote_holds_nothing(self) -> None:
         node = _node(by=PR_AUTHOR)
         host = _host([node])

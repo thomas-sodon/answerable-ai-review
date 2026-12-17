@@ -844,10 +844,15 @@ different severity, folded into a broader comment, or already resolved.
   down from a bug still counts as one.
 - What the session matched a finding to holds it back only after the
   [hold audit](#the-hold-audit) agrees: a bug it ties to one of the
-  reviewer's own threads somewhere else in the file (further than 5 lines,
-  with another title) or in another file is posted, and one it ties to a
-  thread in another file is never reopened or escalated there. `--dry-run`
-  prints what the audit would post under *Posted by the hold audit*.
+  reviewer's own threads more than 5 lines away in its file (even with the
+  thread's title; on an outdated thread, more than 5 lines from the line
+  its comment was made on, and with a title the title matcher doesn't tie
+  to it), or in another file, is posted, and one it ties to a thread in
+  another file is never reopened or escalated there. So a repeat reworded
+  on a shifted line, which the session counts as one, is posted again once
+  it lies more than 5 lines from that thread's line, its earlier answer
+  then covering only the old thread. `--dry-run` prints what the audit
+  would post under *Posted by the hold audit*.
 - Findings that the title matcher already ties to one of the reviewer's own
   threads are not sent: posting still applies its deterministic skip,
   *defect persists* re-flag and disputed-finding escalation to them. A
@@ -1335,7 +1340,16 @@ honest:
   edited by nobody else) at the finding's place: the same file, and lines
   at most 5 apart, or the title matcher's match (which compares no line on
   an outdated thread), or the title of a *defect persists* reply of the
-  reviewer's own there. It must still gate the finding: its root's
+  reviewer's own there. On a thread that is not outdated, a finding more
+  than 5 lines away is somewhere else even with the thread's title: two
+  defects in one file often get one. An outdated thread's line is the one
+  its comment was made on, in the commit it was made on: GitHub doesn't
+  say where that code is now, and the audit doesn't guess. So once code is
+  added above it, or the branch is rebased, a finding found there again
+  with a reworded title more than 5 lines from that line is posted as a
+  new finding, even when the old thread was answered; a bug whose old
+  thread was disputed and escalated can then be disputed and escalated
+  again, to a second issue. It must still gate the finding: its root's
   recorded severity and `pre` fail the check, or the reviewer's own last
   reply on it says the defect persists, or this run replies on it that it
   does. An outdated open thread holds a bug only with that reply; a
@@ -1356,9 +1370,9 @@ honest:
   escalated the finding; or a thread at the finding's place that the
   reviewer's own *Tracked in #N* reply links.
 - **What the rules above promise besides.** A nit or suggestion found again
-  on the reviewer's own outdated open thread, or on its own resolved
-  thread a person resolved, is not posted again when the thread's root
-  fails the check too; a dry run counts a finding as escalated where a
+  at the place of the reviewer's own outdated open thread, or of its own
+  resolved thread a person resolved, is not posted again when the thread's
+  root fails the check too; a dry run counts a finding as escalated where a
   real run would escalate it: on its own disputed thread at its place, or
   on the disputed thread in its file the dedupe session tied it to.
 

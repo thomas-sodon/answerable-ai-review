@@ -20,7 +20,10 @@ back only when one of these records carries it and keeps the gate honest:
       (:meth:`~answerable.review.PRReviewer._at_place`: the same path, and
       lines at most 5 apart, or the title matcher's match, which compares no
       line on an outdated thread, or the title of a "defect persists" reply
-      of the reviewer's own on it); and still gating it
+      of the reviewer's own on it; an outdated thread's line is the one its
+      comment was made on, in that commit's code, so a finding there whose
+      code moved since is at its place only by its title); and still
+      gating it
       (:meth:`~answerable.review.PRReviewer._thread_gates`).  An open thread
       does when its root's trusted facts block, or the reviewer's own last
       reply on it says the defect persists; an outdated one holds no bug

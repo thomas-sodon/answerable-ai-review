@@ -346,6 +346,13 @@ class TestWhatHoldsAFindingBackDocs:
         "Only Answerable's own threads, an issue Answerable or a person with push access opened",
         # A blocking nit that repeats someone else's resolved thread is posted.
         "Nits and suggestions that repeat a resolved thread are plain duplicates",
+        # A repeat with the thread's own title more than 5 lines from a thread
+        # that is not outdated is posted too (PRReviewer._at_place).
+        "somewhere else in the file (further than 5 lines, with another title)",
+        # Only one found again at an outdated thread's place: its line is the
+        # one its comment was made on, so a reworded repeat whose code moved
+        # more than 5 lines is posted.
+        "A nit or suggestion found again on the reviewer's own outdated open thread",
     ])
     def test_no_doc_says(self, claim: str) -> None:
         for name, text in DOCS.items():

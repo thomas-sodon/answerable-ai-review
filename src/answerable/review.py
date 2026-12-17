@@ -3308,6 +3308,14 @@ class PRReviewer:
         reply of the reviewer's own on it, which raised this finding there
         before.  Read from GitHub's thread data and what the reviewer wrote,
         never from the dedupe session's choice.
+
+        An outdated thread's original line is a line of the commit its
+        comment was made on, which GitHub does not map to the head: a
+        finding whose code moved more than the window since is at its place
+        only by its title, and is posted when the model reworded it.  On a
+        thread that is not outdated, a finding further than the window is
+        elsewhere even with the thread's title: two defects in one file
+        often get one.
         """
         if not finding.file or thread.path != finding.file:
             return False
