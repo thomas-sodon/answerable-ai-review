@@ -769,8 +769,9 @@ different severity, folded into a broader comment, or already resolved.
   re-check, and stays open. It fails the run like a newly posted finding,
   and the replies check then needs an answer to it. A thread whose last
   reply disputes the finding (*Could not prove this defect*, from someone
-  [`answer-authors`](#gate-policy) counts) is answered, so the bug is
-  escalated instead (next rule).
+  [`answer-authors`](#gate-policy) counts) escalates the bug instead (next
+  rule); it gets the *defect persists* reply only when the issue can't be
+  filed.
 - **A finding that repeats one of the reviewer's own open finding threads
   whose last reply disputes it** (*Could not prove this defect*, from
   someone [`answer-authors`](#gate-policy) counts, and no issue link) is
@@ -783,7 +784,13 @@ different severity, folded into a broader comment, or already resolved.
   an issue since, or is gone), the rules above apply instead: the thread
   gets the *defect persists* reply where it needs one; otherwise the finding
   is skipped while the thread still holds it back, and posted when it
-  doesn't. `--dry-run` prints these under *Disputed on its thread (a real
+  doesn't. A bug the dedupe session found persisting on such a thread that
+  someone disputed by posting time is escalated the same way. When the
+  issue can't be filed (a token without `issues: write`, say), the finding
+  gets what the rules here give it without the dispute: on an outdated
+  thread a bug gets the *defect persists* reply, as does a finding that
+  fails the check where the thread doesn't (next rule); anything else is
+  skipped. `--dry-run` prints these under *Disputed on its thread (a real
   run escalates it to an issue)*.
 - **A finding that repeats one of the reviewer's own open threads the gate
   judges non-blocking** (not outdated, no issue link, and the reviewer's last
@@ -2208,8 +2215,9 @@ Before posting, the reviewer filters findings against the PR's current state:
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so, or the thread's last
-  reply disputes the finding (it is escalated instead, below). The thread
-  then counts as unanswered until someone replies;
+  reply disputes the finding (it is escalated instead, below, and gets the
+  reply only when the issue can't be filed). The thread then counts as
+  unanswered until someone replies;
 - a finding that fails the check ([`fail-on`](#gate-policy), `pre-existing`)
   and matches the reviewer's own open thread that is not outdated, but that
   the replies check judges non-blocking (its root recorded a lower severity,
@@ -2231,7 +2239,10 @@ Before posting, the reviewer filters findings against the PR's current state:
   [dedupe session](#dedupe-against-existing-feedback) ties them to the
   thread. On an outdated thread that is only a bug,
   the one finding raised again there; a nit or suggestion found again on an
-  outdated thread is skipped. A last reply that
+  outdated thread is skipped. When the issue can't be filed, the finding is
+  sorted by the rules above as if the thread weren't disputed: on an
+  outdated thread a bug gets the *defect persists* reply. `--dry-run`
+  escalates nothing, and counts such a finding as escalated. A last reply that
   starts like one of the reviewer's own (*defect persists*, *resolved
   automatically*, *Tracked in #N*) is never a dispute, whoever wrote it: the
   first two quote the model's words, which may hold the phrase;

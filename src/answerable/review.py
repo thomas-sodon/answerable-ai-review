@@ -2255,10 +2255,15 @@ class PRReviewer:
         The code the thread was on changed, so a remediation run no longer
         acts on it.  A ``bug`` (by :func:`~answerable.policy.gate_severity`)
         found again there gets the "defect persists" reply, as on a resolved
-        thread — unless an issue link tracks it, the reviewer's last reply
-        already says so, or the thread's last reply disputes the finding
-        (:meth:`_dispute_counts`): that answers the thread, and such a finding
-        is escalated instead (:meth:`_handle_disagreements`).
+        thread — unless an issue link tracks it, or the reviewer's last reply
+        already says so.
+
+        A thread whose last reply disputes the finding
+        (:meth:`_dispute_counts`) escalates it to an issue first
+        (:meth:`_escalates`); this is what the finding gets when that issue
+        cannot be filed.  A dispute of the code as it was does not answer
+        the bug in the code as it is, and with no issue to track it,
+        nothing else would.
         """
         return (
             not thread.is_resolved
@@ -2266,7 +2271,6 @@ class PRReviewer:
             and gate_severity(finding) == "bug"
             and not self._thread_has_issue_link(thread, ctx)
             and self._last_reviewer_marker(thread, ctx) != _DEFECT_PERSISTS_MARKER
-            and not self._dispute_counts(thread)
         )
 
     def _raises_own_again(
@@ -2346,6 +2350,8 @@ class PRReviewer:
         pr_number: int,
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
+        *,
+        escalation_tried: bool = False,
     ) -> tuple[
         list[ReviewFinding],
         list[ReviewFinding],
@@ -2367,6 +2373,14 @@ class PRReviewer:
         Only the reviewer's own threads can make a finding be skipped or
         reopened; a finding matching anyone else's thread, open or resolved,
         is posted (:meth:`_should_reopen`).
+
+        A finding whose thread escalates it to an issue (:meth:`_escalates`)
+        is skipped, unless *escalation_tried*: posting escalates such a
+        finding first (:meth:`_handle_disagreements`), and a dry run, which
+        escalates nothing, counts it as escalated.  With *escalation_tried*
+        (posting, after that step) one still here is a finding whose issue
+        could not be filed, and it is sorted as it would be without the
+        dispute.
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
@@ -2391,6 +2405,13 @@ class PRReviewer:
                 # Anyone else's thread, open or resolved, is never the
                 # finding's home: its author can delete its root (_should_reopen).
                 new.append(finding)
+            elif not escalation_tried and self._escalates(finding, thread, ctx):
+                logger.info(
+                    "Skipping finding '%s' in %s — disputed on its thread; posting "
+                    "escalates it to an issue",
+                    finding.title, finding.file,
+                )
+                skip.append(finding)
             elif self._should_raise_again(finding, thread, ctx):
                 reopen.append((finding, thread))
             elif self._now_blocks(finding, thread, ctx):
@@ -4631,7 +4652,11 @@ class PRReviewer:
         finding raised again there (:meth:`_should_raise_again`), and
         anything else found there is skipped.  Returns ``(remaining,
         escalated)`` — escalated findings are removed from the in-flight list
-        so they are not re-posted as new inline comments.
+        so they are not re-posted as new inline comments.  A finding whose
+        issue cannot be filed stays in *remaining*, and posting sorts it as it
+        would without the dispute (:meth:`_categorize_by_thread_state` with
+        ``escalation_tried``): on an outdated thread a bug gets the "defect
+        persists" reply.
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
@@ -4672,37 +4697,55 @@ class PRReviewer:
         pr_number: int,
         matched: list[tuple[ReviewFinding, ReviewThread]],
         escalated: list[ReviewFinding],
-    ) -> list[ReviewFinding]:
-        """Escalate each finding the dedupe session tied to a disputed thread.
+    ) -> tuple[list[tuple[ReviewFinding, ReviewThread]], list[ReviewFinding]]:
+        """Escalate each finding the dedupe session tied to a thread that disputes it.
 
-        *matched* pairs each finding with its thread as posting fetched it
-        (:meth:`_recheck_disputed`).  Each is escalated as
-        :meth:`_handle_disagreements` escalates a finding the title matcher
-        ties to its thread, and added to *escalated* once its issue is filed
-        or found, so a caller that fails later still knows it.  Returns the
-        findings skipped instead: those whose thread no longer escalates them
-        (an earlier escalation of this run linked it to an issue), and those
-        whose issue could not be filed; either way the reviewer's own open
-        finding thread still holds them back, as it holds back a finding the
-        title matcher ties to it.
+        *matched* pairs each finding with its thread as posting fetched it:
+        the findings the dedupe session tied to a disputed thread
+        (:meth:`_recheck_disputed`), and the persisting ones whose thread is
+        to be raised again (:meth:`_recheck_persisting`), which a reply may
+        have disputed since the session saw it.  Each whose thread escalates
+        it (:meth:`_escalates`) is escalated as :meth:`_handle_disagreements`
+        escalates a finding the title matcher ties to its thread, and added
+        to *escalated* once its issue is filed or found, so a caller that
+        fails later still knows it.
+
+        Returns ``(reopen, skip)`` for the rest, sorted as
+        :meth:`_categorize_by_thread_state` sorts a finding once escalation
+        was tried.  A finding whose issue could not be filed gets what it
+        would get without the dispute: the "defect persists" reply where its
+        thread is resolved (:meth:`_should_reopen`), outdated
+        (:meth:`_raises_own_again`) or does not block where it does
+        (:meth:`_now_blocks`), and is skipped otherwise, as the reviewer's
+        own thread still holds it back.  So is a finding whose thread an
+        earlier escalation of this run linked to an issue.
         """
+        reopen: list[tuple[ReviewFinding, ReviewThread]] = []
         skipped: list[ReviewFinding] = []
         if not matched:
-            return skipped
+            return reopen, skipped
         ctx = self._trust_context(pr_number)
-        tracker = self._issue_tracker(pr_number)
+        tracker: IssueTracker | None = None
         for finding, thread in matched:
-            if self._escalates(finding, thread, ctx) and self._escalate(
-                pr_number, finding, thread, ctx, tracker,
+            if self._escalates(finding, thread, ctx):
+                if tracker is None:
+                    tracker = self._issue_tracker(pr_number)
+                if self._escalate(pr_number, finding, thread, ctx, tracker):
+                    escalated.append(finding)
+                    continue
+            if (
+                self._should_reopen(finding, thread, ctx)
+                or self._raises_own_again(finding, thread, ctx)
+                or self._now_blocks(finding, thread, ctx)
             ):
-                escalated.append(finding)
+                reopen.append((finding, thread))
             else:
                 logger.info(
-                    "Skipping finding '%s' in %s — its disputed thread holds it back",
+                    "Skipping finding '%s' in %s — its thread holds it back",
                     finding.title, finding.file,
                 )
                 skipped.append(finding)
-        return skipped
+        return reopen, skipped
 
     def _escalate(
         self,
@@ -4822,7 +4865,9 @@ class PRReviewer:
         the thread is gone or holds it back no longer, filtered if an open
         issue tracks it — and otherwise its thread gets a "defect persists"
         reply and is unresolved if resolved, exactly like a ``reopen`` from
-        :meth:`_categorize_by_thread_state`.  One reply per thread.
+        :meth:`_categorize_by_thread_state`.  One reply per thread.  An
+        entry whose thread a reply disputed since the dedupe session saw it
+        is escalated to an issue first, as a *disputed_matches* entry is.
 
         *disputed_matches* (from :attr:`ReviewResult.disputed_matches`) are
         findings the dedupe session matched to one of the reviewer's own open
@@ -4831,7 +4876,10 @@ class PRReviewer:
         while its thread still ends with that dispute, escalated to an issue
         as :meth:`_handle_disagreements` escalates a finding the title matcher
         ties to its thread (:meth:`_escalate_matched`); otherwise it is
-        re-checked as a *persisting* entry.
+        re-checked as a *persisting* entry.  When the issue cannot be filed,
+        either gets what it would get without the dispute: the "defect
+        persists" reply on an outdated thread, or where it blocks and the
+        thread does not; it is skipped otherwise.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
         check found fixed; each still eligible is resolved with a reply saying
@@ -4912,8 +4960,13 @@ class PRReviewer:
             resolved=resolved, unresolvable=unresolvable,
         )
         # The findings the dedupe session tied to a disputed thread, by then
-        # rechecked against the threads as they are now.
-        persist_skip.extend(self._escalate_matched(pr_number, dispute_escalate, disputed))
+        # rechecked against the threads as they are now, and the persisting
+        # ones whose thread a reply disputed since.  Those whose issue cannot
+        # be filed are raised again where they would be without the dispute.
+        persist_reopen, late_skip = self._escalate_matched(
+            pr_number, [*dispute_escalate, *persist_reopen], disputed,
+        )
+        persist_skip.extend(late_skip)
 
         # Filter out remaining findings already tracked by open GitHub issues.
         post_disagreement = findings
@@ -4936,7 +4989,7 @@ class PRReviewer:
         # Categorize remaining findings by review thread state
         if findings:
             new_findings, skip, reopen = self._categorize_by_thread_state(
-                pr_number, findings, threads=threads,
+                pr_number, findings, threads=threads, escalation_tried=True,
             )
         else:
             new_findings, skip, reopen = [], [], []

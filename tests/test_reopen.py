@@ -315,20 +315,61 @@ async def test_a_bug_repeating_an_outdated_thread_whose_last_reply_disputes_it_i
     assert match.thread is not None and match.thread.thread_id == "PRRT_own"
 
 
-def test_persisting_on_an_outdated_thread_disputed_since_is_skipped() -> None:
-    # The dedupe session saw no dispute; by posting time someone disputed it.
+def _disputed_since() -> tuple[PersistingFinding, MagicMock]:
+    """A bug the dedupe session found persisting on the reviewer's own
+    outdated thread, which someone disputed by posting time."""
     node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions")
-    pf = _persisting(node)
     disputed = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
                      replies=("Could not prove this defect.",))
-    host = _host([disputed])
+    return _persisting(node), _host([disputed])
+
+
+def test_persisting_on_an_outdated_thread_disputed_since_is_escalated() -> None:
+    # As when the dedupe session sees the dispute: skipped, it would pass
+    # with no issue filed, and the dispute would stay the thread's answer.
+    pf, host = _disputed_since()
+    host.create_issue.return_value = 99
     reviewer = PRReviewer("owner/repo", code_host=host)
 
     result = reviewer.post_review(1, [], "Summary", diff="", persisting=[pf])
 
-    assert result.reopened == []
+    host.create_issue.assert_called_once()
+    assert result.disputed == [pf.finding]
+    assert (result.reopened, result.skipped) == ([], [])
+    (pr, comment_id, body) = host.reply_to_review_comment.call_args[0]
+    assert (pr, comment_id) == (1, 100)
+    assert body.startswith("Tracked in #99")
+
+
+def test_persisting_on_an_outdated_thread_disputed_since_whose_issue_cannot_be_filed_is_raised_again() -> None:
+    pf, host = _disputed_since()
+    host.create_issue.return_value = None
+    reviewer = PRReviewer("owner/repo", code_host=host)
+
+    result = reviewer.post_review(1, [], "Summary", diff="", persisting=[pf])
+
+    assert result.reopened == [pf.finding]
+    assert (result.disputed, result.skipped) == ([], [])
+    body = host.reply_to_review_comment.call_args[0][2]
+    assert body.startswith(_DEFECT_PERSISTS_MARKER)
+
+
+def test_a_persisting_bug_on_a_thread_this_run_escalated_is_skipped() -> None:
+    # The title matcher ties another finding of the run to the same thread,
+    # which escalation links to an issue first: the thread is answered, and
+    # no "defect persists" reply follows the "Tracked in #N" one.
+    pf, host = _disputed_since()
+    host.create_issue.return_value = 99
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    again = _bug("Unchecked divide when computing y")
+
+    result = reviewer.post_review(1, [again], "Summary", diff=None, persisting=[pf])
+
+    host.create_issue.assert_called_once()
+    host.reply_to_review_comment.assert_called_once()
+    assert result.disputed == [again]
     assert result.skipped == [pf.finding]
-    host.reply_to_review_comment.assert_not_called()
+    assert result.reopened == []
 
 
 # ------------------------------------------------------------------
@@ -491,6 +532,27 @@ def test_a_disputed_match_whose_issue_cannot_be_filed_is_skipped() -> None:
     host.reply_to_review_comment.assert_not_called()
     assert (posted.disputed, posted.skipped) == ([], [finding])
     host.post_pr_review.assert_not_called()
+
+
+def test_a_disputed_match_on_an_outdated_thread_whose_issue_cannot_be_filed_is_raised_again() -> None:
+    # As on the title matcher's path: no issue tracks it, and a dispute of
+    # the code as it was does not answer the bug in the code as it is.
+    node = _disputed(outdated=True)
+    host = _host([node])
+    host.create_issue.return_value = None
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    (thread,) = PRReviewer._parse_review_threads([node])
+    finding = _bug()
+    match = DuplicateFinding(finding=finding, existing="T0", reason="same", thread=thread)
+
+    posted = reviewer.post_review(1, [], "S", diff=None, disputed_matches=[match])
+
+    host.create_issue.assert_called_once()
+    assert (posted.disputed, posted.skipped, posted.reopened) == ([], [], [finding])
+    (_pr, comment_id, body) = host.reply_to_review_comment.call_args[0]
+    assert comment_id == 100
+    assert body.startswith(_DEFECT_PERSISTS_MARKER)
+    host.unresolve_review_thread.assert_not_called()
 
 
 @pytest.mark.asyncio

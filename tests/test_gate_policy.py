@@ -1586,6 +1586,36 @@ class TestFoundAgainOnANonBlockingThread:
         new, skip, reopen = _reviewer(host, fail_on="bug")._categorize_by_thread_state(1, [_finding()])
         assert (new, skip, [f for f, _ in reopen]) == ([], [], [_finding()])
 
+    def test_on_a_disputed_thread_the_dry_run_counts_what_a_real_run_does(self) -> None:
+        # A real run escalates the bug to an issue, and then it does not fail
+        # the review; a dry run escalates nothing, so it leaves the bug to
+        # its thread rather than count it as raised again.
+        threads = [_thread(_root("suggestion"), _reply("Could not prove this defect."))]
+        host = _post_host()
+        host.get_pr_review_threads.return_value = threads
+        trusted(host)
+        host.create_issue.return_value = 99
+        posted = _reviewer(host, fail_on="bug").post_review(1, [_finding()], "Summary", diff=DIFF, head_sha=SHA)
+        assert posted.disputed == [_finding()] and posted.reopened == []
+
+        dry = _post_host()
+        dry.get_pr_review_threads.return_value = threads
+        trusted(dry)
+        new, skip, reopen = _reviewer(dry, fail_on="bug")._categorize_by_thread_state(1, [_finding()])
+        assert (new, skip, reopen) == ([], [_finding()], [])
+        dry.create_issue.assert_not_called()
+
+    def test_on_a_disputed_thread_whose_issue_cannot_be_filed_it_is_raised_again(self) -> None:
+        host = _post_host()
+        host.get_pr_review_threads.return_value = [
+            _thread(_root("suggestion"), _reply("Could not prove this defect.")),
+        ]
+        trusted(host)
+        host.create_issue.return_value = None
+        posted = _reviewer(host, fail_on="bug").post_review(1, [_finding()], "Summary", diff=DIFF, head_sha=SHA)
+        assert posted.reopened == [_finding()] and posted.disputed == []
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+
     @pytest.mark.asyncio
     async def test_a_dedupe_match_is_persisting(self) -> None:
         # The title matcher misses the thread (other words); the dedupe session ties them.

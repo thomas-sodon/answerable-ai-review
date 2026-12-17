@@ -841,10 +841,10 @@ class TestDisputedOutdatedThread:
         host.unresolve_review_thread.assert_not_called()
         host.post_pr_review.assert_not_called()
 
-    def test_a_bug_whose_escalation_failed_is_skipped_not_raised_again(self) -> None:
-        # The thread still ends with the dispute, which answers it: replying
-        # that a defect "previously resolved" persists would make the replies
-        # check demand another answer on a finding already disputed.
+    def test_a_bug_whose_escalation_failed_is_raised_again(self) -> None:
+        # No issue tracks the bug, and a dispute of the code as it was does
+        # not answer it in the code as it is: the thread gets the "defect
+        # persists" reply, as without the dispute, and the review fails.
         host = self._host(_DISPUTE)
         host.create_issue.return_value = None
         reviewer = _reviewer(host)
@@ -852,9 +852,23 @@ class TestDisputedOutdatedThread:
 
         result = reviewer.post_review(10, [bug], "Summary", diff=None)
 
-        assert result.skipped == [bug]
-        assert (result.posted, result.reopened, result.disputed) == ([], [], [])
-        host.reply_to_review_comment.assert_not_called()
+        host.create_issue.assert_called_once()
+        assert result.reopened == [bug]
+        assert (result.posted, result.skipped, result.disputed) == ([], [], [])
+        _pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+        assert comment_id == 100
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_not_called()
+
+    def test_the_dry_run_leaves_it_to_its_thread(self) -> None:
+        # A dry run escalates nothing.  A real run escalates the bug, which
+        # then does not fail the review, so the dry run does not count it.
+        host = self._host(_DISPUTE)
+        bug = _make_finding(severity="bug")
+
+        new, skip, reopen = _reviewer(host)._categorize_by_thread_state(10, [bug])
+
+        assert (new, skip, reopen) == ([], [bug], [])
 
     def test_a_dispute_that_does_not_count_does_not_hold_the_bug_back(self) -> None:
         # Under answer_authors = "humans" a bot's dispute is nobody's answer:
