@@ -451,6 +451,30 @@ async def test_a_disputed_match_is_rechecked_at_posting_time(
         assert body.startswith(_DEFECT_PERSISTS_MARKER)
 
 
+def test_a_failed_escalation_still_records_the_ones_before_it() -> None:
+    nodes = [_disputed(), _node("PRRT_two", OWN, resolved=False, author="github-actions",
+                                comment_id=200, replies=(_DISPUTE,))]
+    host = _host(nodes)
+    host.create_issue.side_effect = [99, GitHubError("HTTP 502", status=502)]
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    first, second = _bug("Zero division"), _bug("Divides by zero")
+    matches = [
+        DuplicateFinding(finding=finding, existing="T", reason="same", thread=thread)
+        for finding, thread in zip((first, second), PRReviewer._parse_review_threads(nodes), strict=True)
+    ]
+
+    with pytest.raises(GitHubError):
+        reviewer.post_review(1, [], "S", diff=None, disputed_matches=matches)
+
+    assert reviewer.partly_posted is not None
+    assert reviewer.partly_posted.disputed == [first]
+    # A later call that posts everything leaves nothing partial behind.
+    host.create_issue.side_effect = None
+    host.create_issue.return_value = 100
+    reviewer.post_review(1, [], "S", diff=None, disputed_matches=matches[1:])
+    assert reviewer.partly_posted is None
+
+
 def test_a_disputed_match_whose_issue_cannot_be_filed_is_skipped() -> None:
     # As on the title matcher's path: the thread still holds the finding.
     node = _disputed()

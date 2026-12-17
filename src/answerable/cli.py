@@ -462,19 +462,29 @@ def _exit(report: RunReport, decision: ExitDecision, *, always: bool) -> None:
 
 
 def _record_partly_posted(report: RunReport, partial: object) -> None:
-    """Record what a review that failed while posting had posted before it stopped.
+    """Record what a review that failed while posting had done before it stopped.
 
     *partial* is :attr:`PRReviewer.partly_posted`: the findings in the bodies
-    already posted and the bugs whose threads were already reopened.  Those
-    are ``posted`` and ``reopened`` in the findings file, and counted in the
-    run record's ``posted``; the rest stay ``unposted``.  Nothing is recorded
-    when nothing went out.
+    already posted, the bugs whose threads were already reopened, and the
+    findings already escalated to an issue, with those it had already
+    decided not to post.  Those are ``posted``, ``reopened``, ``escalated``,
+    ``tracked``, ``existing-thread`` and ``capped`` in the findings file;
+    the posted and reopened are counted in the run record's ``posted``, and
+    the escalated in the job summary.  The rest stay ``unposted``.
     """
-    if not isinstance(partial, PostReviewResult) or not (partial.posted or partial.reopened):
+    if not isinstance(partial, PostReviewResult):
         return
     if report.ledger is not None:
-        report.ledger.settle(posted=partial.posted, reopened=partial.reopened)
+        report.ledger.settle(**{
+            "posted": partial.posted, "reopened": partial.reopened,
+            "escalated": partial.disputed, "tracked": partial.filtered,
+            "existing-thread": partial.skipped, "capped": partial.capped,
+        })
+    if partial.disputed:
+        report.count("Escalated to an issue", len(partial.disputed))
     actioned = partial.posted + partial.reopened
+    if not actioned:
+        return
     report.posted = len(actioned)
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
 

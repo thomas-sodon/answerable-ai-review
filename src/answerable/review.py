@@ -4801,7 +4801,9 @@ class PRReviewer:
         :class:`~answerable.pinning.HeadMovedError`, and nothing is posted
         without it.  When posting raises part-way (a continuation review
         refused, say), :attr:`partly_posted` holds the findings in the bodies
-        already posted and the bugs whose threads were already reopened.
+        already posted, the bugs whose threads were already reopened, and the
+        findings already escalated to an issue, with those it had already
+        filtered, skipped or capped.
         Every body is cleaned again, checked by
         :func:`~answerable.sanitize.is_postable` and fitted within GitHub's
         limit (:mod:`answerable.bodies`).
@@ -4902,6 +4904,13 @@ class PRReviewer:
         findings, disputed = self._handle_disagreements(
             pr_number, findings, threads=threads,
         )
+        # What has gone out by now, should a later step raise: the issues
+        # filed and the "Tracked in #N" replies.  _escalate_matched adds to
+        # the same list as it goes.  Cleared again when posting succeeds.
+        self.partly_posted = PostReviewResult(
+            posted=[], reopened=[], filtered=[], skipped=[], disputed=disputed,
+            resolved=resolved, unresolvable=unresolvable,
+        )
         # The findings the dedupe session tied to a disputed thread, by then
         # rechecked against the threads as they are now.
         persist_skip.extend(self._escalate_matched(pr_number, dispute_escalate, disputed))
@@ -4917,6 +4926,7 @@ class PRReviewer:
                 "No findings left to post — %d filtered, %d escalated",
                 len(filtered), len(disputed),
             )
+            self.partly_posted = None
             return PostReviewResult(
                 posted=[], reopened=[], filtered=filtered, skipped=persist_skip,
                 disputed=disputed, resolved=resolved,
@@ -4946,12 +4956,14 @@ class PRReviewer:
                 reopened_findings.append(finding)
         except Exception:
             self.partly_posted = PostReviewResult(
-                posted=[], reopened=reopened_findings, filtered=[], skipped=[],
+                posted=[], reopened=reopened_findings, filtered=filtered, skipped=skip,
+                disputed=disputed, resolved=resolved, unresolvable=unresolvable,
             )
             raise
 
         if not new_findings:
             logger.info("No new findings to post")
+            self.partly_posted = None
             return PostReviewResult(
                 posted=[], reopened=reopened_findings,
                 filtered=filtered, skipped=skip,
@@ -4981,7 +4993,8 @@ class PRReviewer:
             )
         except Exception as exc:
             self.partly_posted = PostReviewResult(
-                posted=sent, reopened=reopened_findings, filtered=[], skipped=[],
+                posted=sent, reopened=reopened_findings, filtered=filtered, skipped=skip,
+                disputed=disputed, resolved=resolved, unresolvable=unresolvable, capped=capped,
             )
             if sent:
                 logger.warning(
@@ -4992,6 +5005,7 @@ class PRReviewer:
                 logger.warning("Failed to post review: %s", exc)
             raise
 
+        self.partly_posted = None
         return PostReviewResult(
             posted=new_findings, reopened=reopened_findings,
             filtered=filtered, skipped=skip,

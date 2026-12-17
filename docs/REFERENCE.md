@@ -1727,7 +1727,10 @@ verdict](#carrying-a-verdict-forward), `--mode replies`, `--mode command` and a
 run that failed before the review's result write neither. A run that failed
 while posting writes them, with its findings `unposted`, except those it posted
 before it stopped (a review whose continuation was refused, say), which are
-`posted`, and bugs whose threads it had already reopened, which are `reopened`.
+`posted`, bugs whose threads it had already reopened, which are `reopened`,
+findings it had already escalated to an issue, which are `escalated`, and
+findings it had already decided not to post, which are `tracked`,
+`existing-thread` or `capped`.
 A file that can't be written is logged as a warning, and the run's result
 doesn't change. The [outputs](#action-outputs) `findings-file-path` and
 `sarif-file-path` name the files written.

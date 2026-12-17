@@ -640,6 +640,58 @@ class TestPostReviewEscalationResilience:
         assert result.posted == [fresh]
 
 
+class TestPartlyPostedEscalations:
+    """A post that fails after escalating still says what it escalated."""
+
+    def _host(self, *nodes: dict[str, object]) -> MagicMock:
+        host = MagicMock()
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]), *nodes,
+        ]
+        return host
+
+    def test_a_failed_review_records_the_escalated_finding(self) -> None:
+        host = self._host()
+        host.post_pr_review.side_effect = GitHubError("HTTP 502: bad gateway")
+        reviewer = _reviewer(host)
+        disputed = _make_finding(title="Unused import detected")
+        fresh = _make_finding(title="Dead code branch")
+
+        with pytest.raises(GitHubError):
+            reviewer.post_review(10, [disputed, fresh], "Summary")
+
+        host.create_issue.assert_called_once()
+        partial = reviewer.partly_posted
+        assert partial is not None
+        assert (partial.posted, partial.reopened, partial.disputed) == ([], [], [disputed])
+
+    def test_a_failed_reopen_records_the_escalated_finding(self) -> None:
+        resolved = _graphql_thread_node(
+            thread_id="PRRT_2", is_resolved=True, comment_id=200,
+            body="\U0001f41b **Leak in close**\n\nthe file is never closed",
+        )
+        host = self._host(resolved)
+
+        def reply(_pr: int, comment_id: int, _body: str) -> None:
+            if comment_id == 200:
+                raise GitHubError("HTTP 502: bad gateway")
+
+        host.reply_to_review_comment.side_effect = reply
+        reviewer = _reviewer(host)
+        disputed = _make_finding(title="Unused import detected")
+        leak = _make_finding(title="Leak in close", severity="bug")
+
+        with pytest.raises(GitHubError):
+            reviewer.post_review(10, [disputed, leak], "Summary")
+
+        partial = reviewer.partly_posted
+        assert partial is not None
+        assert (partial.posted, partial.reopened, partial.disputed) == ([], [], [disputed])
+        host.post_pr_review.assert_not_called()
+
+
 # ------------------------------------------------------------------
 # _categorize_by_thread_state — nit/suggestion not reopened
 # ------------------------------------------------------------------

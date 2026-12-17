@@ -195,6 +195,22 @@ class TestReview:
         assert run.outputs["posted-count"] == "2"
         assert _statuses(out / "f.json") == [("posted", "posted"), ("reopened", "reopened"), ("rest", "unposted")]
 
+    def test_a_post_that_failed_after_escalating_records_the_escalation(
+        self, tmp_path: Path, out: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        escalated, tracked, existing, rest = _f("escalated"), _f("tracked"), _f("existing"), _f("rest")
+        result = ReviewResult(findings=[escalated, tracked, existing, rest], diff=DIFF)
+        partly = PostReviewResult(posted=[], reopened=[], filtered=[tracked], skipped=[existing],
+                                  disputed=[escalated])
+        run = _main(tmp_path, capsys, "--findings-file", str(out / "f.json"), result=result,
+                    post_error=GitHubError("HTTP 502", status=502), partly=partly)
+        # Nothing was posted: an escalation files an issue, and posts no finding.
+        assert (run.code, run.record["result"], run.record["posted"]) == (1, "failed-error", None)
+        assert _statuses(out / "f.json") == [
+            ("escalated", "escalated"), ("tracked", "tracked"), ("existing", "existing-thread"),
+            ("rest", "unposted"),
+        ]
+
     def test_a_failed_review_writes_nothing(self, tmp_path: Path, out: Path,
                                             capsys: pytest.CaptureFixture[str],
                                             caplog: pytest.LogCaptureFixture) -> None:
