@@ -1282,8 +1282,9 @@ In review mode, dry runs and `--local`, these also exit `1` before any session s
 work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), no Anthropic
 credential given to the action, credentials readable in the working directory (see
 [Claude sessions](#claude-sessions)), a context path that can't be used, and an export path that may not
-be written ([Exports](#exports)). A [skip rule](#skipping-a-review) that holds is checked first and exits `0`. So does a review session, or a part of a
-split review, that reaches a [session cap](#models-effort-and-caps).
+be written ([Exports](#exports)). A review session, or a part of a split review, that reaches a
+[session cap](#models-effort-and-caps) also exits `1` (`failure_reason` `cap`), with nothing posted. A
+[skip rule](#skipping-a-review) that holds is checked before all of these and exits `0`.
 
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 
