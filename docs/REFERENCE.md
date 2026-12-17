@@ -1041,7 +1041,8 @@ code afresh, and the verdict of a review that left findings out is never
 - `non-blocking`: it is posted, marked *non-blocking*, and does not fail the review or count in `blocking-count`,
   in a dry run too. `mode: replies` lists it unanswered but does not fail on it, when its comment's
   [finding marker](#markers) says `pre=1` (or, for an *Additional findings* line, the review marker's `pre` list
-  names its handle) on an object the reviewer wrote and nobody else edited. Otherwise it blocks.
+  names its handle) on an object the reviewer wrote and nobody else edited. Otherwise it blocks, as it does when
+  the replies job runs under another token than the review job ([Trust and markers](#trust-and-markers)).
 - `omit`: it is not posted.
 
 ### Profiles
@@ -1180,6 +1181,17 @@ Annotations are escaped as the Actions toolkit does, and each category appears a
 Answerable posts as the account its GitHub token belongs to, the *reviewer*:
 `github-actions[bot]` with the default `github-token`, or the app or user
 whose token you pass. It asks GitHub who that is on each run.
+
+So run the review and the replies jobs under the same token: if the review
+job passes a `github-token` (its own app's, say), pass the same one to the
+replies job. The replies check reads a finding's severity and pre-existing
+mark only from markers its own account wrote, so under another account it
+reads none: every unanswered finding blocks at every `fail_on`, and
+`pre-existing: non-blocking` does not apply. That never lets a finding pass,
+but findings your settings say should not block then do. When no marker on
+the pull request is the replies job's account's and blocking findings carry
+another account's, `--mode replies` says so in one warning annotation that
+names both accounts.
 
 ### Who can keep a finding from being posted
 
@@ -1356,8 +1368,9 @@ error.
   severities, so a revision never makes it pass; its *Additional findings*
   line shows that severity. In replies mode it applies
   to the unanswered findings. Their severity is read from the finding
-  marker of a comment the reviewer wrote and nobody else edited, else from
-  the icon of such a comment; for an *Additional findings* line, from the
+  marker of a comment the reviewer (the replies job's account, so give both
+  jobs the same `github-token`; see [Trust and markers](#trust-and-markers))
+  wrote and nobody else edited, else from the icon of such a comment; for an *Additional findings* line, from the
   line, when the review body is the reviewer's and nobody else edited it,
   and the line reads only one way. A file name in a code span is read
   whole, so a name such as ``x:1** [nit] — y.py`` cannot change the
@@ -2074,7 +2087,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 |---|---|---|
 | `anthropic-api-key` | — | Anthropic API key |
 | `claude-code-oauth-token` | — | Claude Code OAuth token (alternative to the key) |
-| `github-token` | `github.token` | Token used by `gh` |
+| `github-token` | `github.token` | Token used by `gh`. Answerable posts as, and trusts only, this token's account: pass the same token to the review and the replies jobs ([Trust and markers](#trust-and-markers)) |
 | `repo` | current repository | `owner/repo` |
 | `pr-number` | triggering PR, or the one commented on | Pull request number. Not needed with `mode: command` or on a `merge_group` event |
 | `mode` | `review` | `review`, `replies` (`--mode replies`; needs no Claude credential) or `command` ([Comment commands](#comment-commands); needs `actions: write`, no Claude credential and no checkout). Without a Claude credential, `review` fails before any session unless a [skip rule](#skipping-a-review) holds. On a `merge_group` event every mode runs the replies audit ([Merge queue](#merge-queue)) |

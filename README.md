@@ -187,6 +187,19 @@ one of its reviews ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
           marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}
 ```
 
+**Post under your own app.** Answerable trusts only what its own account
+wrote, and that account is the one the job's token belongs to. If the review
+job passes a `github-token` (from an app token step, say), pass the same one
+to the replies job. Otherwise the replies check reads no finding's severity
+or pre-existing mark, so every unanswered finding blocks at every `fail-on`
+(it warns when this happens)
+([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
+
+```yaml
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}  # the same in both jobs
+```
+
 **Upload findings to code scanning.** Write a SARIF file and upload it; the
 job needs `security-events: write` (and `actions: read` in a private repository)
 ([The SARIF file](docs/REFERENCE.md#the-sarif-file)):
@@ -349,8 +362,9 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   held back by anyone else's feedback it repeats. None of them counts when
   the PR's author wrote it or someone else edited it. Answerable reads every
   page of what it decides on, and fails rather than act on part. Give it its own
-  identity (the default `github-token` is fine): if it posts as the PR's
-  author, nothing on the PR holds back a finding. Each review carries a hidden
+  identity (the default `github-token` is fine), the same in the review and
+  replies jobs: if it posts as the PR's author, nothing on the PR holds back
+  a finding. Each review carries a hidden
   marker; set `marker-key` from a secret to sign it, and `tamper-check: fail`
   to fail `mode: replies` when someone else edits Answerable's reviews or
   comments, or deletes inline comments or overflow findings from one of its

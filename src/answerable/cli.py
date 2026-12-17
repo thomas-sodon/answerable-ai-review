@@ -67,7 +67,7 @@ import logging
 import os
 import sys
 import tomllib
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -1872,6 +1872,7 @@ def _run_replies(
         log.error("%s", _OVERFLOW_ANSWER_HELP)
         report.annotate("error", "overflow-help", _OVERFLOW_ANSWER_HELP)
     quiet = _note_non_blocking(unreplied_report, log, report)
+    _note_other_marker_writers(unreplied_report, log, report)
     withheld = _items(getattr(unreplied_report, "withheld", []), int)
     report.withheld_prs = withheld
 
@@ -1946,6 +1947,28 @@ def _note_non_blocking(unreplied_report: Any, log: logging.Logger, report: RunRe
             title=f"{handle} {finding.title}",
         ))
     return len(threads) + len(overflow)
+
+
+def _note_other_marker_writers(unreplied_report: Any, log: logging.Logger, report: RunReport) -> None:
+    """Warn once when blocking findings carry markers another account wrote
+    (:meth:`answerable.review.PRReviewer._other_marker_writers`)."""
+    writers = [w for w in _items(getattr(unreplied_report, "other_marker_writers", []), str) if w]
+    reviewer = getattr(unreplied_report, "reviewer_login", "")
+    if not writers or not isinstance(reviewer, str) or not reviewer:
+        return
+
+    def say(name: Callable[[str], str]) -> str:
+        return (
+            f"Findings on this pull request were posted by {', '.join(name(w) for w in writers)}, "
+            f"but this job's token belongs to {name(reviewer)}. Answerable reads a finding's "
+            "severity and pre-existing mark only from markers its own account wrote, so each "
+            "of these findings blocks at every fail-on. If the review job passes its own "
+            f"{name('github-token')}, pass the same one to this job."
+        )
+
+    message = say(str)
+    log.warning("%s", safe_log(message))
+    report.annotate("warning", "reviewer-account", message, note=say(md_code))
 
 
 def _answer_handle(finding: OverflowFinding) -> str:

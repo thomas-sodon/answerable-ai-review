@@ -1504,6 +1504,13 @@ class UnrepliedComments:
     # Other open pull requests at the same head commit that have blocking
     # unanswered findings (the same-head-commit guard).
     withheld: list[int] = field(default_factory=list)
+    # Who wrote the markers of blocking unanswered findings, when the
+    # reviewer (``reviewer_login``, the account of this run's token) wrote no
+    # marker on the pull request: most likely the review job runs under
+    # another token (:meth:`PRReviewer._other_marker_writers`).  Those
+    # markers are never trusted; this only says why every such finding blocks.
+    other_marker_writers: list[str] = field(default_factory=list)
+    reviewer_login: str = ""
 
 
 @dataclass(frozen=True)
@@ -5205,6 +5212,7 @@ class PRReviewer:
         counted = [c.body for c in comments if authors.counts(c.by)]
         acked = _parse_overflow_ack(counted)
         unanswered: list[tuple[OverflowFinding, bool]] = []
+        others_block = False
         for finding, (trusted, pre_list, own) in self._overflow_with_trust(reviews, ctx):
             # A line from someone else's body is answered only through the
             # handles of its own fields, never through the one it embeds, and
@@ -5215,6 +5223,7 @@ class PRReviewer:
             unanswered.append((finding, own))
             if self._overflow_line_blocks(finding, trusted=trusted, pre=pre_list):
                 audit.overflow.append(finding)
+                others_block = others_block or not own
             else:
                 audit.non_blocking_overflow.append(finding)
         if details:
@@ -5224,7 +5233,51 @@ class PRReviewer:
                 uncounted=[c.body for c in comments if not authors.counts(c.by)],
             )
             audit.tampering = self._tampering(pr_number, reviews, raw_threads, comments)
+            audit.other_marker_writers = self._other_marker_writers(
+                ctx, threads, reviews, audit.inline, overflow_blocks=others_block,
+            )
+            audit.reviewer_login = ctx.reviewer.login if ctx.reviewer is not None else ""
         return audit
+
+    @staticmethod
+    def _other_marker_writers(
+        ctx: TrustContext,
+        threads: list[ReviewThread],
+        reviews: list[ReviewRecord],
+        blocking: list[ReviewThread],
+        *,
+        overflow_blocks: bool,
+    ) -> list[str]:
+        """The accounts that wrote the markers of blocking unanswered findings,
+        when the reviewer wrote no marker on the pull request.
+
+        Only the reviewer's own markers are read (rule S3), and the reviewer
+        is the account of this run's token.  A review job that posts under
+        another token, its own app say, while the replies job keeps the
+        default one, writes markers the replies job never trusts: every
+        finding then blocks at every ``fail_on``, and ``pre_existing`` does
+        not apply.  Nothing here changes that; it only names the account.
+
+        *blocking* are the blocking unanswered threads; *overflow_blocks* says
+        whether a blocking *Additional findings* line came from a body by
+        someone else.  Empty when the reviewer is unknown, or wrote a finding
+        or review marker anywhere on the pull request (both jobs then likely
+        use its token).
+        """
+        if ctx.reviewer is None:
+            return []
+        marked = [
+            *((t.root_by, has_marker(t.body, FINDING_MARKER)) for t in threads),
+            *((r.by, has_marker(r.body, REVIEW_MARKER)) for r in reviews),
+        ]
+        if any(on and ctx.is_reviewer(by.author) for by, on in marked):
+            return []
+        writers = [
+            t.root_by.author for t in blocking if has_marker(t.body, FINDING_MARKER)
+        ]
+        if overflow_blocks:
+            writers.extend(r.by.author for r in reviews if has_marker(r.body, REVIEW_MARKER))
+        return sorted({w.login for w in writers if w is not None and not ctx.is_reviewer(w)})
 
     def _overflow_line_blocks(
         self, line: OverflowFinding, *, trusted: bool, pre: frozenset[str],

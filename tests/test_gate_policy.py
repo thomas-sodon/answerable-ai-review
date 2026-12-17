@@ -1028,6 +1028,57 @@ class TestOverflowShownHandle:
         assert self.SHOWN not in run.summary
 
 
+# -- The replies check: findings another account posted ----------------------------------------------
+
+
+# The review job's own app, when the replies job keeps the default token.
+REVIEW_APP = Actor("my-reviewer[bot]", True)
+
+
+class TestAnotherAccountsMarkers:
+    """The review job posted under another token than the replies job's.
+
+    Its markers are never trusted (rule S3), so every finding blocks at every
+    ``fail_on``; the audit names that account, so the log can say why."""
+
+    def test_threads_posted_by_another_account_block_and_are_named(self) -> None:
+        audit = _audit(_host([_thread(_root("nit", by=REVIEW_APP))]), fail_on="bug")
+        assert _counts(audit) == (1, 0, 0, 0)
+        assert audit.other_marker_writers == ["my-reviewer[bot]"]
+        assert audit.reviewer_login == REVIEWER.login
+
+    def test_overflow_lines_posted_by_another_account_block_and_are_named(self) -> None:
+        body = _review_body(_overflow_line("nit", 7))
+        audit = _audit(_host(reviews=[_review(body, written(REVIEW_APP))]), fail_on="bug")
+        assert _counts(audit) == (0, 0, 1, 0)
+        assert audit.other_marker_writers == ["my-reviewer[bot]"]
+
+    def test_each_account_is_named_once(self) -> None:
+        threads = [_thread(_root("nit", by=REVIEW_APP)), _thread(_root("suggestion", by=REVIEW_APP), tid="PRRT_2")]
+        body = _review_body(_overflow_line("nit", 7))
+        host = _host(threads, reviews=[_review(body, written(REVIEW_APP))])
+        assert _audit(host, fail_on="bug").other_marker_writers == ["my-reviewer[bot]"]
+
+    @pytest.mark.parametrize("host", [
+        pytest.param(_host([_thread(_root("nit", by=REVIEW_APP)), _thread(_root("nit"), tid="PRRT_2")]),
+                     id="the-reviewer-wrote-a-finding-marker-too"),
+        pytest.param(_host([_thread(_root("nit", by=REVIEW_APP))],
+                           reviews=[_review(_review_body(_overflow_line("bug", 7)))]),
+                     id="the-reviewer-wrote-a-review-marker-too"),
+        pytest.param(_host([_thread(_root("nit", by=REVIEW_APP), _reply())]), id="nothing-blocks"),
+        pytest.param(_host([_thread(_root("nit", by=REVIEW_APP, marker=None))]), id="no-marker"),
+    ])
+    def test_nothing_is_named(self, host: MagicMock) -> None:
+        assert _audit(host, fail_on="bug").other_marker_writers == []
+
+    def test_nothing_is_named_when_the_reviewer_is_unknown(self) -> None:
+        host = _host([_thread(_root("nit", by=REVIEW_APP))])
+        host.get_viewer.side_effect = GitHubError("no viewer")
+        audit = _audit(host, fail_on="bug")
+        assert _counts(audit) == (1, 0, 0, 0)
+        assert audit.other_marker_writers == []
+
+
 # -- The same-head-commit guard -----------------------------------------------------------------------
 
 
@@ -1973,3 +2024,22 @@ class TestCliReplies:
         run = _main(tmp_path, capsys, "--mode", "replies", "--no-fail-on-new-findings",
                     unreplied=UnrepliedComments(inline=[_review_thread()]))
         assert _outcome(run) == (1, "failed-unanswered", "unanswered_findings")
+
+    def test_findings_another_account_posted_get_one_warning(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        audit = UnrepliedComments(
+            inline=[_review_thread()], other_marker_writers=["my-reviewer[bot]"],
+            reviewer_login="github-actions[bot]",
+        )
+        run = _main(tmp_path, capsys, "--mode", "replies", "--fail-on", "bug", unreplied=audit)
+        assert _outcome(run) == (1, "failed-unanswered", "unanswered_findings")
+        (line,) = [w for w in run.out.splitlines() if "my-reviewer[bot]" in w]
+        assert line.startswith("::warning title=Answerable::")
+        assert "github-actions[bot]" in line
+        assert "github-token" in line
+        assert "my-reviewer[bot]" in run.summary
+
+    def test_no_warning_without_another_account(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(inline=[_review_thread()]))
+        assert "github-token" not in run.out
