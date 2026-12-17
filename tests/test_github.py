@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from answerable.github import GitHubClient, GitHubError
+from answerable.github import DiffTooLargeError, GitHubClient, GitHubError
 
 
 class TestListIssuesUsesRun:
@@ -143,6 +143,17 @@ class TestGetPrDiff:
 
         with patch("answerable.github.subprocess.run", side_effect=gh):
             assert GitHubClient(repo="owner/repo").get_pr_diff(42) == diff
+
+    def test_get_pr_diff_read_as_bytes_still_names_a_refused_diff(self) -> None:
+        error = subprocess.CalledProcessError(
+            1, ["gh", "pr", "diff", "42"], output=b"", stderr=b"HTTP 406: Sorry, the diff exceeded the maximum",
+        )
+        with (
+            patch("answerable.github.subprocess.run", side_effect=error),
+            pytest.raises(DiffTooLargeError) as caught,
+        ):
+            GitHubClient(repo="owner/repo").get_pr_diff(42)
+        assert caught.value.status == 406 and "the diff exceeded" in str(caught.value)
 
     def test_get_pr_diff_no_repo_omits_flag(self) -> None:
         """get_pr_diff omits --repo when no repo is configured."""
