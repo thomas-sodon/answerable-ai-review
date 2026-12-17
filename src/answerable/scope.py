@@ -30,8 +30,10 @@ from answerable.shard import ShardPlan, Truncation, chunk_paths, noise_reason, s
 EXCLUDE_REASONS: tuple[str, ...] = (
     "lockfile", "generated", "minified", "include-paths", "exclude-paths", "gitattributes",
 )
-# Why a file could not be reviewed: the run's limits, or GitHub.
-OMIT_REASONS: tuple[str, ...] = ("size", "max-files", "no-patch", "file-name", "api-limit")
+# Why a file could not be reviewed: the run's limits, GitHub, or (``--local``) git.
+OMIT_REASONS: tuple[str, ...] = (
+    "size", "max-files", "no-patch", "file-name", "api-limit", "no-diff",
+)
 
 # How each reason reads in a review body, the job summary and the log.
 REASON_TEXT: dict[str, str] = {
@@ -46,6 +48,7 @@ REASON_TEXT: dict[str, str] = {
     "no-patch": "no diff from GitHub",
     "file-name": "unusable file names",
     "api-limit": "past the files GitHub lists",
+    "no-diff": "no diff from git",
 }
 
 # File names listed in a review body's coverage lines.

@@ -117,7 +117,7 @@ class LocalDiff:
     head: str
     uncommitted: bool
     subjects: tuple[str, ...] = ()
-    # Untracked files left out of ``text``: ``(path, "size" | "max-files")``.
+    # Untracked files left out of ``text``: ``(path, "size" | "max-files" | "no-diff")``.
     omitted: tuple[tuple[str, str], ...] = ()
 
     @property
@@ -152,7 +152,10 @@ def _untracked(root: Path) -> tuple[str, list[tuple[str, str]]]:
     """Diffs that add each untracked, not ignored file (at most
     :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`),
     and the files left out: ``(path, "size")`` for one too large,
-    ``(path, "max-files")`` for those past the first files."""
+    ``(path, "max-files")`` for those past the first files, and
+    ``(path, "no-diff")`` for one git gives no diff of: a directory (a
+    nested repository, a symlink to a directory) or a file that cannot be
+    read."""
     names = sorted(
         n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n
     )
@@ -165,15 +168,30 @@ def _untracked(root: Path) -> tuple[str, list[tuple[str, str]]]:
     for name in names[:MAX_UNTRACKED_FILES]:
         path = root / name
         try:
-            if not path.is_symlink() and path.stat().st_size > MAX_UNTRACKED_BYTES:
+            # git diffs no directory against /dev/null: it would diff a file
+            # named "null" inside it, if there is one, or nothing.
+            if path.is_dir():
+                diff = ""
+            elif not path.is_symlink() and path.stat().st_size > MAX_UNTRACKED_BYTES:
                 logger.warning("Untracked file %s is larger than 1 MB; not reviewed", name)
                 omitted.append((name, "size"))
                 continue
+            else:
+                # git exits 1 both for a diff and when it cannot read the file.
+                diff = _git(
+                    ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
+                    ok=(0, 1),
+                )
         except OSError:
+            diff = ""
+        if not diff:
+            logger.warning(
+                "git gives no diff of the untracked %s (a directory, such as a nested "
+                "repository, or a file it cannot read); not reviewed", name,
+            )
+            omitted.append((name, "no-diff"))
             continue
-        parts.append(_git(
-            ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root, ok=(0, 1),
-        ))
+        parts.append(diff)
     omitted += [(name, "max-files") for name in names[MAX_UNTRACKED_FILES:]]
     return "".join(parts), omitted
 

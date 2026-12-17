@@ -120,6 +120,49 @@ class TestDiff:
         assert diff.coverage == Coverage(files=2, omitted=list(diff.omitted))
         assert not diff.coverage.complete
 
+    def test_untracked_entries_git_cannot_diff_are_in_the_coverage(
+        self, repo: Path, tmp_path: Path,
+    ) -> None:
+        # A nested repository, a symlink to a directory and a file that
+        # cannot be read give no diff: they are not reviewed, never dropped.
+        nested = repo / "vendored"
+        nested.mkdir()
+        _git(nested, "init", "-q")
+        (nested / "x.py").write_text("evil()\n")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "null").write_text("not in the repository\n")
+        (repo / "linked").symlink_to(outside, target_is_directory=True)
+        (repo / "file-link").symlink_to("app.py")
+        (repo / "ok.py").write_text("x = 1\n")
+        locked = repo / "locked.py"
+        locked.write_text("y = 2\n")
+        locked.chmod(0)
+        try:
+            diff = local_diff(repo, uncommitted=True)
+        finally:
+            locked.chmod(0o644)
+        assert "+x = 1" in diff.text and "+++ b/file-link" in diff.text
+        assert "evil()" not in diff.text and "not in the repository" not in diff.text
+        omitted = dict(diff.omitted)
+        assert omitted["vendored/"] == omitted["linked"] == "no-diff"
+        if os.geteuid() != 0:  # root reads any file
+            assert omitted["locked.py"] == "no-diff"
+        assert not diff.coverage.complete and diff.coverage.files == len(diff.omitted)
+
+    def test_an_untracked_file_that_cannot_be_examined_is_in_the_coverage(self, repo: Path) -> None:
+        (repo / "gone.py").write_text("x = 1\n")
+        real_stat = Path.stat
+
+        def stat(self: Path, **kwargs: Any) -> os.stat_result:
+            if self.name == "gone.py":
+                raise FileNotFoundError(self)
+            return real_stat(self, **kwargs)
+
+        with patch.object(Path, "stat", stat):
+            diff = local_diff(repo, uncommitted=True)
+        assert diff.omitted == (("gone.py", "no-diff"),)
+
     def test_a_committed_diff_leaves_nothing_out(self, repo: Path) -> None:
         (repo / "big.txt").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
         diff = local_diff(repo)
@@ -306,6 +349,22 @@ class TestCli:
         assert code == 1
         assert json.loads(out)["result"] == "failed-incomplete"
         assert record is not None and record["result"] == "failed-incomplete"
+
+    def test_an_untracked_nested_repository_makes_the_review_incomplete(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        nested = repo / "vendored"
+        nested.mkdir()
+        _git(nested, "init", "-q")
+        (nested / "x.py").write_text("evil()\n")
+        code, out, reviewer_class, record = _main(repo, "--uncommitted", "--json")
+        assert code == 0 and json.loads(out)["complete"] is False
+        listed = reviewer_class.return_value.review_local.await_args.kwargs["listed"]
+        assert listed.omitted == [("vendored/", "no-diff")]
+        assert record is not None and record["not_reviewed"] == {"no-diff": 1}
+        assert "no diff from git: 1" in caplog.text
+        code, out, _, _ = _main(repo, "--uncommitted", "--json", "--fail-on-incomplete")
+        assert code == 1 and json.loads(out)["result"] == "failed-incomplete"
 
     def test_json_output_cannot_issue_workflow_commands(self, repo: Path) -> None:
         # The runner reads "##[cmd]" anywhere in a stdout line; entities decode to it.

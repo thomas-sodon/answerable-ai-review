@@ -121,7 +121,7 @@ from answerable.review import (
 )
 from answerable.sanitize import SafeLogFormatter, safe_json, safe_lines, safe_log, scrub_secrets
 from answerable.sarif import sarif_document, unlocated_findings
-from answerable.scope import REASON_TEXT, Coverage
+from answerable.scope import OMIT_REASONS, REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
 from answerable.skip import decide_skip, skip_rules_set
@@ -1132,10 +1132,7 @@ def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
     if coverage.complete:
         return
     limits = {"size", "max-files"}
-    parts = [
-        f"{REASON_TEXT[reason]}: {n}" for reason, n in reasons.items()
-        if reason in limits or reason in ("no-patch", "file-name", "api-limit")
-    ]
+    parts = [f"{REASON_TEXT[reason]}: {n}" for reason, n in reasons.items() if reason in OMIT_REASONS]
     if coverage.truncated:
         parts.append(f"reviewed in part: {len(coverage.truncated)}")
     message = f"The review did not read every changed file in full ({', '.join(parts)})."
@@ -1143,6 +1140,8 @@ def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
         message += " Raise max-diff-chars or max-files, or set max-shards above 1, to review more."
     if {"no-patch", "file-name", "api-limit"} & reasons.keys():
         message += " GitHub gave no diff for some files, so they were not reviewed."
+    if "no-diff" in reasons:
+        message += " git gave no diff for some untracked files, so they were not reviewed."
     log.warning("%s", message)
     report.annotate("warning", "coverage", message)
 

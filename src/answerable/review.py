@@ -2434,7 +2434,10 @@ class PRReviewer:
             result = await self._review_diff(0, diff, fix_check=False, listed=listed)
         elif listed is not None and listed.not_reviewed:
             result = ReviewResult(
-                summary="Nothing to review: every changed file was over the size or file limits.",
+                summary=(
+                    "Nothing to review: every changed file was over the size or file limits, "
+                    "or git gave no diff of it."
+                ),
                 coverage=listed, whole_diff=listed.complete,
             )
         else:

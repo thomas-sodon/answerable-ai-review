@@ -391,7 +391,8 @@ a Claude credential like any review.
 
 An untracked file over 1 MB, or past the first 1,000 by name, is *not reviewed*
 ([What the review covered](#what-the-review-covered)): the review is incomplete, and with `fail-on-incomplete` the run
-fails.
+fails. So is an untracked entry git gives no diff of (*no diff from git*): a directory, such as a nested repository
+or a symlink to a directory, or a file that can't be read.
 
 Settings come from the flags, the `ANSWERABLE_*` environment and the local
 settings file (`ANSWERABLE_CONFIG`, else `answerable.toml` at the top of the
@@ -890,7 +891,7 @@ The run tracks every file the review didn't read in full:
 
 - *left out*: by the rules above. These don't make the review incomplete.
 - *not reviewed*: past `max_files` or the size limits, or with no diff from GitHub (see below); with
-  `--local --uncommitted`, an untracked file over 1 MB or past the first 1,000.
+  `--local --uncommitted`, an untracked file over 1 MB or past the first 1,000, or one git gives no diff of.
 - *reviewed in part*: cut short at the size limits, marked `[truncated]` where its text stops.
 
 A posted review ends with a line such as `**Not reviewed:** 3 files (lockfiles: 1, over the size limits: 2): …`,
@@ -1534,10 +1535,10 @@ review:
 | `non_blocking_unanswered` | Unanswered findings in `replies` mode that do not block |
 | `withheld` | Other open pull requests at the same head commit with blocking unanswered findings (`replies` mode) |
 | `error_allowed` | What `on-error: warn` allowed: `anthropic`, `github` or `credential`; `null` otherwise |
-| `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, or with no diff from GitHub. `null` if no review ran |
+| `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, with no diff from GitHub, or untracked files `--local --uncommitted` left out. `null` if no review ran |
 | `excluded_files` | Changed files the [diff scope](#diff-scope) rules left out; `null` if no review ran |
 | `truncated_files` | Files reviewed in part; `null` if no review ran |
-| `not_reviewed` | Files not reviewed, counted by reason: `lockfile`, `generated`, `minified`, `include-paths`, `exclude-paths`, `gitattributes`, `size`, `max-files`, `no-patch`, `file-name`, `api-limit` |
+| `not_reviewed` | Files not reviewed, counted by reason: `lockfile`, `generated`, `minified`, `include-paths`, `exclude-paths`, `gitattributes`, `size`, `max-files`, `no-patch`, `file-name`, `api-limit`, `no-diff` (`--local`: git gave no diff of an untracked entry) |
 | `coverage_complete` | `true` when the review read every file it didn't leave out, in full; `null` if no review ran |
 | `skipped_reason` | Why the review was [skipped](#skipping-a-review): `draft`, `base-branch`, `missing-label`, `label` or `author`; `null` when it wasn't |
 | `config_source` | Where the settings file came from: `default-branch`, `local`, or `none` (no file, or it did not parse) |
