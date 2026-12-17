@@ -368,6 +368,10 @@ answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
 [Configuration](#configuration).
 
+A flag may be shortened to a prefix that no other flag starts with. A prefix that named a v0.2.0 flag still names it
+when a newer flag starts with it too: `--max-f` is `--max-files`, not `--max-findings`, and `--skip-d` is
+`--skip-dedupe`. Scripts should spell flags out in full.
+
 In `replies` mode `--dry-run` has no effect and no diff review is run.
 
 ## Local review

@@ -353,8 +353,32 @@ _INCOMPLETE_EFFECTS = {
 }
 
 
+# The flags of v0.2.0.  argparse takes any prefix only one flag starts with,
+# so a prefix v0.2.0 took could become ambiguous when a newer flag shares it
+# (``--max-f``: ``--max-files`` and ``--max-findings``); :class:`_Parser`
+# keeps it naming the v0.2.0 flag.
+_V020_FLAGS = frozenset({
+    "--repo", "--pr", "--max-diff-chars", "--max-files", "--max-shards", "--gh-timeout",
+    "--dry-run", "--require-comment-replies", "--skip-verification", "--skip-dedupe",
+    "--skip-resolve-fixed", "--run-record",
+})
+
+
+class _Parser(argparse.ArgumentParser):
+    """An argument parser that reads a shortened v0.2.0 flag as v0.2.0 did."""
+
+    def _get_option_tuples(
+        self, option_string: str,
+    ) -> list[tuple[argparse.Action, str, str | None]]:
+        # The flags that *option_string* may shorten.  Each tuple starts
+        # (action, option string, ...) on every supported Python.
+        tuples = super()._get_option_tuples(option_string)
+        legacy = [t for t in tuples if t[1] in _V020_FLAGS]
+        return legacy if len(tuples) > 1 and len(legacy) == 1 else tuples
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="AI code review for PRs")
+    parser = _Parser(description="AI code review for PRs")
     parser.add_argument("--repo", help="GitHub repo (owner/repo); required")
     parser.add_argument(
         "--pr", type=int,

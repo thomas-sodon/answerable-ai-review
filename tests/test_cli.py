@@ -1069,6 +1069,98 @@ class TestMaxShards:
         assert self._run([*BASE_ARGV, "--max-shards", "4"], {"max_shards": 3}) == 4
 
 
+# The v0.2.0 flags, each with the arguments it takes and the value it sets.
+_V020_FLAGS: dict[str, tuple[list[str], str, object]] = {
+    "--repo": (["o/r"], "repo", "o/r"),
+    "--pr": (["7"], "pr", 7),
+    "--max-diff-chars": (["5"], "max_diff_chars", 5),
+    "--max-files": (["5"], "max_files", 5),
+    "--max-shards": (["5"], "max_shards", 5),
+    "--gh-timeout": (["5"], "gh_timeout", 5),
+    "--dry-run": ([], "dry_run", True),
+    "--require-comment-replies": ([], "require_comment_replies", True),
+    "--skip-verification": ([], "verify_findings", False),
+    "--skip-dedupe": ([], "dedupe_findings", False),
+    "--skip-resolve-fixed": ([], "resolve_fixed_threads", False),
+    "--run-record": (["out.json"], "run_record", "out.json"),
+}
+
+
+def _v020_prefixes() -> list[tuple[str, str]]:
+    """Every shortened form v0.2.0 accepted: a prefix of exactly one of its flags."""
+    return [
+        (flag[:n], flag)
+        for flag in _V020_FLAGS
+        for n in range(3, len(flag))
+        if [other for other in _V020_FLAGS if other.startswith(flag[:n])] == [flag]
+    ]
+
+
+class TestV020FlagAbbreviations:
+    """A shortened flag v0.2.0 accepted still names the same flag."""
+
+    @pytest.mark.parametrize(("prefix", "flag"), _v020_prefixes())
+    def test_v020_prefix_names_its_flag(self, prefix: str, flag: str) -> None:
+        extra, dest, value = _V020_FLAGS[flag]
+        args = review_pr_mod._build_parser().parse_args([prefix, *extra])
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize(
+        ("argv", "dest", "value"),
+        [
+            (["--max-f", "5"], "max_files", 5),
+            (["--max-f=5"], "max_files", 5),
+            (["--skip-d"], "dedupe_findings", False),
+            (["--require"], "require_comment_replies", True),
+            (["--rep", "o/r"], "repo", "o/r"),
+            (["--p", "7"], "pr", 7),
+            (["--g", "9"], "gh_timeout", 9),
+            (["--d"], "dry_run", True),
+        ],
+    )
+    def test_prefix_newer_flags_share(self, argv: list[str], dest: str, value: object) -> None:
+        args = review_pr_mod._build_parser().parse_args(argv)
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize(
+        ("argv", "dest", "value"),
+        [
+            (["--max-fin", "3"], "max_findings", 3),
+            (["--skip-dr"], "skip_drafts", True),
+            (["--require-l", "x"], "require_labels", "x"),
+            (["--repl", "c"], "replies_check_name", "c"),
+        ],
+    )
+    def test_newer_flags_keep_their_prefixes(
+        self, argv: list[str], dest: str, value: object,
+    ) -> None:
+        args = review_pr_mod._build_parser().parse_args(argv)
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize("prefix", ["--re", "--de"])
+    def test_other_ambiguous_prefixes_stay_ambiguous(
+        self, prefix: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit) as exc:
+            review_pr_mod._build_parser().parse_args([prefix, "x"])
+        assert exc.value.code == 2
+        assert "ambiguous option" in capsys.readouterr().err
+
+    def test_shortened_flag_reaches_the_review(self) -> None:
+        result = FakeResult(summary="clean", findings=[])
+        with (
+            patch.object(sys, "argv", ["answerable", "--rep", "owner/repo", "--p", "1",
+                                       "--max-f", "5"]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.cli.PRReviewer") as mock_cls,
+            patch("answerable.cli.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.run.return_value = result
+            mock_cls.return_value.post_review.return_value = _post_result()
+            review_pr_mod.main()
+        assert mock_cls.call_args.kwargs["max_files"] == 5
+
+
 class TestActionMaxShards:
     """action.yml declares max-shards and passes it through like max-files."""
 
