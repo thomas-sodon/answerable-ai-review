@@ -270,6 +270,18 @@ inputs:
     description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
     required: false
     default: ""
+  findings-file:
+    description: "Absolute path of a JSON file to write every finding of the review to, with what became of it (posted, suppressed, refuted, revised, a duplicate) and why, such as a file in runner.temp. Must lead outside the working directory and the context paths. Written only when a review ran. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Absolute path of a SARIF 2.1.0 file to write the review's standing findings to, for github/codeql-action/upload-sarif, such as a file in runner.temp. Must lead outside the working directory and the context paths. Written only when a review ran. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
+  debug-transcript-dir:
+    description: "Absolute path of a directory to write each Claude session's messages to, one JSONL file per session, for debugging. Must lead outside the working directory and the context paths. The files hold the prompts, the pull request's text and diff and the files the model read, with credentials scrubbed: do not upload them from a pull request run on a public repository. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
   full-review:
     description: "'true' always reviews the diff afresh. 'false' lets a review on a pull_request event, at its first attempt and with marker-key set, carry forward the verdict of the last complete review of the same diff and start no Claude session. Empty means the settings file decides, else false."
     required: false
@@ -325,6 +337,12 @@ outputs:
   skipped-reason:
     description: "Why the review was skipped: draft, base-branch, missing-label, label or author. Empty when it was not."
     value: ${{ steps.answerable.outputs.skipped-reason }}
+  findings-file-path:
+    description: The findings file written (findings-file). Empty if none was written.
+    value: ${{ steps.answerable.outputs.findings-file-path }}
+  sarif-file-path:
+    description: The SARIF file written (sarif-file). Empty if none was written.
+    value: ${{ steps.answerable.outputs.sarif-file-path }}
 
 runs:
   using: composite
@@ -411,6 +429,9 @@ runs:
         INPUT_CONTEXT_PATHS: ${{ inputs.context-paths }}
         INPUT_CONTEXT_PATHS_ON_FORKS: ${{ inputs.context-paths-on-forks }}
         INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
+        INPUT_FINDINGS_FILE: ${{ inputs.findings-file }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_DEBUG_TRANSCRIPT_DIR: ${{ inputs.debug-transcript-dir }}
         INPUT_FULL_REVIEW: ${{ inputs.full-review }}
         INPUT_REVIEW_CHECK_NAME: ${{ inputs.review-check-name }}
         INPUT_REPLIES_CHECK_NAME: ${{ inputs.replies-check-name }}
@@ -552,6 +573,9 @@ runs:
         [ -n "$INPUT_CONTEXT_PATHS" ] && args+=(--context-paths="$INPUT_CONTEXT_PATHS")
         bool_arg context-paths-on-forks "$INPUT_CONTEXT_PATHS_ON_FORKS"
         bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
+        [ -n "$INPUT_FINDINGS_FILE" ] && args+=(--findings-file="$INPUT_FINDINGS_FILE")
+        [ -n "$INPUT_SARIF_FILE" ] && args+=(--sarif-file="$INPUT_SARIF_FILE")
+        [ -n "$INPUT_DEBUG_TRANSCRIPT_DIR" ] && args+=(--debug-transcript-dir="$INPUT_DEBUG_TRANSCRIPT_DIR")
         bool_arg full-review "$INPUT_FULL_REVIEW"
         [ -n "$INPUT_REVIEW_CHECK_NAME" ] && args+=(--review-check-name="$INPUT_REVIEW_CHECK_NAME")
         [ -n "$INPUT_REPLIES_CHECK_NAME" ] && args+=(--replies-check-name="$INPUT_REPLIES_CHECK_NAME")

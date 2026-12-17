@@ -76,6 +76,7 @@ class TestOutputs:
             "posted-count": "2", "blocking-count": "2", "unanswered-count": "",
             "omitted-files-count": "", "cost-usd": "0.1235", "reviewed-sha": "",
             "run-record-path": "/tmp/r x.json", "skipped-reason": "",
+            "findings-file-path": "", "sarif-file-path": "",
         }
 
     def test_nothing_written_without_the_variable(self, tmp_path: Path) -> None:

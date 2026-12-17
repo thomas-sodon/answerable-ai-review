@@ -14,12 +14,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from answerable.caps import RunBudget
 from answerable.provider import provider_problems, session_env
 from answerable.sdk import REVIEW_EFFORT, REVIEW_MODEL, Effort, QueryOptions, RunStats
 from answerable.settings import Settings
+
+if TYPE_CHECKING:
+    from answerable.transcripts import TranscriptLog
 
 Pass = Literal["review", "verify", "dedupe", "fix-check"]
 
@@ -41,6 +44,8 @@ class SessionPlan:
     env: Mapping[str, str] = field(default_factory=dict)
     # Context directories every session may also read (answerable.contextdirs).
     add_dirs: tuple[str, ...] = ()
+    # Where every session's messages are written (debug_transcript_dir).
+    transcripts: TranscriptLog | None = field(default=None, compare=False)
 
     def model_for(self, kind: Pass) -> str:
         """The model a session of *kind* runs on."""
@@ -72,6 +77,8 @@ class SessionPlan:
             budget_share=max(share, 1),
             stats=stats,
             add_dirs=self.add_dirs,
+            transcript=self.transcripts,
+            transcript_label=kind,
         )
 
 
@@ -86,9 +93,15 @@ def setting_problems(settings: Settings) -> list[str]:
     return problems
 
 
-def plan_sessions(settings: Settings, *, add_dirs: tuple[str, ...] = ()) -> SessionPlan:
+def plan_sessions(
+    settings: Settings,
+    *,
+    add_dirs: tuple[str, ...] = (),
+    transcripts: TranscriptLog | None = None,
+) -> SessionPlan:
     """The session plan for *settings*; every session may also read *add_dirs*,
-    which must already be checked (:func:`answerable.contextdirs.resolve_context_dirs`).
+    which must already be checked (:func:`answerable.contextdirs.resolve_context_dirs`),
+    and writes its messages to *transcripts* when given.
 
     Raises :class:`SetupError` when the settings cannot work: a provider
     other than ``anthropic`` without ``model``, or ``fallback_model`` equal
@@ -112,6 +125,7 @@ def plan_sessions(settings: Settings, *, add_dirs: tuple[str, ...] = ()) -> Sess
         timeout_seconds=minutes * 60.0 if minutes > 0 else None,
         env=session_env(settings),
         add_dirs=tuple(add_dirs),
+        transcripts=transcripts,
     )
 
 

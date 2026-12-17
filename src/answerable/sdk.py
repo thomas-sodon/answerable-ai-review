@@ -15,7 +15,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk import query as _query
@@ -36,6 +36,9 @@ from claude_agent_sdk.types import (
 )
 
 from answerable.caps import RunBudget, SessionCapError, cap_of_subtype
+
+if TYPE_CHECKING:
+    from answerable.transcripts import TranscriptLog
 
 logger = logging.getLogger("answerable")
 
@@ -270,6 +273,10 @@ class QueryOptions:
     budget_share: int = 1  # Sessions starting together that split the budget
     # Directories outside cwd the session may read (checked context_paths only).
     add_dirs: tuple[str, ...] = ()
+    # Where each attempt's messages are written (debug_transcript_dir), and
+    # the session's kind for the file's name.
+    transcript: TranscriptLog | None = None
+    transcript_label: str = "session"
 
 
 @dataclass
@@ -506,6 +513,16 @@ async def query(
 
         stats.sessions += 1
         last: ResultMessage | None = None
+        transcript = opts.transcript.start(opts.transcript_label) if opts.transcript is not None else None
+        if transcript is not None:
+            transcript.write(
+                "start", kind=opts.transcript_label, attempt=attempt + 1,
+                model=opts.model, fallback_model=opts.fallback_model, effort=opts.effort,
+                max_turns=opts.max_turns, max_budget_usd=attempt_opts.get("max_budget_usd"),
+                timeout_seconds=opts.timeout_seconds, structured=opts.output_format is not None,
+                system=system, prompt=prompt,
+            )
+        failure: str | None = "interrupted"
         try:
             tool_calls: list[ToolCall] = []
             tool_call_by_id: dict[str, ToolCall] = {}
@@ -517,6 +534,8 @@ async def query(
             try:
                 async with deadline if deadline is not None else contextlib.nullcontext():
                     async for message in messages:
+                        if transcript is not None:
+                            transcript.message(message)
                         if isinstance(message, AssistantMessage):
                             seen = len(tool_calls)
                             _process_content_blocks(
@@ -566,6 +585,7 @@ async def query(
                     "timeout", f"no result within {opts.timeout_seconds:g}s",
                 )) from None
 
+            failure = None
             if last is None:
                 return QueryResult(
                     response="", tool_calls=tool_calls, usage=usage,
@@ -574,6 +594,7 @@ async def query(
             cap = cap_of_subtype(last.subtype) if last.is_error else None
             if cap is not None:
                 # The CLI reported the cap but did not end with an error.
+                failure = "SessionCapError"
                 raise _session_cap(stats, SessionCapError(cap, f"after {last.num_turns} turn(s)"))
 
             usage.total_cost_usd = last.total_cost_usd
@@ -603,9 +624,11 @@ async def query(
                 structured_output=last.structured_output,
                 models=_served_models(last)[0],
             )
-        except (DisallowedToolError, SessionCapError):
+        except (DisallowedToolError, SessionCapError) as exc:
+            failure = type(exc).__name__
             raise
         except Exception as exc:
+            failure = type(exc).__name__
             # The SDK raises ResultError (with the result's subtype) after a
             # session the CLI stopped at a cap; older SDKs a plain ProcessError
             # after the error result.  Neither is worth a retry.
@@ -632,6 +655,8 @@ async def query(
                 raise
             attempt += 1
         finally:
+            if transcript is not None:
+                transcript.close(failure)
             if last is not None:
                 if last.total_cost_usd is not None:
                     stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd

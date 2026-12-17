@@ -225,6 +225,21 @@ def validate_context_paths(values: list[str]) -> str | None:
     return None
 
 
+def validate_export_path(value: str) -> str | None:
+    """Return why *value* is not empty or an absolute path to write to, or ``None``.
+
+    Only the form is checked here; :mod:`answerable.exports` checks where the
+    path leads before the run starts.
+    """
+    if not value:
+        return None
+    if len(value) > 4096 or _has_control(value):
+        return "not a path of up to 4096 characters without control characters"
+    if not value.startswith("/"):
+        return "not an absolute path; give one outside the working directory, such as under $RUNNER_TEMP"
+    return None
+
+
 def validate_language(value: str) -> str | None:
     """Return why *value* is not empty or the name of a language, or ``None``."""
     if len(value) > 64 or not all(ch.isalnum() or ch in " -_().,'" for ch in value):
@@ -745,6 +760,32 @@ SPECS: tuple[SettingSpec, ...] = (
         help=(
             "Run even when credentials are readable in the working directory, "
             "where the model can read them (unsafe)"
+        ),
+    ),
+    # -- Exports (flags and environment only; answerable.exports) --------------
+    SettingSpec(
+        "findings_file", "str", "", file_ok=False, input="findings-file",
+        validate=validate_export_path, metavar="PATH",
+        help=(
+            "Write every finding of the review, and what became of it, to this JSON "
+            "file: an absolute path outside the working directory (empty = none)"
+        ),
+    ),
+    SettingSpec(
+        "sarif_file", "str", "", file_ok=False, input="sarif-file",
+        validate=validate_export_path, metavar="PATH",
+        help=(
+            "Write the review's standing findings to this SARIF 2.1.0 file, for code "
+            "scanning: an absolute path outside the working directory (empty = none)"
+        ),
+    ),
+    SettingSpec(
+        "debug_transcript_dir", "str", "", file_ok=False, input="debug-transcript-dir",
+        validate=validate_export_path, metavar="DIR",
+        help=(
+            "Write each Claude session's messages to a JSONL file in this directory, "
+            "for debugging: an absolute path outside the working directory. The files "
+            "hold code and pull request text (empty = none)"
         ),
     ),
 )

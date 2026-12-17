@@ -260,6 +260,7 @@ answerable --repo owner/repo --pr 42 --skip-drafts               # don't review 
 answerable --repo owner/repo --pr 42 --profile quiet             # post fewer, surer findings
 answerable --local                                       # review this branch's commits, post nothing
 answerable --local --uncommitted --json                  # review the working tree, print JSON
+answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also write a SARIF file
 ```
 
 | Option | Default | Meaning |
@@ -336,6 +337,9 @@ answerable --local --uncommitted --json                  # review the working tr
 | `--context-paths DIRS` | none | Directories outside the working directory that the sessions may also read, comma or newline separated |
 | `--context-paths-on-forks`, `--no-context-paths-on-forks` | off | Give the sessions `--context-paths` for pull requests from forks too |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
+| `--findings-file PATH` | none | Write every finding of the review, and what became of it, to this JSON file. An absolute path outside the working directory and the context paths. See [Exports](#exports) |
+| `--sarif-file PATH` | none | Write the review's standing findings to this SARIF 2.1.0 file. An absolute path, as for `--findings-file` |
+| `--debug-transcript-dir DIR` | none | Write each Claude session's messages to a JSONL file in this directory, for debugging. An absolute path, as for `--findings-file`. The files hold code and pull request text |
 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
 [Configuration](#configuration).
@@ -384,7 +388,9 @@ The output is the summary and the findings, after the noise settings and
 The exit code follows [`fail_on`](#gate-policy), `fail_on_new_findings`,
 `observe` and `fail_on_incomplete` as a review's would, with the findings shown
 counting as posted: 1 when one blocks. `--run-record` works; the record's
-`mode` is `local`.
+`mode` is `local`. So do the [exports](#exports): `--findings-file`,
+`--sarif-file` and `--debug-transcript-dir`, with paths outside the
+repository.
 
 ## Comment commands
 
@@ -1258,8 +1264,9 @@ exits `0` (result `carried-forward`).
 
 In review mode, dry runs and `--local`, these also exit `1` before any session starts: model or provider settings that cannot
 work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), no Anthropic
-credential given to the action, and credentials readable in the working directory (see
-[Claude sessions](#claude-sessions)). A [skip rule](#skipping-a-review) that holds is checked first and exits `0`. So does a review session, or a part of a
+credential given to the action, credentials readable in the working directory (see
+[Claude sessions](#claude-sessions)), a context path that can't be used, and an export path that may not
+be written ([Exports](#exports)). A [skip rule](#skipping-a-review) that holds is checked first and exits `0`. So does a review session, or a part of a
 split review, that reaches a [session cap](#models-effort-and-caps).
 
 Invalid or missing arguments exit `2` (standard `argparse` behaviour).
@@ -1381,7 +1388,7 @@ review:
 | `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings, blocking or not, in `replies` mode; `null` if the run failed first |
@@ -1414,11 +1421,160 @@ review:
 | `event` | `GITHUB_EVENT_NAME`, such as `pull_request` or `merge_group`; `null` outside GitHub Actions and with `--local` |
 | `carried_forward_from` | The database ID of the review whose verdict was [carried forward](#carrying-a-verdict-forward); `null` when none was |
 | `command`, `command_result` | The [comment command](#comment-commands) (`review`, `recheck` or `help`) and how it ended; `null` outside `--mode command` |
+| `exports` | The [export](#exports) files written: `findings-file`, `sarif-file`, neither or both |
+| `transcript_files` | Session transcripts written to `debug-transcript-dir` |
 | `sdk_version`, `claude_code_version` | Versions of the Claude Agent SDK and of the Claude Code CLI it bundles |
 
 It holds no code, prompts, finding text, error messages or credentials. If it
 can't be written, the run logs a warning and its result doesn't change. A run
 that is killed, for example by a cancelled job, may leave none.
+
+## Exports
+
+Three files a run can also write, each off by default and set only by a flag,
+an `ANSWERABLE_*` variable or an action input, never by a settings file:
+
+| Setting | Writes |
+|---|---|
+| `findings_file` | [The findings file](#the-findings-file): every finding of the review, and what became of it |
+| `sarif_file` | [The SARIF file](#the-sarif-file): the review's standing findings, for code scanning |
+| `debug_transcript_dir` | [Session transcripts](#session-transcripts): each Claude session's messages |
+
+Each value must be an absolute path, such as one under `$RUNNER_TEMP` (in the
+action, `${{ runner.temp }}`). Before any session starts, the run follows every
+symlink in it, and stops with exit `1` (`failure_reason` `export_path`) if it
+leads into the working directory or into a directory `context_paths` names,
+whether or not this run gives the sessions that directory: the sessions read
+those, so a later session could read an export, and the checkout comes from
+the pull request. It also stops when the path is not a regular file (for the
+transcripts, a directory), when the findings file and the SARIF file are the
+same file, or when either is the run record. A missing directory is made,
+readable only by the runner's user. The path is checked again just before the
+file is written, and a file is never written through a symlink.
+
+The findings file and the SARIF file are written when the run ends, and only
+after a review produced a result: a skipped run, a [carried-forward
+verdict](#carrying-a-verdict-forward), `--mode replies`, `--mode command` and a
+run that failed before the review's result write neither. A run that failed
+while posting writes them, with its findings `unposted`. A file that can't be
+written is logged as a warning, and the run's result doesn't change. The
+[outputs](#action-outputs) `findings-file-path` and `sarif-file-path` name the
+files written.
+
+### The findings file
+
+One JSON object, `version` 1:
+
+```json
+{"version": 1, "answerable_version": "0.2.0", "mode": "review", "repo": "owner/repo",
+ "pr": 42, "head_sha": "<sha>", "result": "failed-findings", "complete": true,
+ "summary": "...", "counts": {"posted": 1, "refuted": 1, "...": 0},
+ "findings": [{"status": "posted", "reason": null, "file": "app.py", "line": 12,
+   "severity": "bug", "category": "logic", "confidence": "high", "pre_existing": false,
+   "rule": null, "title": "...", "description": "...", "fix_plan": "...",
+   "trigger": "...", "suggested_code": null}],
+ "revised": [{"original": {"...": "..."}, "revised": {"...": "..."}, "reason": "..."}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `mode` | `review`, `dry-run` or `local` |
+| `repo`, `pr` | `null` with `--local` |
+| `head_sha` | The commit the review read; `null` if unknown |
+| `result` | The run record's `result` |
+| `complete` | Whether the review read the whole diff, and every pass after it finished |
+| `summary` | The review's summary |
+| `counts` | Findings by `status`, every status listed |
+| `findings` | Every finding, in this order: the review's findings, the bugs dedupe found persisting on resolved threads, the findings the noise settings held back, the duplicates and the refuted |
+| `revised` | Each correction verification made: the finding as reported, as revised (also in `findings`), and why |
+
+Each finding has the fields of the finding schema ([What a finding says](#what-a-finding-says)): `file`,
+`line` (`0` if none), `severity`, `category`, `confidence` (`null` if not verified), `pre_existing`, `rule`,
+`title`, `description`, `fix_plan`, `trigger` and `suggested_code`. Then `status`, `reason`, and for some
+statuses `refutation_rule` (the exclusion or learning a refutation cites) and `repeats` (the feedback a
+duplicate repeats, or the thread a persisting bug was found on):
+
+| `status` | Meaning | `reason` |
+|---|---|---|
+| `posted` | Posted as a new comment, or an *Additional findings* line | `null` |
+| `reopened` | A bug replied to on its resolved or outdated thread, which was reopened | dedupe's, for a persisting bug |
+| `existing-thread` | Not posted: one of Answerable's open threads already raises it | `null` |
+| `tracked` | Not posted: an open issue tracks it | `null` |
+| `escalated` | Not posted: disputed on its thread, so escalated to an issue | `null` |
+| `capped` | Not posted: past `max_findings` | `null` |
+| `unposted` | Not posted: the run ended before posting | dedupe's, for a persisting bug |
+| `suppressed` | Held back by the [noise settings](#findings-and-noise) | `min-severity`, `min-confidence`, `ignore-categories` or `pre-existing` |
+| `duplicate` | Repeats feedback already on the pull request | dedupe's |
+| `refuted` | Verification disproved it | the verifier's |
+
+In a dry run, `posted`, `reopened`, `existing-thread`, `tracked` and `capped` say what a real run would do; a dry
+run escalates nothing. With `--local`, `posted` means shown.
+
+The text is the cleaned Markdown Answerable posts ([Cleaning model text](#cleaning-model-text)), so `<` reads
+`&lt;`, with credentials scrubbed again and control characters but newline and tab removed. `file`, `title` and
+`trigger` are one line each. The file holds the pull request's code and text: treat it as you treat the job log.
+
+### The SARIF file
+
+A SARIF 2.1.0 log with one run, for [code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file).
+It holds one result for each finding the review stands behind: `posted`, `reopened`, `existing-thread`,
+`tracked`, `escalated`, `duplicate` and `unposted`. Refuted findings, and those the noise settings or
+`max_findings` held back, are left out, as they are from the pull request.
+
+| Part | Holds |
+|---|---|
+| `ruleId` | `answerable/<category>`, such as `answerable/security`. The driver lists the rules used |
+| `level` | `error` for a bug, `warning` for a suggestion, `note` for a nit |
+| `message.text` | The title, the description and the fix, as plain text: entities decoded, credentials scrubbed, `[` and `]` escaped so nothing becomes a link. There is no `message.markdown` |
+| `locations` | Only when the finding's file is one the diff adds, changes or renames to; a percent-encoded URI from `%SRCROOT%`, and the line when there is one |
+| `properties` | `severity`, `category`, `preExisting`, `answerableStatus` (the findings file's `status`) and `confidence` |
+
+To upload it, give the job `security-events: write` (and `actions: read` in a private repository) and add a
+step after the review:
+
+```yaml
+      - id: review
+        uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          sarif-file: ${{ runner.temp }}/answerable.sarif
+      - if: always() && steps.review.outputs.sarif-file-path != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.review.outputs.sarif-file-path }}
+          category: answerable
+```
+
+Code scanning is for public repositories, and for private ones with GitHub Code Security. A pull request from a
+fork gets a read-only token, so the upload fails there.
+
+### Session transcripts
+
+With `debug_transcript_dir`, each Claude session attempt writes one new file there,
+`answerable-<time>-<pid>-<n>-<kind>.jsonl`, readable only by the runner's user. `<kind>` is `review`,
+`verify`, `dedupe` or `fix-check`. Its first line is `{"type": "start", ...}` with the attempt, the model
+settings, the system prompt and the prompt; then one `{"type": "message", ...}` line for each message the
+session streamed, as the SDK gives it; then `{"type": "end", "outcome": "done"}`, or `"error"` with the error's
+class name. Every string is scrubbed of credentials. A file stops at 32 MiB and the run at 256 MiB, with a
+`{"type": "truncated"}` line. A file that can't be written is logged once, the run writes no more, and no session
+fails for it. The run warns once, in the log and as an annotation, that transcripts are on.
+
+The files hold the prompts, the pull request's title, description and diff, and every file the model read.
+Never upload them as an artifact from a run on a pull request to a public repository, where anyone can download
+the artifact. Turn them on for a run you start yourself, and keep the artifact short-lived:
+
+```yaml
+      - uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          debug-transcript-dir: ${{ runner.temp }}/answerable-transcripts
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: answerable-transcripts
+          path: ${{ runner.temp }}/answerable-transcripts
+          retention-days: 1
+```
 
 ## Action outputs
 
@@ -1438,6 +1594,8 @@ wasn't measured is empty.
 | `reviewed-sha` | The head commit the review read and posted against ([The reviewed commit](#the-reviewed-commit)). Empty in `replies` mode, or if the run ended first |
 | `omitted-files-count` | The run record's `omitted_files` |
 | `skipped-reason` | The run record's `skipped_reason` |
+| `findings-file-path` | The [findings file](#the-findings-file) written. Empty if none was |
+| `sarif-file-path` | The [SARIF file](#the-sarif-file) written. Empty if none was |
 
 The step fails when the check fails, so read the outputs in a step with `if: always()`. Pass them through `env`
 rather than writing `${{ }}` inside `run`:
@@ -1460,7 +1618,7 @@ When `$GITHUB_STEP_SUMMARY` is set, as it is in GitHub Actions, each run adds a 
 summary page. It shows the result, a table of counts, the findings posted (or that would be, in a dry run) or left
 unanswered, the unanswered findings that do not block, the findings the [noise settings](#findings-and-noise) did
 not post and why, the files the review did not read in full and why, notes for the warnings and errors the run annotated,
-and where the settings file came from. A run that [`on-error: warn`](#gate-policy) let pass starts with a *Review
+the number of session transcripts written, if any, and where the settings file came from. A run that [`on-error: warn`](#gate-policy) let pass starts with a *Review
 did not run* banner, and a `withheld` run names the other pull requests. Text from the
 pull request or the model, such as a finding's title or file, appears only as inline code, so it can't add links or
 formatting. Each list stops at 50 items, and the summary is shortened to fit GitHub's size limit.
@@ -1544,10 +1702,13 @@ Each setting takes its value from the first of these that has one:
 | `linters` | one line of text | empty (none) | `--linters` | `linters` |
 | `context_paths` | list of directories | empty (none) | `--context-paths` | `context-paths` |
 | `context_paths_on_forks` | boolean | `false` | `--context-paths-on-forks` | `context-paths-on-forks` |
+| `findings_file` | absolute path | empty (none) | `--findings-file` | `findings-file` |
+| `sarif_file` | absolute path | empty (none) | `--sarif-file` | `sarif-file` |
+| `debug_transcript_dir` | absolute path | empty (none) | `--debug-transcript-dir` | `debug-transcript-dir` |
 
 `config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `bot_login`,
-`context_paths`, `context_paths_on_forks` and `allow_credentials_in_checkout` are read only from flags and the
-environment, never from a settings file. `path_instructions` is read only from the settings file.
+`context_paths`, `context_paths_on_forks`, `allow_credentials_in_checkout`, `findings_file`, `sarif_file` and
+`debug_transcript_dir` are read only from flags and the environment, never from a settings file. `path_instructions` is read only from the settings file.
 `marker_key` is a secret: the run removes it from its environment once it has read it, and never logs or records it.
 
 In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
@@ -1682,6 +1843,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `include-paths`, `exclude-paths`, `gitattributes-filter` | empty | See [Diff scope](#diff-scope) |
 | `review-instructions`, `instructions-file`, `learnings-file`, `exclusions`, `agent-guidelines`, `linked-issues`, `language`, `linters` | empty | See [Team instructions and context](#team-instructions-and-context) |
 | `context-paths`, `context-paths-on-forks` | empty | Directories outside the workspace that the model may also read. See [Team instructions and context](#team-instructions-and-context) |
+| `findings-file`, `sarif-file`, `debug-transcript-dir` | empty (none) | Where to write the [exports](#exports): absolute paths outside the workspace, such as `${{ runner.temp }}/answerable.sarif`. Never read from the settings file |
 | `skip-drafts`, `skip-authors`, `skip-labels`, `require-labels`, `base-branches` | empty | See [Skipping a review](#skipping-a-review). The workflow's `pull_request` types must include the events each one needs |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
 | `python-version` | `3.14` | Python used to run the reviewer |

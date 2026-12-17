@@ -86,6 +86,7 @@ class TestDeclarations:
         "review-instructions", "instructions-file", "learnings-file", "exclusions",
         "agent-guidelines", "linked-issues", "language", "linters", "context-paths",
         "context-paths-on-forks", "full-review", "review-check-name", "replies-check-name",
+        "findings-file", "sarif-file", "debug-transcript-dir",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -364,6 +365,18 @@ class TestModelAndProviderInputs:
         assert not {"--allow-credentials-in-checkout", "--no-allow-credentials-in-checkout"} & set(args)
         code, _, out = _run(tmp_path, allow_credentials_in_checkout="yes")
         assert code == 1 and "must be true, false or empty" in out
+
+    def test_exports(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, findings_file="/tmp/a b.json", sarif_file="-x.sarif",
+            debug_transcript_dir="/tmp/t",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--findings-file=/tmp/a b.json", "--sarif-file=-x.sarif", "--debug-transcript-dir=/tmp/t",
+        ]
+        _, args, _ = _run(tmp_path)
+        assert not [a for a in args if a.startswith(("--findings-file", "--sarif-file", "--debug-transcript"))]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

@@ -1197,6 +1197,7 @@ class TestRunRecord:
             "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0,
             "context_dirs": 0, "linked_issues": None, "event": None,
             "carried_forward_from": None, "command": None, "command_result": None,
+            "exports": [], "transcript_files": 0,
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:

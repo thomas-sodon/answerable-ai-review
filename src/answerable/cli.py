@@ -84,6 +84,7 @@ from answerable.config import (
 )
 from answerable.contextdirs import ContextPathError, resolve_context_dirs
 from answerable.credentials import find_exposed_credentials
+from answerable.exports import EXPORT_SETTINGS, ExportPathError, ExportTargets, export_targets
 from answerable.gate import ExitDecision, ExitInputs, Mode, Result, decide_exit
 from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
 from answerable.github import CodeHost, CommitRecord, GitHubClient, GitHubError, PRMeta
@@ -93,6 +94,7 @@ from answerable.instructions import (
     fetch_context_files,
     files_wanted,
 )
+from answerable.ledger import ExportMeta, FindingsLedger, findings_document
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.noise import CAPPED_REASON, SUPPRESS_REASONS, NoisePolicy
 from answerable.noise import REASON_TEXT as NOISE_REASON_TEXT
@@ -117,10 +119,12 @@ from answerable.review import (
     _extract_thread_title,
 )
 from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
+from answerable.sarif import sarif_document
 from answerable.scope import REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
 from answerable.skip import decide_skip, skip_rules_set
+from answerable.transcripts import TranscriptLog
 from answerable.trust import Tampering
 
 # What the reply-coverage gate says about an overflow finding it still counts
@@ -608,6 +612,8 @@ def main() -> None:
         report.mode = _record_mode(mode, args.dry_run)
         report.job_summary = settings.get_bool("job_summary")
         report.provider = settings.get_str("provider")
+        if mode in ("command", "replies"):
+            _ignore_exports(settings, mode, log)
         if mode == "command":
             _run_command(args, settings, log, report)
             return
@@ -625,6 +631,7 @@ def main() -> None:
             )
             dirs = _resolve_context_dirs(args, settings, log, report)
             _check_credentials(settings, log, report, dirs)
+            _check_exports(settings, log, report, dirs, run_record=args.run_record)
             gitattributes = _load_gitattributes(args, settings, log, report)
             context = _load_review_context(args, settings, log, report, dirs)
 
@@ -641,6 +648,7 @@ def main() -> None:
             checkout=_session_root(),
             gitattributes=gitattributes,
             context=context,
+            transcripts=_transcript_log(report),
         )
         report.stats = reviewer.stats
         _run(args, reviewer, log, report, settings)
@@ -653,6 +661,7 @@ def main() -> None:
         raise
     finally:
         report.finish(code)
+        _write_exports(report, log)
         if args.run_record:
             report.write_run_record(args.run_record, log)
         report.write_outputs(log)
@@ -759,6 +768,99 @@ def _check_credentials(
         note=f"The run stopped: credentials readable by the model in {shown}.",
     )
     _fail(report, "credentials_in_checkout")
+
+
+_TRANSCRIPT_WARNING = (
+    "debug-transcript-dir is set: each Claude session's prompts and messages, with the pull "
+    "request's text and diff and every file the model read, are written there. Credentials "
+    "are scrubbed, but do not upload the files as an artifact from a pull request run on a "
+    "public repository."
+)
+
+
+def _ignore_exports(settings: Settings, mode: str, log: logging.Logger) -> None:
+    """Say that a mode which starts no review writes none of the exports set."""
+    given = [flag for name, flag in EXPORT_SETTINGS.items() if settings.get_str(name)]
+    if given:
+        log.info("%s ignored: mode %s starts no review", ", ".join(given), mode)
+
+
+def _check_exports(
+    settings: Settings, log: logging.Logger, report: RunReport, dirs: list[Path], *,
+    run_record: str | None = None,
+) -> ExportTargets:
+    """End the run (exit 1) if an export path may not be written; the checked paths.
+
+    Every path must lead outside the working directory, the context
+    directories *dirs*, and every directory ``context_paths`` names, given to
+    this run or not (:func:`answerable.exports.export_targets`).
+    """
+    root = _session_root()
+    readable = [*dirs, *(Path(os.path.join(root, value)) for value in settings.get_list("context_paths"))]
+    try:
+        targets = export_targets(
+            settings, cwd=root, readable=readable,
+            reserved=[Path(os.path.abspath(run_record))] if run_record else [],
+        )
+    except ExportPathError as exc:
+        message = f"{exc}. The run stops."
+        log.error("%s", safe_log(message))
+        report.annotate(
+            "error", "exports", message,
+            note="The run stopped: an export path cannot be used. See the log.",
+        )
+        _fail(report, "export_path")
+    report.exports = targets
+    if targets.transcript_dir is not None:
+        log.warning("%s", _TRANSCRIPT_WARNING)
+        report.annotate("warning", "transcripts", _TRANSCRIPT_WARNING)
+    return targets
+
+
+def _transcript_log(report: RunReport) -> TranscriptLog | None:
+    """The run's session transcripts (``debug_transcript_dir``), or ``None``."""
+    exports = report.exports
+    if exports is None or exports.transcript_dir is None:
+        return None
+    report.transcripts = TranscriptLog(exports.transcript_dir)
+    return report.transcripts
+
+
+def _write_exports(report: RunReport, log: logging.Logger) -> None:
+    """Write the findings file and the SARIF file the run asked for.
+
+    Only after a review ran: a run that skipped, carried a verdict forward or
+    stopped before the review's result writes neither.  A failure is logged
+    and never changes the run's result.
+    """
+    if report.transcripts is not None and report.transcripts.files:
+        report.count("Session transcripts written", len(report.transcripts.files))
+    exports = report.exports
+    if exports is None or not exports.wants_findings:
+        return
+    try:
+        ledger = report.ledger
+        if ledger is None:
+            log.info("No findings file or SARIF file was written: no review result")
+            return
+        meta = ExportMeta(
+            version=report.version, mode=report.mode, repo=report.repo, pr=report.pr,
+            head_sha=report.reviewed_sha,
+            result=str(report.result) if report.result is not None else None,
+        )
+        for name, document in (
+            ("findings_file", findings_document if exports.findings_file is not None else None),
+            ("sarif_file", sarif_document if exports.sarif_file is not None else None),
+        ):
+            if document is None:
+                continue
+            text = json.dumps(document(ledger, meta), indent=2, ensure_ascii=False) + "\n"
+            written = exports.write(name, text, log=log)
+            if written is not None:
+                setattr(report, f"{name}_path", str(written))
+                log.info("Wrote the %s: %s", EXPORT_SETTINGS[name], safe_log(str(written)))
+    except Exception as exc:
+        log.warning("Could not write the exports: %s", type(exc).__name__)
 
 
 def _resolve_context_dirs(
@@ -1052,6 +1154,8 @@ def _run(
         _finish_carried_forward(result, carried, log, report, settings)
         return
     _note_checkout(result, report)
+    if report.exports is not None and report.exports.wants_findings:
+        report.ledger = FindingsLedger.of_review(result)
     report.findings = len(result.findings) + len(result.persisting)
     for label, count in (
         ("Refuted by verification", len(result.refuted)),
@@ -1124,6 +1228,12 @@ def _run(
             _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {f.description}")
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
+    if report.ledger is not None:
+        report.ledger.settle(**{
+            "posted": post_result.posted, "reopened": post_result.reopened,
+            "tracked": post_result.filtered, "existing-thread": post_result.skipped,
+            "escalated": post_result.disputed, "capped": getattr(post_result, "capped", None),
+        })
     actioned = post_result.posted + post_result.reopened
     # A reopened thread is a bug, which always blocks; a posted finding blocks
     # at fail_on or above, unless it is pre-existing under
@@ -1480,10 +1590,14 @@ def _finish_dry_run(
     # pre-existing new post does not block under pre_existing = "non-blocking".
     persisting = [p.finding for p in result.persisting]
     capped: list[Any] = []
+    skipped: list[Any] = []
+    tracked: list[Any] = []
     try:
         filtered_findings = reviewer._filter_tracked_findings(result.findings, args.pr)
+        if report.ledger is not None:
+            tracked = [f for f in result.findings if f not in filtered_findings]
         if filtered_findings:
-            new_findings, _skip, reopen = reviewer._categorize_by_thread_state(
+            new_findings, skipped, reopen = reviewer._categorize_by_thread_state(
                 args.pr, filtered_findings,
             )
             new_findings, capped = noise.cap(new_findings)
@@ -1491,10 +1605,19 @@ def _finish_dry_run(
         else:
             new_findings, reopened = [], []
         if persisting:
-            reopened += reviewer._filter_tracked_findings(persisting, args.pr)
+            kept = reviewer._filter_tracked_findings(persisting, args.pr)
+            reopened += kept
+            if report.ledger is not None:
+                tracked += [f for f in persisting if f not in kept]
     except Exception:
         log.exception("Dry-run filtering failed; falling back to raw findings")
         new_findings, reopened, capped = list(result.findings), list(persisting), []
+        skipped, tracked = [], []
+    if report.ledger is not None:
+        report.ledger.settle(**{
+            "posted": new_findings, "reopened": reopened, "capped": capped,
+            "existing-thread": skipped, "tracked": tracked,
+        })
     actioned = [*new_findings, *reopened]
     blocking = _blocking(settings, new_findings, reopened)
 
@@ -1875,6 +1998,7 @@ def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         _check_session_setup(settings, log, report)
         dirs = _resolve_local_context_dirs(settings, log, report)
         _check_credentials(settings, log, report, dirs)
+        _check_exports(settings, log, report, dirs, run_record=args.run_record)
         try:
             diff = local.local_diff(root, base=args.base, uncommitted=args.uncommitted)
         except local.LocalError as exc:
@@ -1891,6 +2015,7 @@ def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
             code_host=cast(CodeHost, local.LocalHost(diff.title, body)),
             gitattributes=gitattributes,
             context=context,
+            transcripts=_transcript_log(report),
         )
         report.stats = reviewer.stats
         log.info("Reviewing %s", safe_log(diff.title))
@@ -1911,6 +2036,7 @@ def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         raise
     finally:
         report.finish(code)
+        _write_exports(report, log)
         if args.run_record:
             report.write_run_record(args.run_record, log)
 
@@ -1993,6 +2119,9 @@ def _finish_local(
     ``fail-on`` and the noise settings say."""
     noise = NoisePolicy.from_settings(settings)
     findings, capped = noise.cap(list(result.findings))
+    if report.exports is not None and report.exports.wants_findings:
+        report.ledger = FindingsLedger.of_review(result)
+        report.ledger.settle(posted=findings, capped=capped)
     blocking = _blocking(settings, findings, [])
     blocking_ids = {id(f) for f in blocking}
     report.findings = len(result.findings)

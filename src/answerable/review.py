@@ -119,6 +119,7 @@ from answerable.trust import (
 
 if TYPE_CHECKING:
     from answerable.github import CodeHost
+    from answerable.transcripts import TranscriptLog
 
 logger = logging.getLogger("answerable")
 
@@ -1386,6 +1387,7 @@ class PRReviewer:
         checkout: Path | None = None,
         gitattributes: GitAttributes | None = None,
         context: ReviewContext | None = None,
+        transcripts: TranscriptLog | None = None,
     ) -> None:
         """Set up a reviewer for *github_repo*.
 
@@ -1399,6 +1401,8 @@ class PRReviewer:
         *context* is the run's trusted instructions and context directories
         (:class:`~answerable.instructions.ReviewContext`); without it, only
         what the settings themselves hold, and no context directory.
+        *transcripts* is where each session's messages are written
+        (``debug_transcript_dir``, :mod:`answerable.transcripts`).
         """
         overrides = {
             name: value for name, value in (
@@ -1416,6 +1420,7 @@ class PRReviewer:
         self._repo = github_repo
         self.stats = RunStats()
         self._sessions: SessionPlan | None = None
+        self._transcripts = transcripts
         self.budget = RunBudget(
             self.settings.get_float("max_cost_usd"), lambda: self.stats.cost_usd,
         )
@@ -1459,7 +1464,9 @@ class PRReviewer:
         session could run with.
         """
         if self._sessions is None:
-            self._sessions = plan_sessions(self.settings, add_dirs=self.context.dirs)
+            self._sessions = plan_sessions(
+                self.settings, add_dirs=self.context.dirs, transcripts=self._transcripts,
+            )
         return self._sessions
 
     # ------------------------------------------------------------------

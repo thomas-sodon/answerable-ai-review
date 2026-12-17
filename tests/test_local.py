@@ -315,6 +315,30 @@ class TestCli:
         assert record is not None and record["failure_reason"] == "LocalError"
         reviewer_class.assert_not_called()
 
+    def test_the_findings_and_sarif_files(self, repo: Path, tmp_path: Path) -> None:
+        findings, sarif = tmp_path / "out" / "f.json", tmp_path / "out" / "s.sarif"
+        code, _, _, record = _main(
+            repo, "--max-findings", "1", "--findings-file", str(findings), "--sarif-file", str(sarif),
+            findings=[_finding(), _finding("nit", title="Second")],
+        )
+        assert code == 1
+        doc = json.loads(findings.read_text())
+        assert (doc["mode"], doc["repo"], doc["pr"]) == ("local", None, None)
+        assert [(f["title"], f["status"]) for f in doc["findings"]] == [
+            ("Division by zero", "posted"), ("Second", "capped"),
+        ]
+        (result,) = json.loads(sarif.read_text())["runs"][0]["results"]
+        assert result["ruleId"] == "answerable/other" and result["level"] == "error"
+        assert record is not None and record["exports"] == ["findings-file", "sarif-file"]
+
+    def test_a_findings_file_in_the_repository_stops_the_run(self, repo: Path) -> None:
+        with patch("answerable.cli._session_root", side_effect=Path.cwd):
+            code, _, reviewer_class, record = _main(repo, "--findings-file", str(repo / "f.json"))
+        assert code == 1
+        assert record is not None and record["failure_reason"] == "export_path"
+        reviewer_class.assert_not_called()
+        assert not (repo / "f.json").exists()
+
     def test_an_unknown_base(self, repo: Path) -> None:
         code, _, reviewer_class, record = _main(repo, "--base", "nope")
         assert code == 1 and record is not None and record["failure_reason"] == "LocalError"

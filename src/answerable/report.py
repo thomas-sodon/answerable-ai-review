@@ -31,13 +31,18 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from answerable.config import ConfigLoad
 from answerable.gate import Result
 from answerable.noise import REASON_TEXT
 from answerable.sanitize import escape_annotation
 from answerable.sdk import RunStats, sdk_versions
+
+if TYPE_CHECKING:
+    from answerable.exports import ExportTargets
+    from answerable.ledger import FindingsLedger
+    from answerable.transcripts import TranscriptLog
 
 logger = logging.getLogger("answerable")
 
@@ -211,6 +216,14 @@ class RunReport:
     # A comment command and how it ended (answerable.commands.RESULTS).
     command: str | None = None
     command_result: str | None = None
+    # The run's checked export paths (answerable.exports), what became of
+    # each finding when a findings or SARIF file is wanted (answerable.ledger),
+    # and what was written.
+    exports: ExportTargets | None = None
+    ledger: FindingsLedger | None = None
+    findings_file_path: str | None = None
+    sarif_file_path: str | None = None
+    transcripts: TranscriptLog | None = None
     notes: list[str] = field(default_factory=list)  # Markdown lines, already safe
     _annotated: set[str] = field(default_factory=set)
 
@@ -306,6 +319,12 @@ class RunReport:
             "carried_forward_from": self.carried_forward_from,
             "command": self.command,
             "command_result": self.command_result,
+            "exports": [
+                name for name, path in (
+                    ("findings-file", self.findings_file_path), ("sarif-file", self.sarif_file_path),
+                ) if path
+            ],
+            "transcript_files": len(self.transcripts.files) if self.transcripts is not None else 0,
             "sdk_version": versions.get("sdk"),
             "claude_code_version": versions.get("claude_code"),
         }
@@ -340,6 +359,8 @@ class RunReport:
             "reviewed-sha": self.reviewed_sha or "",
             "run-record-path": self.run_record_path or "",
             "skipped-reason": self.skipped_reason or "",
+            "findings-file-path": self.findings_file_path or "",
+            "sarif-file-path": self.sarif_file_path or "",
         }
 
     def write_outputs(self, log: logging.Logger | None = None) -> None:

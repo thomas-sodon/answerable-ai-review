@@ -47,6 +47,8 @@ _NOT_IN_CONFIG_HASH = frozenset({
     "github_host", "anthropic_base_url", "allow_credentials_in_checkout",
     "require_comment_replies", "max_turns", "max_cost_usd", "session_timeout_minutes",
     "full_review", "review_check_name", "replies_check_name",
+    # Where the run writes its exports (answerable.exports).
+    "findings_file", "sarif_file", "debug_transcript_dir",
 })
 
 
