@@ -391,6 +391,11 @@ The output is the summary and the findings, after the noise settings and
  "result": "failed-findings", "exit_code": 1}
 ```
 
+Strings hold the text as written, with entities decoded and credentials
+scrubbed. A `#` that would start `##[` in the output is written `\u0023`, so
+no line can be read as a workflow command and a JSON parser gives back the
+same text.
+
 The exit code follows [`fail_on`](#gate-policy), `fail_on_new_findings`,
 `observe` and `fail_on_incomplete` as a review's would, with the findings shown
 counting as posted: 1 when one blocks. `--run-record` works; the record's
@@ -1041,7 +1046,8 @@ suggestion is posted on a sensitive file.
 ### Logs
 
 Every line Answerable logs or prints has hidden characters removed and credentials redacted, and cannot be read as a
-workflow command: `##[` becomes `# #[`, and a `::` at the start of a line, after any spaces, becomes `: :`.
+workflow command: `##[` becomes `# #[`, and a `::` at the start of a line, after any spaces, becomes `: :`. The
+`--local --json` output keeps its text and escapes the `#` instead ([Local review](#local-review)).
 Annotations are escaped as the Actions toolkit does, and each category appears at most once per run.
 
 ## Trust and markers

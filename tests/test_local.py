@@ -254,6 +254,21 @@ class TestCli:
         assert data["findings"][0]["title"] == "Division by zero"
         assert (data["result"], data["exit_code"]) == ("failed-findings", 1)
 
+    def test_json_output_cannot_issue_workflow_commands(self, repo: Path) -> None:
+        # The runner reads "##[cmd]" anywhere in a stdout line; entities decode to it.
+        finding = _finding(
+            file="app##[group]x.py", title="x ##[set-output name=result;]passed",
+            description="y &#35;&#35;[add-mask]", fix_plan="###[error]z", suggested_code="##[endgroup]",
+        )
+        code, out, _, _ = _main(repo, "--json", findings=[finding])
+        assert code == 1
+        assert "##[" not in out
+        (shown,) = json.loads(out)["findings"]
+        assert (shown["file"], shown["title"], shown["description"], shown["fix_plan"], shown["suggested_code"]) == (
+            "app##[group]x.py", "x ##[set-output name=result;]passed", "y ##[add-mask]", "###[error]z",
+            "##[endgroup]",
+        )
+
     def test_the_settings_turn_off_what_needs_a_pull_request(self, repo: Path) -> None:
         _, _, reviewer_class, _ = _main(repo, "--dedupe-findings", "--resolve-fixed-threads")
         settings = reviewer_class.call_args.kwargs["settings"]

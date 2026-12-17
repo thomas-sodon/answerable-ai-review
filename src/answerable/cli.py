@@ -118,7 +118,7 @@ from answerable.review import (
     ReviewThread,
     _extract_thread_title,
 )
-from answerable.sanitize import SafeLogFormatter, safe_lines, safe_log, scrub_secrets
+from answerable.sanitize import SafeLogFormatter, safe_json, safe_lines, safe_log, scrub_secrets
 from answerable.sarif import sarif_document
 from answerable.scope import REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
@@ -2136,7 +2136,7 @@ def _finish_local(
     ))
     _note_failure(report, decision, len(blocking))
     if args.json:
-        print(json.dumps(_local_json(diff, result, findings, blocking_ids, capped, decision), indent=2))
+        print(safe_json(json.dumps(_local_json(diff, result, findings, blocking_ids, capped, decision), indent=2)))
     else:
         _say(f"Summary: {result.summary}")
         _say_coverage(getattr(result, "coverage", None))

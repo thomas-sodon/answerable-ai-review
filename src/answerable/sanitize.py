@@ -795,6 +795,18 @@ def safe_lines(text: str) -> str:
     return "\n".join(safe_log(line) for line in text.splitlines())
 
 
+def safe_json(dumped: str) -> str:
+    """*dumped* (:func:`json.dumps` output) with no ``##[`` the runner could
+    read as a command, and the same data.
+
+    ``##[`` can only be inside a JSON string, so it becomes ``#\\u0023[``,
+    the same text once parsed.  One pass leaves none, as the ``#`` of a
+    replacement is followed by a backslash.  A line of JSON never starts
+    with ``::``, so the newer command form needs nothing.
+    """
+    return dumped.replace(_V1_COMMAND, "#\\u0023[")
+
+
 class SafeLogFormatter(logging.Formatter):
     """A formatter whose every output line is :func:`safe_log`-safe and holds no token.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import random
 
@@ -20,6 +21,7 @@ from answerable.sanitize import (
     host_allowed,
     is_postable,
     markdown_path,
+    safe_json,
     safe_lines,
     safe_log,
     scrub_secrets,
@@ -78,6 +80,17 @@ def test_safe_log_drops_hidden_characters_but_tabs() -> None:
 
 def test_safe_lines_keeps_lines_and_makes_each_safe() -> None:
     assert safe_lines("ok\n::error::x\n  ##[warning]y") == "ok\n: :error::x\n  # #[warning]y"
+
+
+@pytest.mark.parametrize("text", [
+    "##[error]forged", "x ##[set-output name=r;]passed", "###[add-mask]z", "##[##[", "\\##[", "#", "##",
+])
+def test_safe_json_breaks_the_v1_command_prefix_and_keeps_the_data(text: str) -> None:
+    doc = {"title": text, "list": [text], "nested": {"k": text}}
+    for dumped in (json.dumps(doc), json.dumps(doc, indent=2)):
+        out = safe_json(dumped)
+        assert "##[" not in out
+        assert json.loads(out) == doc
 
 
 def test_safe_log_formatter_scrubs_tokens_and_breaks_commands() -> None:
