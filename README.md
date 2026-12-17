@@ -295,8 +295,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   system sandbox. Everything inside the checkout is readable, so the run
   refuses to start when it finds credentials there: a token that
   `actions/checkout` left in the `.git/config` of the checkout or of another
-  checkout inside it (hence `persist-credentials: false`), a
-  `gha-creds-*.json` file, or a file that `GOOGLE_APPLICATION_CREDENTIALS` or
+  checkout inside it (hence `persist-credentials: false`), a git URL with a
+  token or password in it, a `gha-creds-*.json` file, or a file that `GOOGLE_APPLICATION_CREDENTIALS` or
   `AWS_SHARED_CREDENTIALS_FILE` points at
   ([details](docs/REFERENCE.md#claude-sessions)). Some of Claude Code's own
   files are readable too: its session files for this directory, task, team and

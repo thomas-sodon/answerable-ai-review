@@ -66,7 +66,11 @@ finds any:
 - a `.git/config` (or a submodule's or worktree's config, or a config file one
   of them includes) with an `http.<url>.extraheader` holding an `Authorization`
   header, which `actions/checkout` writes unless `persist-credentials: false`,
-  or a remote URL with a password in it. That is the working directory's own
+  or a URL with credentials in it anywhere in the file (a remote's `url` or
+  `pushurl`, a `[url "..."]` section with `insteadOf`, a proxy): an `http`,
+  `https`, `ftp` or `ftps` URL with a user name, as a token can be one
+  (`git clone https://$TOKEN@github.com/...` writes that), or any URL with a
+  password, but not `ssh://git@host/...`. That is the working directory's own
   repository and every other git checkout inside it down to four directory
   levels, such as a second `actions/checkout` step with `path: tools`; the
   search doesn't follow symlinked directories or look inside `.git`

@@ -9,6 +9,8 @@ checkout, and some setups leave credentials there:
   ``AUTHORIZATION`` header, also in each submodule's config, and in the
   ``.git/config`` of any other checkout it makes inside the directory
   (``path:``);
+- a git config can hold a URL with a token in it: a remote cloned as
+  ``https://$TOKEN@github.com/...``, or a ``url.<url>.insteadOf`` rule;
 - ``google-github-actions/auth`` writes ``gha-creds-<hash>.json`` into the
   workspace by default;
 - ``GOOGLE_APPLICATION_CREDENTIALS``, ``AWS_SHARED_CREDENTIALS_FILE`` and
@@ -45,6 +47,14 @@ CREDENTIAL_FILE_VARS: Final = (
 _EXTRAHEADER_RE = re.compile(r'\bextraheader\s*=\s*"?\s*authorization\s*:', re.IGNORECASE)
 _URL_PASSWORD_RE = re.compile(
     r"^\s*(?:push)?url\s*=\s*\"?[a-z][a-z0-9+.-]*://[^/\s@:]+:[^/\s@]+@", re.IGNORECASE | re.MULTILINE,
+)
+# Any other URL with credentials, anywhere in the file: a ``[url "..."]``
+# section name, an ``insteadOf`` value, a proxy.  An http(s) or ftp(s) URL
+# counts with a user name alone, as GitHub takes a token as one (what
+# ``git clone https://$TOKEN@github.com/...`` writes); other schemes only
+# with a password, so ``ssh://git@host/...`` does not.
+_URL_CREDENTIAL_RE = re.compile(
+    r'\b(?:https?|ftps?)://[^/\s@"]+@|\b[a-z][a-z0-9+.-]*://[^/\s@:"]+:[^/\s@"]+@', re.IGNORECASE,
 )
 # ``path`` values: ``include.path`` and ``includeIf.<cond>.path`` load
 # another config file (actions/checkout v6 keeps its token in one).
@@ -223,6 +233,8 @@ def _git_config_exposures(top: Path, roots: Sequence[_Root]) -> list[Exposure]:
             found.append(Exposure("an http extraheader with an Authorization header", where))
         if _URL_PASSWORD_RE.search(text):
             found.append(Exposure("a remote URL with a password in it", where))
+        elif _URL_CREDENTIAL_RE.search(text):
+            found.append(Exposure("a URL with credentials in it", where))
     return found
 
 

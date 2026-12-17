@@ -75,9 +75,32 @@ class TestGitConfig:
         _repo(tmp_path, '[remote "origin"]\n\tpushurl = https://u:p@github.com/o/r\n')
         assert len(_found(tmp_path)) == 1
 
-    @pytest.mark.parametrize("url", ["https://github.com/o/r", "git@github.com:o/r.git", "https://user@github.com/o/r"])
+    @pytest.mark.parametrize("url", [
+        "https://github.com/o/r", "git@github.com:o/r.git", "ssh://git@github.com/o/r.git",
+        "git+ssh://git@ghe.example.com/o/r",
+    ])
     def test_urls_without_a_password(self, tmp_path: Path, url: str) -> None:
         _repo(tmp_path, f'[remote "origin"]\n\turl = {url}\n')
+        assert _found(tmp_path) == []
+
+    @pytest.mark.parametrize("config", [
+        # What `git clone https://$TOKEN@github.com/...` writes: GitHub takes a
+        # token as the user name, so any user name in an http(s) URL counts.
+        f'[remote "origin"]\n\turl = https://{TOKEN}@github.com/o/r.git\n',
+        '[remote "origin"]\n\turl = https://user@github.com/o/r\n',
+        # What `git config url.<url>.insteadOf https://github.com/` writes.
+        f'[url "https://x-access-token:{TOKEN}@github.com/"]\n\tinsteadOf = https://github.com/\n',
+        f'[url "https://{TOKEN}@github.com/"]\n\tinsteadOf = https://github.com/\n',
+        f'[url "https://github.com/"]\n\tpushInsteadOf = https://{TOKEN}@github.com/\n',
+        '[http]\n\tproxy = http://user:hunter2@proxy.example.com:3128\n',
+        '[remote "origin"]\n\turl = "ftps://user@files.example.com/r"\n',
+    ])
+    def test_other_urls_with_credentials(self, tmp_path: Path, config: str) -> None:
+        _repo(tmp_path, config)
+        assert _found(tmp_path) == [(".git/config", "a URL with credentials in it")]
+
+    def test_a_url_section_without_credentials(self, tmp_path: Path) -> None:
+        _repo(tmp_path, '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n')
         assert _found(tmp_path) == []
 
     def test_submodule_configs(self, tmp_path: Path) -> None:
