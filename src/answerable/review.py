@@ -1276,16 +1276,16 @@ class ExistingFeedback(NamedTuple):
 
 @dataclass
 class PersistingFinding:
-    """A bug the dedupe session matched to a thread it still affects: a
-    *resolved* one, or one of the reviewer's own open, outdated threads.
+    """A bug the dedupe session matched to one of the reviewer's own threads
+    it still affects: a *resolved* one, or an open, outdated one.
 
     Not posted as a new comment: :meth:`PRReviewer.post_review` replies on
     *thread* that the defect persists, and unresolves it if resolved.  If
     *thread* no longer needs that and no longer holds the bug back (it is
-    gone, or open again and not one of the reviewer's own), the bug is
-    posted as a new finding instead, and so is each finding in *held*: the
-    findings of this run the dedupe dropped as duplicates of *thread* only
-    because it was being reopened.
+    gone, or neither one of the reviewer's own finding threads nor linked to
+    an issue), the bug is posted as a new finding instead, and so is each
+    finding in *held*: the findings of this run the dedupe dropped as
+    duplicates of *thread* only because it was being reopened.
     """
 
     finding: ReviewFinding
@@ -2064,7 +2064,24 @@ class PRReviewer:
         (:meth:`~answerable.trust.TrustContext.reviewer_may_suppress`).
         """
         ctx = self._trust_context(pr_number)
-        return [t for t in threads if ctx.reviewer_may_suppress(t.root_by)]
+        return [t for t in threads if self._is_own_thread(t, ctx)]
+
+    @staticmethod
+    def _is_own_thread(thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether *thread* is one of the reviewer's own (:meth:`_own_threads`).
+
+        The reviewer wrote its root, nobody else edited it, and the pull
+        request's author is known and someone else
+        (:meth:`~answerable.trust.TrustContext.reviewer_may_suppress`).  A
+        root that starts like one of the reviewer's replies ("defect
+        persists", "resolved automatically") does not count: it is a reply
+        left behind when someone deleted the thread's root, and the replies
+        check reads it as a finding still to answer
+        (:meth:`_thread_unanswered`), so it must not hold one back.
+        """
+        return ctx.reviewer_may_suppress(thread.root_by) and not (
+            thread.body or ""
+        ).startswith(_REVIEWER_REPLY_MARKERS)
 
     def _thread_has_issue_link(
         self, thread: ReviewThread, ctx: TrustContext | None = None,
@@ -2165,13 +2182,19 @@ class PRReviewer:
     ) -> bool:
         """Return ``True`` when *finding* re-raises *thread* and should reopen it.
 
-        The thread must be resolved without an issue link (a linked issue
-        already tracks it), and the finding must be a ``bug`` by the severity
-        the gate judges it by (:func:`~answerable.policy.gate_severity`) —
-        nits and suggestions on a resolved thread are left alone.
+        The thread must be one of the reviewer's own (:meth:`_is_own_thread`)
+        and resolved without an issue link (a linked issue already tracks
+        it), and the finding must be a ``bug`` by the severity the gate
+        judges it by (:func:`~answerable.policy.gate_severity`) — nits and
+        suggestions on a resolved thread are left alone.
+
+        Anyone else's thread is never reopened: a finding that lived only as
+        a reply there would be gone once that thread's author deleted its
+        root, so the finding is posted as the reviewer's own comment.
         """
         return (
-            thread.is_resolved
+            self._is_own_thread(thread, ctx)
+            and thread.is_resolved
             and not self._thread_has_issue_link(thread, ctx)
             and gate_severity(finding) == "bug"
         )
@@ -2200,7 +2223,7 @@ class PRReviewer:
     ) -> bool:
         """:meth:`_should_raise_again`, for a thread that is one of the
         reviewer's own (:meth:`_own_threads`)."""
-        return ctx.reviewer_may_suppress(thread.root_by) and self._should_raise_again(
+        return self._is_own_thread(thread, ctx) and self._should_raise_again(
             finding, thread, ctx,
         )
 
@@ -2230,7 +2253,7 @@ class PRReviewer:
         """
         if thread.is_resolved or thread.is_outdated:
             return False
-        if not ctx.reviewer_may_suppress(thread.root_by) or not self.gate.blocks_finding(finding):
+        if not self._is_own_thread(thread, ctx) or not self.gate.blocks_finding(finding):
             return False
         if self._last_reviewer_marker(thread, ctx) == _DEFECT_PERSISTS_MARKER:
             return False
@@ -2279,19 +2302,20 @@ class PRReviewer:
     ]:
         """Split *findings* into ``(new, skip, reopen)`` based on thread state.
 
-        * **new** — no matching thread; post as new inline comment.
-        * **skip** — the matching thread is the reviewer's own
-          (:meth:`_own_threads`) and is open, or resolved with an issue link,
-          or the finding is not a bug.
-        * **reopen** — the finding is a bug and the matching thread is
-          resolved without an issue link, or is the reviewer's own, open and
-          outdated (:meth:`_should_raise_again`); or the finding blocks where
-          the reviewer's own open thread does not (:meth:`_now_blocks`);
+        * **new** — no matching thread of the reviewer's own
+          (:meth:`_own_threads`); post as new inline comment.
+        * **skip** — the matching thread is the reviewer's own and is open,
+          or resolved with an issue link, or the finding is not a bug.
+        * **reopen** — the finding is a bug and the reviewer's own matching
+          thread is resolved without an issue link, or is open and outdated
+          (:meth:`_should_raise_again`); or the finding blocks where the
+          reviewer's own open thread does not (:meth:`_now_blocks`);
           posting replies on it that the defect persists, and unresolves it
           if resolved.
 
-        Only the reviewer's own threads can make a finding be skipped; a
-        finding matching anyone else's open thread is posted.
+        Only the reviewer's own threads can make a finding be skipped or
+        reopened; a finding matching anyone else's thread, open or resolved,
+        is posted (:meth:`_should_reopen`).
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
@@ -2313,11 +2337,9 @@ class PRReviewer:
         for finding in findings:
             thread = self._match_finding_to_thread(finding, own)
             if thread is None:
-                other = self._match_finding_to_thread(finding, threads)
-                if other is not None and self._should_reopen(finding, other, ctx):
-                    reopen.append((finding, other))
-                else:
-                    new.append(finding)
+                # Anyone else's thread, open or resolved, is never the
+                # finding's home: its author can delete its root (_should_reopen).
+                new.append(finding)
             elif self._should_raise_again(finding, thread, ctx):
                 reopen.append((finding, thread))
             elif self._now_blocks(finding, thread, ctx):
@@ -3243,11 +3265,12 @@ class PRReviewer:
                     or self._now_blocks(finding, thread, ctx)
                 )
             ):
-                # The verified defect repeats a resolved thread, an outdated
-                # one of the reviewer's that no longer gates, or an open one
-                # of the reviewer's that the gate judges non-blocking: it is
-                # still there, so posting reopens that thread rather than
-                # staying silent about it.
+                # The verified defect repeats a resolved thread of the
+                # reviewer's own, an outdated one that no longer gates, or an
+                # open one that the gate judges non-blocking: it is still
+                # there, so posting reopens that thread rather than staying
+                # silent about it.  Anyone else's thread is never reopened
+                # (_should_reopen): the bug is posted below.
                 reopening.add(thread.thread_id)
                 logger.info(
                     "Dedupe matched %s '%s' in %s:%d to %s — defect persists: %s",
@@ -4581,8 +4604,8 @@ class PRReviewer:
         otherwise all findings are posted as-is.
 
         *persisting* (from :attr:`ReviewResult.persisting`) are bugs the dedupe
-        session matched to resolved threads, or to the reviewer's own open,
-        outdated ones, and findings it matched to the reviewer's own open
+        session matched to the reviewer's own resolved threads, or to its own
+        open, outdated ones, and findings it matched to the reviewer's own open
         threads that block where those threads do not
         (:meth:`_now_blocks`).  Each is re-checked against the freshly fetched threads
         (:meth:`_recheck_persisting`) — skipped if its thread no longer
@@ -4885,8 +4908,8 @@ class PRReviewer:
         An entry whose thread no longer needs reopening is skipped only while
         the thread still holds its bug back, as the dedupe judges it
         (:meth:`_holds_finding`): one of the reviewer's own finding threads,
-        or one an issue link tracks.  Gone, or anyone else's and open again,
-        it gates nothing, so the finding is returned in *repost*, to be
+        or one an issue link tracks.  Gone, or anyone else's, it gates
+        nothing, so the finding is returned in *repost*, to be
         posted as new.  So is each finding the entry *held*, whenever the
         thread is not reopened and does not hold it back.
         """
@@ -4966,11 +4989,15 @@ class PRReviewer:
         The last reply is checked before the outdated exemption, so a defect
         raised again on an outdated thread must be answered.  The reviewer's
         own replies must not count as the answer; a reply that only looks
-        like one also leaves the thread unanswered, the strict side.
+        like one also leaves the thread unanswered, the strict side.  A root
+        that starts like one of those replies is one left behind when
+        someone deleted the thread's root, and counts as that last reply.
         """
         if thread.is_resolved:
             return False
         replies = [r for r in thread.reply_bodies or [] if isinstance(r, str)]
+        if not replies and (thread.body or "").startswith(_REVIEWER_REPLY_MARKERS):
+            return True
         if replies:
             return replies[-1].startswith(
                 (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER),
@@ -5183,8 +5210,11 @@ class PRReviewer:
         An answer is a reply that counts (:meth:`_reply_answers`) after the
         reviewer's last "defect persists" or "resolved automatically" reply,
         or after the root when there is none; a later reply that does not
-        count does not undo it.  With the defaults (``resolvers`` and
-        ``answer_authors`` both ``any``) this is :meth:`_is_unreplied_ai_thread`.
+        count does not undo it.  A root that starts like one of those
+        replies is such a reply: one left behind when someone deleted the
+        thread's root, so the thread still needs an answer after it.  With
+        the defaults (``resolvers`` and ``answer_authors`` both ``any``)
+        this is :meth:`_is_unreplied_ai_thread`.
 
         * A resolved thread is answered, except under ``resolvers =
           "has-reply"``: then a finding's thread needs an answer, unless its
@@ -5207,12 +5237,13 @@ class PRReviewer:
             self._reply_answers(body, by, ctx, authors) for body, by in replies[last_marker + 1:]
         )
         is_finding = _AI_FINDING_RE.match(thread.body or "") is not None
+        marked = last_marker >= 0 or (thread.body or "").startswith(_REVIEWER_REPLY_MARKERS)
         has_reply = self.gate.resolvers == "has-reply"
         if thread.is_resolved:
-            if not has_reply or not (is_finding or last_marker >= 0):
+            if not has_reply or not (is_finding or marked):
                 return False
             return not (answered or self._resolved_by_reviewer(thread, replies, ctx))
-        if last_marker >= 0:
+        if marked:
             return not answered
         if answered or not is_finding:
             return False
@@ -5243,11 +5274,13 @@ class PRReviewer:
         anyone else that starts like one may make the thread a bug (its last
         such reply says the defect persists), never undo the reviewer's.
         That reading is the strict one for the replies check only; it never
-        holds a finding back (:meth:`_now_blocks`).  Otherwise what the root
-        records (:meth:`_root_gate_facts`).
+        holds a finding back (:meth:`_now_blocks`).  A root that starts like
+        one of those replies is read as one (a reply left behind when someone
+        deleted the thread's root).  Otherwise what the root records
+        (:meth:`_root_gate_facts`).
         """
         last = mine = ""
-        for body, by in thread.replies():
+        for body, by in [(thread.body or "", thread.root_by), *thread.replies()]:
             if body.startswith(_REVIEWER_REPLY_MARKERS):
                 last = body
                 if ctx.is_reviewer_item(by):

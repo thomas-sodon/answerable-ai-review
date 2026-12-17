@@ -243,7 +243,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   agents, or earlier Answerable runs, resolved or not — and drops any finding
   that repeats one. What the PR's author wrote is context only and never
   makes a finding a duplicate. A bug that repeats a *resolved* thread is still broken, so
-  instead of being dropped it reopens that thread (see below). When unsure, it
+  instead of being dropped it reopens that thread when the thread is
+  Answerable's own, and is posted otherwise (see below). When unsure, it
   keeps the finding. Turn it off with `dedupe-findings: false`.
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
@@ -252,10 +253,11 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** drops findings already tracked by an issue that a
   maintainer or Answerable opened, or matching one of Answerable's own open
-  review threads. It replies on and unresolves a resolved thread whose bug is
-  still there (whoever opened the thread), says the same on its own outdated
-  thread, and escalates disputed findings to a GitHub issue instead of
-  re-posting them.
+  review threads. It replies on and unresolves its own resolved thread whose
+  bug is still there, says the same on its own outdated thread, and
+  escalates disputed findings to a GitHub issue instead of re-posting them.
+  A bug that matches anyone else's thread is posted as a new finding: that
+  thread's author could delete it.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no

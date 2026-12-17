@@ -434,6 +434,131 @@ class TestOutdated:
         assert not PRReviewer._is_unreplied_ai_thread(thread)
 
 
+# -- Someone else's resolved thread, and the reply left when its root goes ----------
+
+
+_STRICT = {"answer_authors": "write-access", "resolvers": "has-reply", "tamper_check": "fail"}
+
+
+def _decoy(*, resolved: bool = True) -> dict[str, Any]:
+    """The pull request's author's thread, titled to catch the finding, resolved."""
+    root = comment_node("**Division parser**", by=PR_AUTHOR, databaseId=900, path="a.py", line=2)
+    return _node(root, resolved=resolved, tid="PRRT_decoy")
+
+
+def _left_behind(body: str, *replies: dict[str, Any], resolved: bool = False) -> dict[str, Any]:
+    """A thread whose root, the reviewer's reply *body*, is all that is left of
+    a thread whose author deleted its root."""
+    root = comment_node(body, by=REVIEWER, databaseId=901, path="a.py", line=2)
+    return _node(root, *replies, resolved=resolved, tid="PRRT_decoy")
+
+
+def _persists_reply(reviewer: PRReviewer, host: MagicMock, severity: str = "bug") -> str:
+    """The "defect persists" reply the reviewer posts for :func:`_finding`."""
+    (thread,) = reviewer._parse_review_threads([_node(_root(), resolved=True)])
+    reviewer._reopen_thread(1, _finding(severity=severity), thread)
+    return str(host.reply_to_review_comment.call_args[0][2])
+
+
+class TestSomeoneElsesThread:
+    """A finding's only home is never a thread someone else opened: its author
+    can delete the root, and the finding would be gone with it."""
+
+    def test_a_bug_matching_the_pr_authors_resolved_decoy_is_posted(self) -> None:
+        new, skip, reopen = _categorize(_host([_decoy()]), _finding())
+        assert (len(new), skip, reopen) == (1, [], [])
+
+    def test_posting_it_leaves_the_decoy_alone(self) -> None:
+        host = _host([_decoy()])
+        result = _reviewer(host, settings=Settings().replace(**_STRICT)).post_review(
+            1, [_finding()], "s", diff=DIFF, head_sha=SHA,
+        )
+        assert [f.title for f in result.posted] == [TITLE]
+        assert result.reopened == []
+        host.reply_to_review_comment.assert_not_called()
+        host.unresolve_review_thread.assert_not_called()
+
+    @pytest.mark.parametrize("by", [MAINTAINER, OUTSIDER])
+    def test_nor_is_anyone_elses_resolved_thread_reopened(self, by: Actor) -> None:
+        new, _, reopen = _categorize(_host([_node(_root(by=by), resolved=True)]), _finding())
+        assert (len(new), reopen) == (1, [])
+
+    def test_the_reviewers_own_resolved_thread_is_still_reopened(self) -> None:
+        new, _, reopen = _categorize(_host([_node(_root(), resolved=True)]), _finding())
+        assert (new, len(reopen)) == ([], 1)
+
+
+class TestReplyLeftBehind:
+    """The reviewer's reply left as a thread's only comment once someone
+    deleted its root: both checks read it as a finding still to answer."""
+
+    @pytest.mark.parametrize("settings", [{}, _STRICT], ids=["defaults", "strict"])
+    def test_the_replies_check_needs_an_answer_to_it(self, settings: dict[str, str]) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host)
+        gate = _gate_host([], [_left_behind(body)])
+        audit = _reviewer(gate, settings=Settings().replace(fail_on="bug", **settings)).find_unreplied_comments(1)
+        assert [t.thread_id for t in audit.inline] == ["PRRT_decoy"]
+        assert audit.tampering == []
+
+    def test_it_blocks_as_a_bug_whatever_its_marker_says(self) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host, severity="nit")
+        assert "sev=nit" in body
+        (thread,) = PRReviewer._parse_review_threads([_left_behind(body)])
+        ctx = _reviewer(_host())._trust_context(1)
+        assert PRReviewer._thread_gate_facts(thread, ctx) == ("bug", False)
+
+    def test_a_counting_reply_answers_it(self) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host)
+        answer = comment_node("Fixed in 1a2b3c4", by=MAINTAINER, databaseId=902)
+        gate = _gate_host([], [_left_behind(body, answer)])
+        audit = _reviewer(gate, settings=Settings().replace(**_STRICT)).find_unreplied_comments(1)
+        assert audit.inline == []
+
+    def test_the_pr_authors_reply_does_not_answer_it_under_write_access(self) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host)
+        answer = comment_node("Fixed in 1a2b3c4", by=PR_AUTHOR, databaseId=902)
+        gate = _gate_host([], [_left_behind(body, answer)])
+        gate.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        audit = _reviewer(gate, settings=Settings().replace(**_STRICT)).find_unreplied_comments(1)
+        assert [t.thread_id for t in audit.inline] == ["PRRT_decoy"]
+
+    def test_resolving_it_does_not_answer_it_under_has_reply(self) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host)
+        gate = _gate_host([], [_left_behind(body, resolved=True)])
+        audit = _reviewer(gate, settings=Settings().replace(**_STRICT)).find_unreplied_comments(1)
+        assert [t.thread_id for t in audit.inline] == ["PRRT_decoy"]
+
+    @pytest.mark.parametrize("resolved", [False, True], ids=["open", "resolved"])
+    def test_the_next_review_does_not_skip_the_finding_for_it(self, resolved: bool) -> None:
+        host = _host()
+        body = _persists_reply(_reviewer(host), host)
+        new, skip, reopen = _categorize(_host([_left_behind(body, resolved=resolved)]), _finding())
+        assert (len(new), skip, reopen) == (1, [], [])
+
+    def test_the_whole_attack_fails_the_check(self) -> None:
+        """Route the bug onto a resolved decoy, delete the decoy's root, push
+        again: the finding is the reviewer's own comment, which still gates."""
+        host = _host([_decoy()])
+        reviewer = _reviewer(host, settings=Settings().replace(**_STRICT))
+        posted = reviewer.post_review(1, [_finding()], "s", diff=DIFF, head_sha=SHA)
+        assert [f.title for f in posted.posted] == [TITLE]
+        (payload,) = _posted(host)
+        (comment,) = payload["comments"]
+        own = comment_node(comment["body"], by=REVIEWER, databaseId=100, path="a.py", line=2)
+        # The decoy is deleted; the reviewer's own comment is still there.
+        after = _host([_node(own)])
+        new, skip, _ = _categorize(after, _finding())
+        assert (new, len(skip)) == ([], 1)
+        gate = _gate_host([], [_node(own)])
+        audit = _reviewer(gate, settings=Settings().replace(**_STRICT)).find_unreplied_comments(1)
+        assert len(audit.inline) == 1
+
+
 # -- Tracking issues -----------------------------------------------------------------
 
 

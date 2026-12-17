@@ -72,6 +72,8 @@ def _persisting(node: dict[str, Any], finding: ReviewFinding | None = None) -> P
 
 
 HUMAN = "Careful: x / 0 raises here."
+# One of the reviewer's own findings.
+OWN = "\U0001f41b **Unchecked divide when computing y**\n\nx / 0 raises."
 
 
 # ------------------------------------------------------------------
@@ -161,16 +163,33 @@ async def _dedupe(
 
 
 @pytest.mark.asyncio
-async def test_bug_repeating_resolved_human_thread_is_persisting() -> None:
+async def test_bug_repeating_resolved_human_thread_is_posted() -> None:
+    """Someone else's resolved thread is never reopened: a bug that lived only
+    as a reply there would be gone once its author deleted the thread's root.
+    The verified bug is posted as the reviewer's own comment instead."""
     result = await _dedupe(
         [_node("PRRT_h", HUMAN)], [_bug()],
+        [{"id": 0, "existing": "T0", "reason": "same zero division"}],
+    )
+    assert result.persisting == []
+    assert result.duplicates == []
+    assert [f.title for f in result.findings] == ["Division by zero"]
+    (reposted,) = result.reposted
+    assert reposted.existing == "T0 (review thread on app/a.py:2 by @alice (resolved))"
+    assert reposted.thread is not None and reposted.thread.thread_id == "PRRT_h"
+
+
+@pytest.mark.asyncio
+async def test_bug_repeating_the_reviewers_own_resolved_thread_is_persisting() -> None:
+    result = await _dedupe(
+        [_node("PRRT_own", OWN, author="github-actions")], [_bug()],
         [{"id": 0, "existing": "T0", "reason": "same zero division"}],
     )
     assert result.findings == []
     assert result.duplicates == []
     (pf,) = result.persisting
-    assert pf.thread.thread_id == "PRRT_h"
-    assert pf.existing == "T0 (review thread on app/a.py:2 by @alice (resolved))"
+    assert pf.thread.thread_id == "PRRT_own"
+    assert pf.existing == "T0 (review thread on app/a.py:2 by @answerable-reviewer[bot] (resolved))"
     assert pf.reason == "same zero division"
 
 
@@ -219,15 +238,11 @@ async def test_non_bug_repeating_resolved_thread_is_a_duplicate() -> None:
 @pytest.mark.asyncio
 async def test_one_persisting_finding_per_thread() -> None:
     result = await _dedupe(
-        [_node("PRRT_h", HUMAN)], [_bug("Zero division"), _bug("Divides by zero")],
+        [_node("PRRT_own", OWN, author="github-actions")], [_bug("Zero division"), _bug("Divides by zero")],
         [{"id": 0, "existing": "T0"}, {"id": 1, "existing": "T0"}],
     )
     assert [p.finding.title for p in result.persisting] == ["Zero division"]
     assert [d.finding.title for d in result.duplicates] == ["Divides by zero"]
-
-
-# One of the reviewer's own findings, on code that has changed since.
-OWN = "\U0001f41b **Unchecked divide when computing y**\n\nx / 0 raises."
 
 
 @pytest.mark.asyncio
@@ -360,7 +375,7 @@ async def test_blocking_non_bug_matching_the_reviewers_summary_without_its_line_
 
 
 def test_persisting_thread_gets_reply_and_is_unresolved() -> None:
-    node = _node("PRRT_h", HUMAN, comment_id=555)
+    node = _node("PRRT_own", OWN, comment_id=555, author="github-actions")
     host = _host([node])
     reviewer = PRReviewer("owner/repo", code_host=host)
     pf = _persisting(node)
@@ -372,14 +387,14 @@ def test_persisting_thread_gets_reply_and_is_unresolved() -> None:
     assert (pr, comment_id) == (1, 555)
     assert body.startswith(_DEFECT_PERSISTS_MARKER)
     assert "**Division by zero**" in body
-    host.unresolve_review_thread.assert_called_once_with("PRRT_h")
+    host.unresolve_review_thread.assert_called_once_with("PRRT_own")
     host.post_pr_review.assert_not_called()
     assert result.reopened == [pf.finding]
     assert result.posted == []
 
 
 def test_persisting_alongside_new_findings() -> None:
-    node = _node("PRRT_h", HUMAN)
+    node = _node("PRRT_own", OWN, author="github-actions")
     host = _host([node])
     reviewer = PRReviewer("owner/repo", code_host=host)
     new = ReviewFinding(file="app/b.py", line=1, severity="bug", title="Other bug",
@@ -387,7 +402,7 @@ def test_persisting_alongside_new_findings() -> None:
 
     result = reviewer.post_review(1, [new], "S", diff=None, persisting=[_persisting(node)])
 
-    host.unresolve_review_thread.assert_called_once_with("PRRT_h")
+    host.unresolve_review_thread.assert_called_once_with("PRRT_own")
     host.post_pr_review.assert_called_once()
     assert result.posted == [new]
     assert len(result.reopened) == 1
@@ -419,6 +434,7 @@ def test_persisting_rechecked_against_fresh_threads(
 
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
     ([], "thread gone"),
+    ([_node("PRRT_h", HUMAN)], "someone else's, still resolved: never reopened"),
     ([_node("PRRT_h", HUMAN, resolved=False)], "unresolved by someone"),
     ([_node("PRRT_h", HUMAN, resolved=False, replies=(_DEFECT_PERSISTS_MARKER + " in the current PR:\n\nx",))],
      "reopened by another run"),
@@ -461,11 +477,14 @@ def test_a_persisting_bug_whose_thread_no_longer_holds_it_is_still_filtered_if_t
 async def test_bugs_tied_to_a_thread_that_is_deleted_or_unresolved_before_posting_are_posted(
     at_post: str,
 ) -> None:
-    """The dedupe ties two bugs to someone else's resolved thread: one would
+    """The dedupe ties two bugs to a resolved thread of the reviewer's whose
+    root is not a finding, so it holds no bug back once open: one would
     reopen it, the other is its duplicate.  Deleted or unresolved before
     posting, the thread holds neither back, so both are posted and block."""
-    resolved = _node("PRRT_h", "Heads up: dividing by zero on this line (fixed I think)")
-    fresh = [] if at_post == "deleted" else [_node("PRRT_h", resolved["comments"]["nodes"][0]["body"], resolved=False)]
+    resolved = _node("PRRT_h", "Heads up: dividing by zero on this line (fixed I think)", author="github-actions")
+    fresh = [] if at_post == "deleted" else [
+        _node("PRRT_h", resolved["comments"]["nodes"][0]["body"], resolved=False, author="github-actions"),
+    ]
     host = MagicMock()
     # The dedupe reads the thread resolved; posting reads it again, changed.
     host.get_pr_review_threads.side_effect = [[resolved], fresh]
@@ -494,7 +513,7 @@ async def test_bugs_tied_to_a_thread_that_is_deleted_or_unresolved_before_postin
 
 @pytest.mark.asyncio
 async def test_a_duplicate_of_a_reopened_thread_stays_a_duplicate_when_it_is_reopened() -> None:
-    node = _node("PRRT_h", HUMAN)
+    node = _node("PRRT_own", OWN, author="github-actions")
     host = _host([node])
     reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False)
     first, second = _bug(), _bug("Unhandled ZeroDivisionError on bad input")
@@ -513,7 +532,7 @@ async def test_a_duplicate_of_a_reopened_thread_stays_a_duplicate_when_it_is_reo
 
 
 def test_persisting_tracked_by_open_issue_is_filtered() -> None:
-    node = _node("PRRT_h", HUMAN)
+    node = _node("PRRT_own", OWN, author="github-actions")
     issue = {"number": 7, "title": "Division by zero in app/a.py",
              "body": "app/a.py divides by zero"}
     host = _host([node], issues=[issue])
@@ -531,7 +550,7 @@ def test_one_reply_per_thread_across_both_paths() -> None:
     """The title matcher and the dedupe session can both pick the same
     resolved thread; it gets one reply and one unresolve."""
     own = PRReviewer._format_finding_body(_bug())
-    node = _node("PRRT_own", own)
+    node = _node("PRRT_own", own, author="github-actions")
     host = _host([node])
     reviewer = PRReviewer("owner/repo", code_host=host)
     other = _bug("Zero divisor unchecked")
@@ -547,7 +566,7 @@ def test_one_reply_per_thread_across_both_paths() -> None:
 
 
 def test_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    node = _node("PRRT_h", HUMAN)
+    node = _node("PRRT_own", OWN, author="github-actions")
     host = _host([node])
     host.unresolve_review_thread.return_value = False
     reviewer = PRReviewer("owner/repo", code_host=host)
@@ -573,7 +592,7 @@ def _revised_bug() -> ReviewFinding:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("node", [
-    _node("PRRT_h", HUMAN),  # someone else's resolved thread
+    _node("PRRT_own", OWN, author="github-actions"),  # the reviewer's own resolved thread
     _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions"),
 ])
 async def test_revised_down_bug_repeating_a_thread_is_persisting(node: dict[str, Any]) -> None:
@@ -602,8 +621,6 @@ async def test_revised_down_bug_matching_summary_or_comment_is_still_posted(
     # The reviewer's own open thread on code that changed since.
     (_node("PRRT_t", PRReviewer._format_finding_body(_bug()), resolved=False, outdated=True,
            author="github-actions"), False),
-    # Someone else's resolved thread, matched by title.
-    (_node("PRRT_t", PRReviewer._format_finding_body(_bug())), True),
 ])
 def test_revised_down_bug_matching_a_thread_by_title_reopens_it(
     node: dict[str, Any], unresolves: bool,
@@ -620,8 +637,24 @@ def test_revised_down_bug_matching_a_thread_by_title_reopens_it(
     assert host.unresolve_review_thread.called is unresolves
 
 
+@pytest.mark.parametrize("finding", [_bug(), _revised_bug()], ids=["bug", "revised-down-bug"])
+def test_a_bug_matching_someone_elses_resolved_thread_by_title_is_posted(finding: ReviewFinding) -> None:
+    """Someone else's resolved thread, shaped like the reviewer's finding, is
+    not reopened: the bug is posted as the reviewer's own comment."""
+    host = _host([_node("PRRT_t", PRReviewer._format_finding_body(_bug()))])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+
+    result = reviewer.post_review(1, [finding], "S", diff=None)
+
+    assert result.posted == [finding]
+    assert result.reopened == []
+    host.reply_to_review_comment.assert_not_called()
+    host.unresolve_review_thread.assert_not_called()
+    host.post_pr_review.assert_called_once()
+
+
 def test_revised_down_bug_persisting_is_reopened_after_the_recheck() -> None:
-    node = _node("PRRT_h", HUMAN)
+    node = _node("PRRT_own", OWN, author="github-actions")
     host = _host([node])
     reviewer = PRReviewer("owner/repo", code_host=host)
     pf = _persisting(node, _revised_bug())
@@ -629,7 +662,7 @@ def test_revised_down_bug_persisting_is_reopened_after_the_recheck() -> None:
     result = reviewer.post_review(1, [], "S", diff="", persisting=[pf])
 
     assert result.reopened == [pf.finding]
-    host.unresolve_review_thread.assert_called_once_with("PRRT_h")
+    host.unresolve_review_thread.assert_called_once_with("PRRT_own")
 
 
 # ------------------------------------------------------------------
@@ -664,6 +697,12 @@ PERSIST_REPLY = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n\U0001f41b **X
     (_thread(reply_bodies=[PERSIST_REPLY], is_resolved=True), False),
     # Ordinary human thread with a reply: not the reviewer's to audit.
     (_thread(reply_bodies=["ok"]), False),
+    # The reply left as the root once someone deleted the thread's root:
+    # it still needs an answer, outdated or not.
+    (_thread(body=PERSIST_REPLY), True),
+    (_thread(body=PERSIST_REPLY, is_outdated=True), True),
+    (_thread(body=PERSIST_REPLY, reply_bodies=["Fixed in 1a2b3c4"]), False),
+    (_thread(body=PERSIST_REPLY, is_resolved=True), False),
 ])
 def test_gate_treats_reviewer_persists_reply_as_unanswered(
     thread: ReviewThread, expected: bool,

@@ -37,8 +37,8 @@ the thread stays open. ``--skip-resolve-fixed`` turns that pass off.
 
 Exits 1 whenever the reviewer produces a comment — i.e. a finding of any
 severity (bug, suggestion, or nit) is newly posted, or a bug is flagged as
-persisting on a resolved thread — so the PR is blocked until those comments
-are addressed. Findings already tracked by open issues, escalated to issues,
+persisting on one of the reviewer's own resolved threads — so the PR is
+blocked until those comments are addressed. Findings already tracked by open issues, escalated to issues,
 or matching an existing review thread are not freshly produced and do not
 affect the exit code, and neither do threads resolved as fixed. Infrastructure failures (API errors, SDK crashes) also
 exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
@@ -1659,8 +1659,9 @@ def _finish_dry_run(
     # with existing unresolved review threads.  Any finding that survives
     # both filters (i.e. would actually be posted or cause a reopen)
     # triggers exit 1, regardless of severity.
-    # Bugs the dedupe matched to a resolved thread would get a reply and
-    # reopen it, so they count too unless an open issue tracks them.
+    # Bugs the dedupe matched to one of the reviewer's own resolved threads
+    # would get a reply and reopen it, so they count too unless an open issue
+    # tracks them.
     # max_findings caps the new posts as post_review does, and a
     # pre-existing new post does not block under pre_existing = "non-blocking".
     persisting = [p.finding for p in result.persisting]

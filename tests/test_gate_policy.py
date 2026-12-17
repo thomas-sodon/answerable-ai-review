@@ -671,7 +671,8 @@ def test_the_defaults_answer_as_the_gate_always_has() -> None:
     reviewer = _reviewer(_host())
     ctx = reviewer._trust_context(1)
     authors = reviewer._answer_authors()
-    roots = [f"{ICON['bug']} **{TITLE}**\n\nwhy", "A question about the design"]
+    # The last two: a reply of the reviewer's left as the root once someone deleted the root.
+    roots = [f"{ICON['bug']} **{TITLE}**\n\nwhy", "A question about the design", _DP, _AR]
     for root, replies, resolved, outdated in itertools.product(roots, _REPLY_SHAPES, (False, True), (False, True)):
         thread = _thread_object(root, replies, resolved=resolved, outdated=outdated)
         assert reviewer._thread_unanswered(thread, ctx, authors) is PRReviewer._is_unreplied_ai_thread(thread), (
