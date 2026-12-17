@@ -13,6 +13,7 @@ from answerable.github import GitHubError
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER, _FIXED_LOCALLY_MARKER
 from answerable.review import (
     _AI_FINDING_RE,
+    _INLINE_ANSWER_HINT,
     _OVERFLOW_ACK_SENTINEL,
     _OVERFLOW_ANSWER_HINT,
     _OVERFLOW_LEGACY_HEADER,
@@ -122,12 +123,18 @@ diff --git a/app/real.py b/app/real.py
 """
 
 
+def _comments(bodies: list[str], login: str = "alice") -> list[dict[str, object]]:
+    """PR comments by *login*, who has write access (:func:`_reviewer`)."""
+    return [{"body": b, "author": {"__typename": "User", "login": login}} for b in bodies]
+
+
 def _reviewer(host: MagicMock | None = None) -> PRReviewer:
     if host is None:
         host = MagicMock()
         # Defaults so filtering is a no-op unless a test configures them.
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
+    host.get_permission.return_value = "write"
     # Verification and dedupe off: these tests cover the single review call;
     # the follow-up sessions are covered in test_verification.py / test_dedupe.py.
     return PRReviewer(
@@ -742,7 +749,7 @@ def test_review_body_quoted_in_a_comment_acknowledges_nothing() -> None:
     assert _OVERFLOW_ACK_SENTINEL not in body
     host.get_pr_review_bodies.return_value = [body]
     quoted = "\n".join(f"> {line}" for line in body.splitlines()) + "\n\nCan someone explain this one?"
-    host.get_pr_comment_bodies.return_value = [quoted]
+    host.get_pr_comments.return_value = _comments([quoted])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -756,7 +763,7 @@ def test_build_review_payload_disclaimer() -> None:
     reviewer = _reviewer()
     payload = reviewer._build_review_payload([], {}, "All good")
     assert payload["body"].endswith(
-        "*AI-generated review by Answerable — new findings fail this check*",
+        f"{_INLINE_ANSWER_HINT}\n\n*AI-generated review by Answerable — new findings fail this check*",
     )
     assert "advisory only" not in payload["body"].lower()
 
@@ -941,9 +948,9 @@ def test_legacy_title_keyed_ack_still_matches() -> None:
     ]
     legacy = _legacy_overflow_fingerprint(finding)
     assert legacy != _overflow_fingerprint(finding)
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n- {legacy} — {_FIXED_LOCALLY_MARKER}",
-    ]
+    ])
 
     assert reviewer.find_unreplied_comments(7).overflow == []
 
@@ -968,9 +975,9 @@ def test_coarse_keyed_ack_suppresses_legacy_rendered_finding() -> None:
         f"- {legacy} **a.py:5** [bug] — Race condition: d\n"
         f"<!-- /answerable:overflow -->",
     ]
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n- {coarse} — {_FIXED_LOCALLY_MARKER}",
-    ]
+    ])
 
     assert reviewer.find_unreplied_comments(7).overflow == []
 
@@ -994,7 +1001,7 @@ def test_union_overflow_findings_newest_title_wins_for_one_handle() -> None:
     union keeps one entry and the newest body's text wins."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     old = ReviewFinding(file="a.py", line=7, severity="bug",
@@ -1020,7 +1027,7 @@ def test_union_overflow_keeps_two_distinct_findings_at_one_site() -> None:
     still collapse to that same pair rather than duplicating them."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     first = ReviewFinding(file="a.py", line=7, severity="bug",
@@ -1060,7 +1067,7 @@ def test_union_overflow_collapses_legacy_title_derived_renderings() -> None:
     the current coarse handle."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     finding = ReviewFinding(file="a.py", line=7, severity="bug",
@@ -1092,7 +1099,7 @@ def test_union_overflow_merge_key_keeps_file_level_renderings_distinct() -> None
     survive the union separately."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     first = ReviewFinding(file="a.py", line=0, severity="bug",
@@ -1116,7 +1123,7 @@ def test_union_overflow_keeps_widest_block_for_a_handle() -> None:
     so the finding the newest review happened to omit stays selectable."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     first = ReviewFinding(file="a.py", line=7, severity="bug",
@@ -1911,6 +1918,7 @@ def _make_thread(
     is_resolved: bool = False,
     thread_id: str = "PRRT_1",
     comment_id: int = 100,
+    author: str = "github-actions[bot]",
     replies: tuple[str, ...] = (),
 ) -> ReviewThread:
     return ReviewThread(
@@ -1918,13 +1926,15 @@ def _make_thread(
         comment_id=comment_id,
         path=path,
         body=body,
+        author=author,
         reply_bodies=list(replies),
+        reply_authors=["dev"] * len(replies),
         is_resolved=is_resolved,
     )
 
 
 def _match(finding: ReviewFinding, threads: list[ReviewThread]) -> ReviewThread | None:
-    return PRReviewer._match_findings_to_threads([finding], threads).get(id(finding))
+    return _reviewer()._match_findings_to_threads([finding], threads).get(id(finding))
 
 
 def test_parse_review_threads_null_comments() -> None:
@@ -2087,22 +2097,10 @@ def test_each_thread_matches_one_finding_the_nearest() -> None:
     far.line, near.line, other.line = 25, 12, 18
     first, second = _thread_at(10, "a"), _thread_at(40, "b")
     findings = [far, near, other]
-    assert PRReviewer._match_findings_to_threads(findings, [first]) == {id(near): first}
-    assert PRReviewer._match_findings_to_threads(findings, [first, second]) == {
+    assert _reviewer()._match_findings_to_threads(findings, [first]) == {id(near): first}
+    assert _reviewer()._match_findings_to_threads(findings, [first, second]) == {
         id(near): first, id(far): second,
     }
-
-
-def test_match_skips_a_resolved_outdated_thread_for_bugs_only() -> None:
-    """Reopened or not, it can't hold a bug: the reply check skips it."""
-    thread = _thread_at(10, "T", outdated=True)
-    thread.is_resolved = True
-    bug, suggestion = _make_finding(), _make_finding()
-    bug.severity, suggestion.severity = "bug", "suggestion"
-    assert _match(bug, [thread]) is None
-    assert _match(suggestion, [thread]) is thread
-    thread.reply_bodies.append("Tracked in #12")
-    assert _match(bug, [thread]) is thread
 
 
 @pytest.mark.parametrize(("title", "line", "posted"), [
@@ -2119,7 +2117,8 @@ def test_post_review_posts_a_different_bug_with_a_similar_title(
         "id": "T", "isResolved": False, "isOutdated": False,
         "comments": {"nodes": [
             {"databaseId": 1, "path": "a.py", "line": 10,
-             "body": "\U0001f41b **Missing error handling in parse_config**\n\nd"},
+             "body": "\U0001f41b **Missing error handling in parse_config**\n\nd",
+                 "author": {"__typename": "Bot", "login": "github-actions"}},
             {"databaseId": 2, "path": "a.py", "body": "ok"},
         ]},
     }]
@@ -2302,11 +2301,11 @@ _AI_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
     "Out of scope here.\nTracked in #42", "```python\nload(None)\n```\n\nTracked in #42",
     "```\nload(None)\n```\nTracked in #42", "- ```\n  load(None)\n  ```\n\nTracked in #42",
     "```load()``` is older.\n\nTracked in #42", "1. Real\n\n    Tracked in #42",
-    "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
+    "## Status\nTracked in #42", "Real.\n\n---\nTracked in #42", "Tracked in `https://github.com/o/r/issues/42`", "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
 ])
 def test_thread_has_issue_link(reply: str) -> None:
-    assert PRReviewer._thread_has_issue_link(_make_thread(replies=(reply,))) is True
-    assert PRReviewer._thread_has_issue_link(_make_thread(body=reply)) is True
+    assert _reviewer()._thread_has_issue_link(_make_thread(replies=(reply,))) is True
+    assert _reviewer()._thread_has_issue_link(_make_thread(body=reply, author="dev")) is True
 
 
 @pytest.mark.parametrize("reply", [
@@ -2324,25 +2323,25 @@ def test_thread_has_issue_link(reply: str) -> None:
     "Fixed. The other callers are\ntracked in #42.", "This is not\ntracked in #42.",
     "Fixed. Remaining callers:\ntracked in #42.", "Fixed. The other callers are\n**tracked** in #42.", "This is not\n*tracked in #42*",
     # Questions
-    "Tracked in #42?", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
+    "Tracked in #42?", "_Tracked in #42?_", "Tracked in [PROJ-42, right?](https://example.com/PROJ-42)", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
     "Tracked in [#42](https://github.com/o/r/issues/42)?",
     # Quotes and code
     "> Tracked in #42\n\nThat one is unrelated.", "- > Tracked in #42",
     "Removed `# TODO: tracked in #42`", "Fixed:\n```diff\n-# tracked in #42\n```", "```\ntracked in #42\n```",
     "```\nLoad the config.\n\nTracked in #42\n```", "- ~~~md\n  Done.\n\n  Tracked in #42\n  ~~~",
     "````\n```\n\nTracked in #42\n````", "```\nnever closed\n\nTracked in #42",
-    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43",
+    "Removed this:\n\n    Tracked in #42\n\n    Tracked in #43", "```\nx\n```\n    Tracked in #42",
 ])
 def test_thread_has_no_issue_link(reply: str) -> None:
-    assert PRReviewer._thread_has_issue_link(_make_thread(replies=(reply,))) is False
-    assert PRReviewer._thread_has_issue_link(_make_thread(body=reply)) is False
+    assert _reviewer()._thread_has_issue_link(_make_thread(replies=(reply,))) is False
+    assert _reviewer()._thread_has_issue_link(_make_thread(body=reply, author="dev")) is False
 
 
 def test_issue_named_by_the_reviewer_itself_is_not_a_link() -> None:
     finding = f"{_AI_ROOT}\n\nThe TODO is stale:\n\nTracked in #42, which is closed."
     persists = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{finding}"
     resolved = f"{_AUTO_RESOLVED_MARKER} in the current PR.\n\nTracked in #42 now."
-    assert PRReviewer._thread_has_issue_link(_make_thread(body=finding, replies=(persists, resolved))) is False
+    assert _reviewer()._thread_has_issue_link(_make_thread(body=finding, replies=(persists, resolved))) is False
 
 
 @pytest.mark.parametrize("run", [
@@ -2354,7 +2353,7 @@ def test_issue_link_long_runs_stay_fast(run: str) -> None:
     runs = run * (65_000 // len(run))
     bodies = tuple(f"{start}{runs}" for start in ("not ", "tracked", "tracked in ", "tracked in [", "tracked in #1"))
     began = time.perf_counter()
-    PRReviewer._thread_has_issue_link(_make_thread(replies=bodies))
+    _reviewer()._thread_has_issue_link(_make_thread(replies=bodies))
     assert time.perf_counter() - began < 2
 
 
@@ -2372,16 +2371,18 @@ def _graphql_thread_node(
     path: str = "app/review.py",
     body: str = "\U0001f41b **Unused import detected**\n\nos is unused",
     extra_comments: list[dict[str, object]] | None = None,
+    resolved_by: str | None = None,
 ) -> dict[str, object]:
-    """Build a raw GraphQL thread node dict."""
+    """Build a raw GraphQL thread node dict; replies are by a person unless they say."""
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body},
+        {"databaseId": comment_id, "path": path, "body": body, "author": {"__typename": "Bot", "login": "github-actions"}},
     ]
     if extra_comments:
-        comments.extend(extra_comments)
+        comments.extend({"author": {"__typename": "User", "login": "dev"}, **c} for c in extra_comments)
     return {
         "id": thread_id,
         "isResolved": is_resolved,
+        "resolvedBy": {"__typename": "User", "login": resolved_by} if resolved_by else None,
         "isOutdated": is_outdated,
         "comments": {"nodes": comments},
     }
@@ -2645,12 +2646,13 @@ def test_find_unreplied_comments_acceptance_matrix() -> None:
             thread_id="T_replied", path="b.py", comment_id=20,
             body=PRReviewer._format_finding_body(replied),
             extra_comments=[
-                {"databaseId": 21, "path": "b.py", "body": "Thanks, fixed."},
+                {"databaseId": 21, "path": "b.py", "body": "Fixed, thanks.",
+                 "author": {"__typename": "User", "login": "alice"}},
             ],
         ),
         _graphql_thread_node(
             thread_id="T_resolved", path="c.py", comment_id=30,
-            is_resolved=True,
+            is_resolved=True, resolved_by="alice",
             body=PRReviewer._format_finding_body(resolved),
         ),
         _graphql_thread_node(
@@ -2668,9 +2670,9 @@ def test_find_unreplied_comments_acceptance_matrix() -> None:
     payload = reviewer._build_review_payload([of_acked, of_open], {}, "Summary")
     host.get_pr_review_bodies.return_value = [payload["body"]]
     acked_fp = _overflow_fingerprint(of_acked)
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n{acked_fp} — Fixed automatically",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(7)
 
@@ -2688,7 +2690,7 @@ def _overflow_host(reviewer_host: MagicMock, reviewer: PRReviewer) -> ReviewFind
     reviewer_host.get_pr_review_bodies.return_value = [
         reviewer._build_review_payload([finding], {}, "Summary")["body"],
     ]
-    reviewer_host.get_pr_comment_bodies.return_value = []
+    reviewer_host.get_pr_comments.return_value = []
     return finding
 
 
@@ -2699,9 +2701,9 @@ def test_find_unreplied_comments_notes_an_ack_without_a_verdict() -> None:
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\nAnswers:\n\n- {fp} — looking into it, a fix will follow.",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2726,7 +2728,7 @@ def test_find_unreplied_comments_notes_a_fix_held_back(answer: str) -> None:
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
-    host.get_pr_comment_bodies.return_value = [f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — {answer}"]
+    host.get_pr_comments.return_value = _comments([f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — {answer}"])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2742,10 +2744,10 @@ def test_find_unreplied_comments_notes_a_verdict_added_to_a_pasted_finding() -> 
     reviewer = _reviewer(host)
     finding = _overflow_host(host, reviewer)
     fp = _overflow_fingerprint(finding)
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — "
         f"{finding.title} — fixed in 1a2b3c4",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2761,14 +2763,14 @@ def test_find_unreplied_comments_notes_the_answer_under_a_pasted_finding() -> No
     finding = _overflow_host(host, reviewer)
     fp = _overflow_fingerprint(finding)
     pasted = f"- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — fixed by #50 once it merges",
-    ]
+    ])
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_FIX_HELD_BACK}
 
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n{pasted}\n- {fp} — looking into it",
-    ]
+    ])
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_VERDICT}
 
 
@@ -2782,10 +2784,10 @@ def test_find_unreplied_comments_notes_an_answer_elsewhere_under_a_pasted_findin
     fp = _overflow_fingerprint(finding)
     pasted = f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} **{finding.file}:{finding.line}** [{finding.severity}] — {finding.title}"
 
-    host.get_pr_comment_bodies.return_value = [pasted, f"- {fp} — fixed in 1a2b3c4"]
+    host.get_pr_comments.return_value = _comments([pasted, f"- {fp} — fixed in 1a2b3c4"])
     assert reviewer.find_unreplied_comments(3).overflow_notes == {fp: ACK_WITHOUT_MARKER}
 
-    host.get_pr_comment_bodies.return_value = [pasted]
+    host.get_pr_comments.return_value = _comments([pasted])
     host.get_pr_review_bodies.return_value = [
         *host.get_pr_review_bodies.return_value, f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — fixed in 1a2b3c4",
     ]
@@ -2816,11 +2818,11 @@ def test_find_unreplied_comments_counts_a_plain_words_answer() -> None:
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\nRe {fp} (`strutcut/template.py:606`, a new take keeps the previous "
         "take's `room_drift`): fixed in 8c7464d. `finish` now sets `record.room_drift = None` before "
         "the room check.",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2862,9 +2864,9 @@ def test_find_unreplied_comments_notes_a_handle_that_is_not_first_on_its_line() 
         reviewer._build_review_payload([first, second], {}, "Summary")["body"],
     ]
     fp_first, fp_second = _overflow_fingerprint(first), _overflow_fingerprint(second)
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n- {fp_first}, {fp_second} — Fixed automatically in d71aaa8",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2879,14 +2881,14 @@ def test_find_unreplied_comments_notes_an_ack_without_the_marker() -> None:
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
-    host.get_pr_comment_bodies.return_value = [f"- {fp} — Fixed automatically in d71aaa8"]
+    host.get_pr_comments.return_value = _comments([f"- {fp} — Fixed automatically in d71aaa8"])
 
     report = reviewer.find_unreplied_comments(3)
 
     assert [f.fingerprint for f in report.overflow] == [fp]
     assert report.overflow_notes == {fp: ACK_WITHOUT_MARKER}
 
-    host.get_pr_comment_bodies.return_value = [f"Is {fp} really a problem?"]
+    host.get_pr_comments.return_value = _comments([f"Is {fp} really a problem?"])
     assert reviewer.find_unreplied_comments(3).overflow_notes == {}
 
 
@@ -2909,10 +2911,10 @@ def test_find_unreplied_comments_notes_never_change_what_is_reported() -> None:
     host = MagicMock()
     reviewer = _reviewer(host)
     fp = _overflow_fingerprint(_overflow_host(host, reviewer))
-    host.get_pr_comment_bodies.return_value = [
+    host.get_pr_comments.return_value = _comments([
         f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — Fixed in d71aaa8",
         f"{_OVERFLOW_ACK_SENTINEL}\n- {fp} — Fixed automatically in d71aaa8",
-    ]
+    ])
 
     report = reviewer.find_unreplied_comments(3)
 
@@ -2921,9 +2923,8 @@ def test_find_unreplied_comments_notes_never_change_what_is_reported() -> None:
     assert host.get_pr_review_bodies.call_count == 1
 
 
-def test_find_unreplied_comments_outdated_thread_exempt() -> None:
-    """An outdated bare AI thread is exempt (a comment-remediation run does not
-    act on it either), so it is not reported."""
+def test_find_unreplied_comments_outdated_thread_is_not_exempt() -> None:
+    """Changing the line a finding is on doesn't answer it."""
     host = MagicMock()
     finding = ReviewFinding(file="a.py", line=1, severity="bug",
                             title="Outdated bug", description="d", fix_plan="f")
@@ -2933,13 +2934,14 @@ def test_find_unreplied_comments_outdated_thread_exempt() -> None:
         ),
     ]
     host.get_pr_review_bodies.return_value = []
-    host.get_pr_comment_bodies.return_value = []
     reviewer = _reviewer(host)
 
     report = reviewer.find_unreplied_comments(1)
 
-    assert report.inline == []
+    assert [t.thread_id for t in report.inline] == ["PRRT_1"]
+    assert report.inline_notes == {"PRRT_1": "No one has replied."}
     assert report.overflow == []
+    host.get_pr_comments.assert_not_called()  # only overflow findings need them
 
 
 def test_find_unreplied_comments_empty_when_no_comments() -> None:
@@ -2948,7 +2950,7 @@ def test_find_unreplied_comments_empty_when_no_comments() -> None:
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
     host.get_pr_review_bodies.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     report = reviewer.find_unreplied_comments(3)
@@ -2982,7 +2984,7 @@ def test_find_unreplied_comments_unions_overflow_bodies() -> None:
     block is non-cumulative, so an older body's finding is still open."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     old = ReviewFinding(file="old.py", line=0, severity="bug",
@@ -3006,7 +3008,7 @@ def test_find_unreplied_comments_skips_newer_body_without_overflow_block() -> No
     that does carry one still reports its still-open finding."""
     host = MagicMock()
     host.get_pr_review_threads.return_value = []
-    host.get_pr_comment_bodies.return_value = []
+    host.get_pr_comments.return_value = []
     reviewer = _reviewer(host)
 
     old = ReviewFinding(file="old.py", line=0, severity="suggestion",

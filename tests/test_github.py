@@ -209,7 +209,10 @@ class TestGetPrReviewThreads:
             cmd[i + 1] for i, v in enumerate(cmd)
             if v == "-f" and cmd[i + 1].startswith("query=")
         )
-        for fragment in ("line", "originalLine", "author{login}"):
+        for fragment in (
+            "line", "originalLine", "author{__typename login}",
+            "resolvedBy{__typename login}",
+        ):
             assert fragment in query_arg
 
     def test_success_returns_nodes(self) -> None:
@@ -307,7 +310,10 @@ class TestGetPrReviewThreads:
         threads, run = self._threads(
             self._thread_page([thread]),
             {"node": {"comments": _page([{"body": "hm"}], "C2")}},
-            {"node": {"comments": _page([{"body": f"{_DEFECT_PERSISTS_MARKER} in the current PR"}])}},
+            {"node": {"comments": _page([{
+                "body": f"{_DEFECT_PERSISTS_MARKER} in the current PR",
+                "author": {"__typename": "Bot", "login": "github-actions"},
+            }])}},
         )
 
         second, third = (c.args[0] for c in run.call_args_list[1:])
@@ -315,7 +321,8 @@ class TestGetPrReviewThreads:
         assert "id=T1" in third and "after=C2" in third
         (parsed,) = PRReviewer._parse_review_threads(threads)
         assert len(parsed.reply_bodies) == 3
-        assert PRReviewer._is_unreplied_ai_thread(parsed) is True
+        reason = PRReviewer("owner/repo", code_host=MagicMock())._unanswered_reason(parsed)
+        assert reason is not None and "found it again" in reason
 
     @pytest.mark.parametrize("threads", [
         {"nodes": []},  # no pageInfo
@@ -464,6 +471,64 @@ class TestGetPrReviewBodies:
         cmd = mock_run.call_args[0][0]
         assert cmd == ["gh", "pr", "view", "1", "--json", "reviews"]
         assert "--repo" not in cmd
+
+
+class TestGetPrComments:
+    """Tests for GitHubClient.get_pr_comments."""
+
+    def test_reads_every_page_with_authors(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        author = {"__typename": "Bot", "login": "app"}
+        nodes = [{"body": "a", "author": author}, {"body": "b", "author": None}]
+        pages = [_page(nodes[:1], "CUR"), _page(nodes[1:])]
+        results = [
+            MagicMock(stdout=json.dumps({"data": {"repository": {"pullRequest": {"comments": p}}}}))
+            for p in pages
+        ]
+        with patch.object(client, "_run", side_effect=results) as run:
+            assert client.get_pr_comments(7) == nodes
+        first, second = (c.args[0] for c in run.call_args_list)
+        assert "pr=7" in first and "author{__typename login}" in " ".join(first)
+        assert "after=CUR" in second
+
+    def test_raises_when_the_list_is_incomplete(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        result = MagicMock(stdout=json.dumps({"data": {"repository": {"pullRequest": None}}}))
+        with (
+            patch.object(client, "_run", return_value=result),
+            pytest.raises(GitHubError, match="Could not read all comments for PR #7"),
+        ):
+            client.get_pr_comments(7)
+        with pytest.raises(GitHubError, match="owner/repo"):
+            GitHubClient(repo="bad").get_pr_comments(7)
+
+
+class TestGetPermission:
+    """Tests for GitHubClient.get_permission."""
+
+    def test_reads_the_base_role(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with patch.object(client, "_run", return_value=MagicMock(stdout="write\n")) as run:
+            assert client.get_permission("a/b") == "write"
+        assert run.call_args.args[0] == [
+            "gh", "api", "repos/owner/repo/collaborators/a%2Fb/permission", "--jq", ".permission",
+        ]
+
+    def test_unknown_login_has_none(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with patch.object(client, "_run", side_effect=GitHubError("gh: zed is not a user (HTTP 404)")):
+            assert client.get_permission("zed") == "none"
+
+    @pytest.mark.parametrize("error", [
+        "gh: Resource not accessible by integration (HTTP 403)", "gh: Not Found (HTTP 404)", "timed out",
+    ])
+    def test_any_other_failure_raises_and_names_the_permission(self, error: str) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with (
+            patch.object(client, "_run", side_effect=GitHubError(error)),
+            pytest.raises(GitHubError, match=r"@zed's permission .* metadata: read"),
+        ):
+            client.get_permission("zed")
 
 
 class TestGetPrCommentBodies:

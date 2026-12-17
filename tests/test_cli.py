@@ -25,6 +25,7 @@ from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
+    ACK_NO_WRITE,
     ACK_NOT_FIRST,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
@@ -516,6 +517,7 @@ class TestTomlConfigIntegration:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
     def test_gh_timeout_cli_override(self) -> None:
@@ -540,6 +542,7 @@ class TestTomlConfigIntegration:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
 
@@ -630,7 +633,7 @@ class TestRequireCommentReplies:
     The flag turns the run into a read-only reply-coverage audit: the diff
     review and posting are skipped entirely (reviewer.review / asyncio.run are
     never called), and the exit code reflects whether any of the reviewer's own
-    findings still lack a reply.
+    findings still lack an answer.
     """
 
     @staticmethod
@@ -660,6 +663,7 @@ class TestRequireCommentReplies:
         """≥1 unreplied finding → exit 1; review/asyncio.run never called; logged."""
         report = UnrepliedComments(
             inline=[self._thread("🐛 **Bare finding**\nDetails")],
+            inline_notes={"t1": "No one has replied."},
             overflow=[self._overflow()],
         )
 
@@ -679,9 +683,9 @@ class TestRequireCommentReplies:
         reviewer.find_unreplied_comments.assert_called_once_with(1)
         reviewer.review.assert_not_called()
         mock_asyncio.run.assert_not_called()
-        assert "Unreplied inline comment: a.py — Bare finding" in caplog.text
-        assert "Unreplied overflow comment: of-abc12345 b.py:10" in caplog.text
-        assert "Failing review: 2 unreplied comment(s)" in caplog.text
+        assert 'Unanswered: a.py "Bare finding". No one has replied. Someone with write access has to' in caplog.text
+        assert 'Unanswered: of-abc12345 b.py:10 "Overflow finding": No PR comment' in caplog.text
+        assert "Failing check: 2 unanswered finding(s)" in caplog.text
 
     @pytest.mark.parametrize("in_actions", [True, False])
     def test_unanswered_overflow_finding_says_how_to_answer(
@@ -728,17 +732,18 @@ class TestRequireCommentReplies:
         assert (f"::error title=Answerable::{how_to}" in out) is in_actions
 
     @pytest.mark.parametrize(("reason", "expected"), [
-        (ACK_WITHOUT_VERDICT, "of-abc12345: an acknowledgement comment lists this handle, but on a line with no verdict"),
-        (ACK_FIX_HELD_BACK, "of-abc12345: an acknowledgement comment gives this handle a fix in plain words, but a word"),
-        (ACK_NOT_FIRST, "of-abc12345: an acknowledgement comment lists this handle after another one on the same line"),
-        (ACK_IN_REVIEW, "of-abc12345: an acknowledgement for this handle was submitted as a review"),
-        (ACK_WITHOUT_MARKER, "of-abc12345: a PR comment gives this handle a verdict, but the comment lacks the"),
+        (ACK_NO_WRITE, "an acknowledgement comment answers this handle, but its author doesn't have write access"),
+        (ACK_WITHOUT_VERDICT, "an acknowledgement comment lists this handle, but on a line with no verdict"),
+        (ACK_FIX_HELD_BACK, "an acknowledgement comment gives this handle a fix in plain words, but a word"),
+        (ACK_NOT_FIRST, "an acknowledgement comment lists this handle after another one on the same line"),
+        (ACK_IN_REVIEW, "an acknowledgement for this handle was submitted as a review"),
+        (ACK_WITHOUT_MARKER, "a PR comment gives this handle a verdict, but the comment lacks the"),
     ])
     def test_uncounted_acknowledgement_is_explained(
         self, reason: str, expected: str, caplog: pytest.LogCaptureFixture,
     ) -> None:
         """When someone did write an acknowledgement that the gate does not
-        count, the log says which finding and why, next to its unreplied line."""
+        count, the log says which finding and why, on its line."""
         report = UnrepliedComments(
             overflow=[self._overflow()],
             overflow_notes={"of-abc12345": reason},
@@ -754,11 +759,8 @@ class TestRequireCommentReplies:
                 review_pr_mod.main()
 
         assert exc.value.code == 1
-        assert "Unreplied overflow comment: of-abc12345 b.py:10" in caplog.text
-        assert expected in caplog.text
-        lines = [record.getMessage() for record in caplog.records]
-        at = lines.index("Unreplied overflow comment: of-abc12345 b.py:10")
-        assert expected in lines[at + 1], "the reason follows its finding's line"
+        (line,) = [m for r in caplog.records if (m := r.getMessage()).startswith("Unanswered: ")]
+        assert line.startswith(f'Unanswered: of-abc12345 b.py:10 "Overflow finding": {expected}')
 
     def test_inline_only_failure_does_not_mention_overflow(
         self, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
@@ -779,7 +781,9 @@ class TestRequireCommentReplies:
                 review_pr_mod.main()
 
         assert review_pr_mod._OVERFLOW_ANSWER_HELP not in caplog.text
-        assert "::error" not in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert out.count("::error") == 1
+        assert "tracked in #<issue>" in out
 
     def test_no_unreplied_findings_exit_zero(self) -> None:
         """A genuinely empty report → exit 0; review/asyncio.run never called.
@@ -872,6 +876,7 @@ class TestTomlDefaultsNotFrozenAtImport:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
 

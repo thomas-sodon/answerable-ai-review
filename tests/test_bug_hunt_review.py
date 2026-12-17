@@ -6,6 +6,8 @@ real bugs are kept; tests that pass (no bug) are deleted.
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from answerable.review import PRReviewer, ReviewThread
 
 
@@ -63,6 +65,7 @@ class TestParseReviewThreadsNullBody:
         ]
         threads = PRReviewer._parse_review_threads(raw_nodes)
         assert len(threads) == 1
+        assert threads[0].body == "first comment"
         assert threads[0].reply_bodies == [""]
 
 
@@ -88,7 +91,7 @@ class TestMatchFindingToThreadNoneBody:
             is_resolved=False,
         )
         # Should not raise AttributeError
-        assert PRReviewer._match_findings_to_threads([finding], [thread]) == {}
+        assert PRReviewer("o/r", code_host=MagicMock())._match_findings_to_threads([finding], [thread]) == {}
 
 
 class TestThreadHasIssueLinkNullBodies:
@@ -101,7 +104,7 @@ class TestThreadHasIssueLinkNullBodies:
             is_resolved=True,
         )
         # Should not raise TypeError from re.search on None
-        result = PRReviewer._thread_has_issue_link(thread)
+        result = PRReviewer("o/r", code_host=MagicMock())._thread_has_issue_link(thread)
         assert result is False
 
 

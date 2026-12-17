@@ -1,16 +1,20 @@
 # Answerable
 
 **AI code review for GitHub pull requests, with a reply check that can keep a
-pull request from merging until every finding gets a response.** The check holds
-the merge once you [make it required](#make-the-checks-required). Answerable
-reads a PR's diff, asks Claude (via the
-[Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)) for a structured
-review, and posts the findings as inline review comments.
+pull request from merging until every finding is resolved, or answered as fixed,
+disputed or tracked.** The check holds the merge once you
+[make it required](#make-the-checks-required). Answerable reads a PR's diff, asks
+Claude (via the [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/))
+for a structured review, and posts the findings as inline review comments.
 
-Today any reply counts as a response, and so does resolving the thread or
-changing the line it is on. Nothing checks that the reply is right. A finding
-with no line to sit on
-[needs a PR comment in a set form](docs/REFERENCE.md#what-counts-as-answered).
+To answer a finding, someone with write access resolves its thread or replies
+`fixed in <commit>`, `disputed: <reason>` or `tracked in #<issue>`. "ok" or a
+question isn't an answer. The check reads the words, not the code: it doesn't
+check that the commit fixes the bug or that the reason is right. See
+[what counts as answered](docs/REFERENCE.md#what-counts-as-answered).
+
+Upgrading from 0.2.x or earlier?
+[Replies that used to count may not](docs/REFERENCE.md#upgrading).
 
 [![CI](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml/badge.svg)](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -60,7 +64,7 @@ jobs:
           and (.unusable_passes // [] | length == 0)'
           "$RUNNER_TEMP/answerable-run-review.json"
 
-  # Fails while any finding has no response. Makes no Claude call.
+  # Fails while any finding is neither resolved nor answered. Makes no Claude call.
   replies:
     needs: review
     if: ${{ !cancelled() }}
@@ -135,15 +139,20 @@ jobs:
 ```
 
 3. Open a pull request. Findings appear as inline review comments, and `replies`
-   fails until each one gets a response.
+   fails until each one is resolved or answered. Its log says for each finding
+   why a reply didn't count and which words would; annotations show the first
+   few.
 4. [Make the checks required](#make-the-checks-required). Until you do, a
    failing check doesn't stop anyone from merging.
 
-A comment re-runs `replies` when it is from the repository's owner, a member or
-a collaborator, or from the pull request's author. Anyone else's reply counts
-too, but only the next time `replies` runs: otherwise, on a public repository,
-any passer-by could use up its re-runs. Resolving a thread starts no workflow.
-To count either, open the failed run and choose **Re-run failed jobs**; while
+Only an answer from someone with write access counts. If a bot answers findings
+for you, name it in [`trusted-bots`](docs/REFERENCE.md#who-can-answer).
+
+A comment re-runs `replies` when GitHub marks it as from the repository's owner, a member or a collaborator,
+or when it is from the pull request's author; otherwise, on a public repository,
+any passer-by could use up the re-runs. Resolving a thread starts no workflow,
+and neither may an answer from someone whose organization membership is private.
+To count those, open the failed run and choose **Re-run failed jobs**; while
 `review` is green that re-runs only `replies`. GitHub allows
 [50 re-runs of a run, within 30 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs);
 after that, push a commit.
@@ -165,8 +174,8 @@ Then use one of these, as a repository admin:
   add `review` and `replies` with the plus button.
 
 `review` fails when the review, or one of the passes after it, broke, and
-`replies` when a finding has no response. What happens on some pull requests may
-surprise you:
+`replies` when a finding is neither resolved nor answered. What happens on some
+pull requests may surprise you:
 
 - **From a fork:** GitHub gives them no secrets, so `review` is skipped, which
   counts as success, and `replies` finds nothing and passes. Both checks are
@@ -211,17 +220,16 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** skips a finding that an open thread already raises under the
   same title near the same line, and replies on and unresolves a resolved thread
-  whose bug is still there (whoever opened the thread). If that thread is also
-  outdated, it posts the bug as a new comment instead, because the reply check
-  skips outdated threads. Drops a finding when an
+  whose bug is still there (whoever opened the thread). An open thread started by
+  a person without write access doesn't count. Drops a finding when an
   open issue labelled `ai-review` names the file and has the same title. Opens
-  such an issue when the last reply on an open thread contains *Could not prove
-  this defect* (or *bug*) and a later review finds it again under the same
-  title. Other replies, such as "not a bug", don't open one.
+  such an issue when the last reply on an open thread, by someone who can answer,
+  starts with *Could not prove this defect* (or *bug*) and a later review finds
+  it again under the same title. Other replies, such as "disputed: by design", don't open one.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
-  Claude call and fails while any finding has no response.
+  Claude call and fails while any finding is neither resolved nor answered.
 
 ## Security model
 
@@ -257,7 +265,8 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
   [size limits](docs/REFERENCE.md#files-not-fully-reviewed) aren't reviewed
   (the run names them, but
   doesn't fail for it). Someone who can
-  change the workflow file can change or remove the review. Treat it as a check
+  change the workflow file can change or remove the review and the reply check.
+  Treat it as a check
   on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic
   credential and the GitHub token to the reviewer only as environment variables

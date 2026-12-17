@@ -57,13 +57,15 @@ def _graphql_thread_node(
     reply_bodies: list[str] | None = None,
 ) -> dict[str, object]:
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body},
+        {"databaseId": comment_id, "path": path, "body": body,
+         "author": {"__typename": "Bot", "login": "github-actions"}},
     ]
     for i, reply in enumerate(reply_bodies or []):
         comments.append({
             "databaseId": comment_id + 1 + i,
             "path": path,
             "body": reply,
+            "author": {"__typename": "User", "login": "dev"},
         })
     return {
         "id": thread_id,
@@ -78,6 +80,7 @@ def _reviewer(host: MagicMock | None = None) -> PRReviewer:
         host = MagicMock()
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
+    host.get_permission.return_value = "write"
     return PRReviewer("owner/repo", code_host=host)
 
 
@@ -170,24 +173,24 @@ class TestThreadDisputesFinding:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
             body="bug",
-            reply_bodies=["Could not prove this defect with a failing test."],
+            reply_bodies=["Could not prove this defect with a failing test."], reply_authors=["dev"],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is True
+        assert _reviewer()._thread_disputes_finding(thread) is True
 
     def test_legacy_bug_wording_still_recognized(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
             body="bug",
-            reply_bodies=["Could not prove this bug with a failing test."],
+            reply_bodies=["Could not prove this bug with a failing test."], reply_authors=["dev"],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is True
+        assert _reviewer()._thread_disputes_finding(thread) is True
 
     def test_no_replies(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
             body="bug", reply_bodies=[],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is False
+        assert _reviewer()._thread_disputes_finding(thread) is False
 
     def test_dispute_overridden_by_later_reply(self) -> None:
         """Only the last reply counts — a later reply (e.g. claim retry) cancels it."""
@@ -198,8 +201,9 @@ class TestThreadDisputesFinding:
                 "Could not prove this defect",
                 "\u23f3 Working on a fix...",
             ],
+            reply_authors=["dev", "dev"],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is False
+        assert _reviewer()._thread_disputes_finding(thread) is False
 
 
 # ------------------------------------------------------------------
@@ -313,7 +317,8 @@ class TestHandleDisagreements:
         thread = ReviewThread(
             thread_id="PRRT_1", comment_id=100, path="app/review.py",
             body="\U0001f4a1 **Unused import detected**\nos is unused",
-            reply_bodies=["Could not prove this defect."],
+            author="github-actions[bot]",
+            reply_bodies=["Could not prove this defect."], reply_authors=["dev"],
             is_resolved=False, is_outdated=False,
         )
         finding = _make_finding(severity="suggestion")
@@ -424,8 +429,8 @@ class TestHandleDisagreements:
         host.reply_to_review_comment.assert_not_called()
 
     def test_skips_outdated_disputed_thread(self) -> None:
-        """Outdated threads (commented code has changed) must not be escalated
-        — escalation would contradict the ``skip outdated`` invariant."""
+        """Outdated threads (commented code has changed) are not escalated:
+        the code the dispute was about is gone."""
         host = MagicMock()
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
@@ -557,8 +562,9 @@ class TestHandleDisagreements:
             "isResolved": False,
             "comments": {"nodes": [
                 {"databaseId": 100, "path": "app/review.py",
-                 "body": root_body},
+                 "body": root_body, "author": {"__typename": "Bot", "login": "github-actions"}},
                 {"databaseId": 101, "path": "app/review.py",
+                 "author": {"__typename": "User", "login": "dev"},
                  "body": "Could not prove this defect with a failing test."},
             ]},
         }

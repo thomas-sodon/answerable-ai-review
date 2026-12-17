@@ -52,10 +52,14 @@ def _node(
     replies: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     root = {"databaseId": comment_id, "path": path, "body": body, "line": 2,
-            "author": {"login": "github-actions"}}
+            "author": {"__typename": "Bot", "login": "github-actions"}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
-        "comments": {"nodes": [root, *({"body": r} for r in replies)]},
+        "resolvedBy": {"__typename": "User", "login": "alice"} if resolved else None,
+        "comments": {"nodes": [root, *(
+            {"body": r, "author": {"__typename": "User", "login": "alice"}}
+            for r in replies
+        )]},
     }
 
 
@@ -73,6 +77,7 @@ def _host(nodes: list[dict[str, Any]]) -> MagicMock:
     host.get_pr_comment_bodies.return_value = []
     host.list_issues.return_value = []
     host.resolve_review_thread.return_value = True
+    host.get_permission.return_value = "write"
     return host
 
 
@@ -233,7 +238,7 @@ class TestReplyToReviewComment:
     (_node(thread_id=""), False),  # cannot be resolved without an id
 ])
 def test_is_fix_candidate(node: dict[str, Any], expected: bool) -> None:
-    assert PRReviewer._is_fix_candidate(_thread(node)) is expected
+    assert PRReviewer("o/r", code_host=_host([node]))._is_fix_candidate(_thread(node)) is expected
 
 
 # ------------------------------------------------------------------
@@ -462,7 +467,7 @@ def test_reply_failure_unresolves_the_thread_again(
     assert "unresolved it again" in caplog.text
     # The thread is back where it was: still a candidate for the next run.
     (fresh,) = PRReviewer._parse_review_threads(host.get_pr_review_threads(1))
-    assert PRReviewer._is_fix_candidate(fresh)
+    assert reviewer._is_fix_candidate(fresh)
 
 
 def test_reply_and_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
@@ -545,12 +550,16 @@ def test_resolves_alongside_new_findings() -> None:
 @pytest.mark.parametrize(("node", "unreplied"), [
     (_node(resolved=True, replies=(AUTO,)), False),  # resolved: answered
     (_node(replies=(AUTO,)), True),  # someone reopened it without a word
-    (_node(replies=(AUTO, "It is still broken because ...")), False),
+    (_node(replies=(AUTO, "It is still broken because ...")), True),  # says why, answers nothing
+    (_node(replies=(AUTO, "Tracked in #12")), False),
 ])
 def test_gate_does_not_count_the_auto_resolve_reply(
     node: dict[str, Any], unreplied: bool,
 ) -> None:
-    assert PRReviewer._is_unreplied_ai_thread(_thread(node)) is unreplied
+    host = MagicMock()
+    host.get_permission.return_value = "write"
+    reason = PRReviewer("owner/repo", code_host=host)._unanswered_reason(_thread(node))
+    assert (reason is not None) is unreplied
 
 
 # ------------------------------------------------------------------

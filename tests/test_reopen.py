@@ -18,7 +18,6 @@ from answerable.review import (
     PRReviewer,
     ReviewFinding,
     ReviewResult,
-    ReviewThread,
 )
 from answerable.sdk import QueryResult, QueryUsage
 from answerable.shard import Unreviewed
@@ -34,11 +33,15 @@ def _node(
     replies: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     root = {"databaseId": comment_id, "path": path, "body": body, "line": 2,
-            "author": {"login": author}}
+            "author": {"__typename": "User", "login": author}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
-        "comments": {"nodes": [root, *({"body": r} for r in replies)]},
+        "comments": {"nodes": [root, *map(_reply, replies)]},
     }
+
+
+def _reply(body: str, login: str = "alice") -> dict[str, Any]:
+    return {"body": body, "author": {"__typename": "User", "login": login}}
 
 
 def _bug(title: str = "Division by zero", severity: str = "bug") -> ReviewFinding:
@@ -55,6 +58,7 @@ def _host(nodes: list[dict[str, Any]], issues: list[dict[str, Any]] | None = Non
     host.get_pr_review_bodies.return_value = []
     host.get_pr_comment_bodies.return_value = []
     host.unresolve_review_thread.return_value = True
+    host.get_permission.return_value = "write"
     return host
 
 
@@ -283,7 +287,6 @@ def test_persisting_alongside_new_findings() -> None:
 
 
 @pytest.mark.parametrize(("fresh_nodes", "reason"), [
-    ([], "thread gone"),
     ([_node("PRRT_h", HUMAN, resolved=False)], "already reopened"),
     ([_node("PRRT_h", HUMAN, replies=("Tracked in #40",))], "issue-linked now"),
 ])
@@ -300,6 +303,28 @@ def test_persisting_rechecked_against_fresh_threads(
     host.unresolve_review_thread.assert_not_called()
     assert result.reopened == []
     assert result.skipped == [pf.finding], reason
+
+
+@pytest.mark.parametrize("fresh_nodes", [
+    [], [_node("PRRT_h", HUMAN, resolved=False, author="stranger")],
+])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_persisting_whose_thread_holds_nothing_back_any_more_is_posted(
+    fresh_nodes: list[dict[str, Any]], tracked: bool,
+) -> None:
+    """It was deleted, or unresolved by someone who can't answer, during the review."""
+    issue = {"number": 7, "title": "AI Review: Division by zero",
+             "body": "app/a.py divides by zero", "labels": [{"name": "ai-review"}]}
+    host = _host(fresh_nodes, issues=[issue] if tracked else [])
+    host.get_permission.side_effect = lambda login: "none" if login == "stranger" else "write"
+    pf = _persisting(_node("PRRT_h", HUMAN, author="stranger"))
+
+    result = PRReviewer("owner/repo", code_host=host).post_review(1, [], "S", persisting=[pf])
+
+    assert result.posted == ([] if tracked else [pf.finding])
+    assert result.filtered == ([pf.finding] if tracked else [])
+    assert (result.skipped, result.reopened) == ([], [])
+    assert host.post_pr_review.called is not tracked
 
 
 def test_persisting_tracked_by_open_issue_is_filtered() -> None:
@@ -359,13 +384,23 @@ def test_bug_is_posted_when_its_thread_cannot_be_reopened(
 
 
 class _LiveHost:
-    """Holds threads like GitHub does, so the reply check can read them back."""
+    """Holds threads like GitHub does, so the reply check can read them back.
+    Only alice has write access."""
 
     def __init__(self, nodes: list[dict[str, Any]]) -> None:
         self.nodes = nodes
         self.mock = _host(nodes)
         self.mock.post_pr_review.side_effect = self._post
         self.mock.unresolve_review_thread.side_effect = self._unresolve
+        self.mock.reply_to_review_comment.side_effect = self._reply
+        self.mock.get_permission.side_effect = lambda login: "write" if login == "alice" else "read"
+
+    def _reply(self, _pr: int, comment_id: int, body: str) -> bool:
+        for node in self.nodes:
+            comments = node["comments"]["nodes"]
+            if comments[0]["databaseId"] == comment_id:
+                comments.append({"body": body, "author": {"__typename": "Bot", "login": "github-actions"}})
+        return True
 
     def _post(self, _pr: int, payload: dict[str, Any]) -> None:
         for c in payload["comments"]:
@@ -381,9 +416,9 @@ class _LiveHost:
 
 
 @pytest.mark.parametrize("by_title", [True, False])
-def test_bug_on_a_resolved_outdated_thread_is_held_by_the_reply_check(by_title: bool) -> None:
-    """Reopening it would not turn the reply check red, so the bug gets a new
-    comment, once, whether the title or the dedupe session matched it."""
+def test_bug_on_a_resolved_outdated_thread_reopens_it(by_title: bool) -> None:
+    """The reply check counts outdated threads, so the thread itself holds the
+    bug, whether the title or the dedupe session matched it."""
     body = PRReviewer._format_finding_body(_bug()) if by_title else HUMAN
     node = _node("PRRT_old", body, outdated=True)
     live = _LiveHost([node])
@@ -394,19 +429,20 @@ def test_bug_on_a_resolved_outdated_thread_is_held_by_the_reply_check(by_title: 
 
     result = reviewer.post_review(1, findings, "S", persisting=persisting)
 
-    assert (result.posted, result.reopened) == ([bug], [])
-    assert node["isResolved"] is True
-    assert [t.thread_id for t in reviewer.find_unreplied_comments(1).inline] == ["N1"]
-    again = reviewer.post_review(1, [_bug()], "S")
-    assert (again.posted, len(again.skipped)) == ([], 1)
+    assert (result.posted, result.reopened) == ([], [bug])
+    report = reviewer.find_unreplied_comments(1)
+    assert [t.thread_id for t in report.inline] == ["PRRT_old"]
+    assert "found it again" in report.inline_notes["PRRT_old"]
+    node["comments"]["nodes"].append(_reply("Fixed in abc1234."))
+    assert reviewer.find_unreplied_comments(1).inline == []
 
 
 @pytest.mark.asyncio
-async def test_dedupe_keeps_a_bug_repeating_a_resolved_outdated_thread() -> None:
+async def test_dedupe_reopens_a_resolved_outdated_thread_for_a_bug() -> None:
     node = _node("PRRT_h", HUMAN, outdated=True)
     cited = [{"id": 0, "existing": "T0", "reason": "r"}]
     result = await _dedupe([node], [_bug()], cited)
-    assert (len(result.findings), result.persisting, result.duplicates) == (1, [], [])
+    assert (result.findings, len(result.persisting), result.duplicates) == ([], 1, [])
     result = await _dedupe([node], [_bug(severity="nit")], cited)
     assert (result.findings, len(result.duplicates)) == ([], 1)
 
@@ -445,34 +481,26 @@ def test_a_thread_taken_by_a_tracked_finding_holds_back_no_other() -> None:
 # ------------------------------------------------------------------
 
 
-def _thread(**kwargs: Any) -> ReviewThread:
-    defaults: dict[str, Any] = {
-        "thread_id": "T", "comment_id": 1, "path": "a.py", "body": HUMAN,
-        "reply_bodies": [],
-    }
-    defaults.update(kwargs)
-    return ReviewThread(**defaults)
-
-
 PERSIST_REPLY = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n\U0001f41b **X**"
 
 
-@pytest.mark.parametrize(("thread", "expected"), [
+@pytest.mark.parametrize(("node", "expected"), [
     # Reopened by the reviewer, nobody answered since — on anyone's thread.
-    (_thread(reply_bodies=["looks fixed", PERSIST_REPLY]), True),
-    (_thread(body="\U0001f41b **X**", reply_bodies=["fixed", PERSIST_REPLY]), True),
-    # Someone answered after the reopen.
-    (_thread(reply_bodies=[PERSIST_REPLY, "Fixed automatically"]), False),
-    # Outdated or re-resolved: exempt.
-    (_thread(reply_bodies=[PERSIST_REPLY], is_outdated=True), False),
-    (_thread(reply_bodies=[PERSIST_REPLY], is_resolved=True), False),
+    (_node("T", HUMAN, resolved=False, replies=("fixed in abc1234", PERSIST_REPLY)), True),
+    (_node("T", "\U0001f41b **X**", resolved=False, replies=("fixed", PERSIST_REPLY)), True),
+    # Being outdated makes no difference.
+    (_node("T", HUMAN, resolved=False, outdated=True, replies=(PERSIST_REPLY,)), True),
+    # Someone answered, or only commented, after the reopen.
+    (_node("T", HUMAN, resolved=False, replies=(PERSIST_REPLY, "Fixed automatically")), False),
+    (_node("T", HUMAN, resolved=False, replies=("fixed", PERSIST_REPLY, "ok")), True),
     # Ordinary human thread with a reply: not the reviewer's to audit.
-    (_thread(reply_bodies=["ok"]), False),
+    (_node("T", HUMAN, resolved=False, replies=("ok",)), False),
 ])
 def test_gate_treats_reviewer_persists_reply_as_unanswered(
-    thread: ReviewThread, expected: bool,
+    node: dict[str, Any], expected: bool,
 ) -> None:
-    assert PRReviewer._is_unreplied_ai_thread(thread) is expected
+    reviewer = PRReviewer("owner/repo", code_host=_LiveHost([node]).mock)
+    assert bool(reviewer.find_unreplied_comments(1).inline) is expected
 
 
 # ------------------------------------------------------------------

@@ -1,5 +1,5 @@
 name: Answerable AI Review
-description: AI PR review with Claude, plus a reply check that can hold the merge until every finding gets a response.
+description: AI PR review with Claude, plus a check that can hold the merge until each finding is resolved or answered.
 author: thomas-sodon
 branding:
   icon: check-circle
@@ -27,9 +27,13 @@ inputs:
     required: false
     default: ${{ github.event.pull_request.number }}
   mode:
-    description: "'review' (review the diff and post findings) or 'replies' (read-only check that fails while a reviewer finding has no response; needs no Claude credential)."
+    description: "'review' (review the diff and post findings) or 'replies' (read-only check that fails while a reviewer finding is neither resolved nor answered; needs no Claude credential)."
     required: false
     default: review
+  trusted-bots:
+    description: "Bot logins, comma-separated, whose answers, issue links and disputes count (empty = none; only people with write access)."
+    required: false
+    default: ""
   dry-run:
     description: "'true' prints findings to the log instead of posting them."
     required: false
@@ -88,6 +92,7 @@ runs:
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_PR: ${{ inputs.pr-number }}
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
         INPUT_VERIFY_FINDINGS: ${{ inputs.verify-findings }}
         INPUT_DEDUPE_FINDINGS: ${{ inputs.dedupe-findings }}
@@ -118,6 +123,7 @@ runs:
           replies) args+=(--require-comment-replies) ;;
           *) echo "::error::unknown mode '$INPUT_MODE' (expected 'review' or 'replies')"; exit 1 ;;
         esac
+        [ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots "$INPUT_TRUSTED_BOTS")
         [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
         [ "$INPUT_VERIFY_FINDINGS" = "false" ] && args+=(--skip-verification)
         [ "$INPUT_DEDUPE_FINDINGS" = "false" ] && args+=(--skip-dedupe)
