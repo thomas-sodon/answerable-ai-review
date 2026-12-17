@@ -587,10 +587,11 @@ that edits any of these files gets a notice: the change applies after merge.
 gives one; an id is a letter and then 1 to 31 letters, digits, `.`, `_` or
 `-`. The rest get `E1`, `E2`, ... (exclusions), `L1`, ... (learnings) and
 `P1`, ... (path instructions). In the input and the flag, exclusions are one
-per line. In the learnings file each top-level Markdown list item is one
-learning, with its indented lines; without list items, each paragraph is one.
-Headings and HTML comments are left out, and so is anything past 200
-learnings.
+per line. In the learnings file each top-level Markdown list item (indented
+at most 3 spaces) is one learning, with its indented lines and the items
+indented 2 or more spaces past it. Without list items, each paragraph is one. Headings and HTML comments are left out, and so
+is anything past 200 learnings. A file that holds text but no learnings gets a
+warning.
 
 **Exclusions and learnings let the verifier refute.** The review is told not to
 report what they describe, and the verifier may refute a finding citing one by

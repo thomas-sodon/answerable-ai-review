@@ -182,6 +182,34 @@ class TestParseLearnings:
             ("", "First one\ncontinues."), ("", "Second."),
         ]
 
+    @pytest.mark.parametrize("indent", ["  ", "   "])
+    def test_top_level_items_may_be_indented_up_to_three_spaces(self, indent: str) -> None:
+        # Markdown reads these as top-level items; each is still one learning.
+        assert parse_learnings(f"{indent}- foo\n{indent}- bar\n") == [("", "foo"), ("", "bar")]
+        assert parse_learnings(f"{indent}1. first\n{indent}2. second\n") == [
+            ("", "first"), ("", "second"),
+        ]
+
+    def test_a_sub_item_is_one_indented_two_spaces_past_its_item(self) -> None:
+        text = "  - [first] top\n    - nested\n  - next\n- [third] back at the margin\n  - its sub-item\n"
+        assert parse_learnings(text) == [
+            ("first", "top\n- nested"), ("", "next"), ("third", "back at the margin\n- its sub-item"),
+        ]
+
+    def test_an_indented_list_under_a_paragraph_is_not_lost(self) -> None:
+        # The list makes this a file with list items, as an unindented one would.
+        text = (
+            "We allow print() in scripts/.\n\n"
+            "The retry loop is intentional:\n  - it backs off\n  - it gives up after 3 tries\n"
+        )
+        unindented = text.replace("  - ", "- ")
+        assert parse_learnings(text) == parse_learnings(unindented) == [
+            ("", "it backs off"), ("", "it gives up after 3 tries"),
+        ]
+
+    def test_an_item_after_prose_starts_a_learning(self) -> None:
+        assert parse_learnings("- a\n\nProse.\n  - b\n") == [("", "a"), ("", "b")]
+
     def test_hidden_characters_are_removed(self) -> None:
         assert parse_learnings("- a\u200bb\u202e") == [("", "ab")]
 
@@ -224,6 +252,18 @@ class TestIds:
         ctx = _context(ContextFiles(learnings=TrustedFile("l.md", text)))
         assert len(ctx.learnings) == MAX_LEARNINGS
         assert "only the first" in caplog.text
+
+    def test_a_learnings_file_with_text_but_no_learnings_is_said(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        ctx = _context(ContextFiles(learnings=TrustedFile("l.md", "# Learnings\n")))
+        assert ctx.learnings == ()
+        assert "l.md holds no learnings" in caplog.text
+
+        caplog.clear()
+        _context(ContextFiles(learnings=TrustedFile("l.md", "<!-- none yet -->\n\n")))
+        _context(ContextFiles(learnings=TrustedFile("l.md", "  - one\n")))
+        assert "holds no learnings" not in caplog.text
 
 
 class TestRelaxer:

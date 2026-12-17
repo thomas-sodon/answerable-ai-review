@@ -248,15 +248,20 @@ _HEADING_RE = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 def parse_learnings(text: str) -> list[tuple[str, str]]:
     """``(given id or "", text)`` for each learning in a Markdown file.
 
-    Each top-level list item is one learning, with its indented lines and
-    sub-items; a file without list items has one learning per paragraph.
-    Headings, HTML comments and hidden characters are left out.  ``[id] text``
-    gives a learning an id.
+    Each top-level list item (indented at most three spaces, as Markdown
+    allows) is one learning, with its indented lines and sub-items; a file
+    without list items has one learning per paragraph.  An item is a
+    sub-item when it is indented at least two spaces more than the item
+    that started the learning; any other item, and any item outside a
+    learning (first, or after prose), starts one.  Headings, HTML comments
+    and hidden characters are left out.  ``[id] text`` gives a learning an id.
     """
     lines = strip_hidden(text).splitlines()
-    has_items = any(_ITEM_RE.match(line) and not line.startswith("    ") for line in lines)
+    has_items = any(_ITEM_RE.match(line) for line in lines)
     entries: list[list[str]] = []
     current: list[str] | None = None
+    # The indentation of the item that started ``current``.
+    top = 0
     blank = False
     for line in lines:
         if _HEADING_RE.match(line):
@@ -268,8 +273,8 @@ def parse_learnings(text: str) -> list[tuple[str, str]]:
                 current = None
             continue
         item = _ITEM_RE.match(line)
-        if has_items and item and len(item.group(1)) < 2:
-            current = [item.group(2)]
+        if has_items and item and (current is None or len(item.group(1)) <= top + 1):
+            current, top = [item.group(2)], len(item.group(1))
             entries.append(current)
         elif has_items:
             # An indented line, or one right under the item, continues it;
@@ -356,6 +361,11 @@ class ReviewContext:
         raw_exclusions = settings.get_rules("exclusions")
         raw_paths = settings.get_rules("path_instructions")
         learned = parse_learnings(files.learnings.text) if files.learnings else []
+        if files.learnings and not learned and _trusted(files.learnings.text):
+            logger.warning(
+                "%s holds no learnings: each top-level list item, or in a file "
+                "without list items each paragraph, is one", files.learnings.path,
+            )
         if len(learned) > MAX_LEARNINGS:
             logger.warning(
                 "%s has %d learnings; only the first %d are used",
