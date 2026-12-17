@@ -35,7 +35,7 @@ jobs:
       group: answerable-replies-${{ github.event.pull_request.number }}-${{ github.event_name }}
     steps:
       - name: Reply coverage
-        uses: thomas-sodon/answerable-ai-review@1d94c55a3afe6959bdb51137ce072466e24cd9ff # v0.2.0
+        uses: thomas-sodon/answerable-ai-review@836d6d52f472283aa8461732aeeec25894e164d7 # main after v0.2.1 (#34)
         with:
           mode: replies
 
