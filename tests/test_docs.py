@@ -502,3 +502,79 @@ class TestCiRecipe:
         paragraph = _section(DOCS["README.md"], "## Workflow recipes")
         text = paragraph[paragraph.index("**Review only once CI passes.**"):paragraph.index("**Run the gate")]
         assert "`push`" in text and "replies job" in text
+
+
+MAP = (ROOT / "docs" / "COMPETITOR-FEATURES.md").read_text(encoding="utf-8")
+
+
+def _map_rows() -> dict[str, list[str]]:
+    """The feature map's table rows, by the section they are in."""
+    rows: dict[str, list[str]] = {}
+    section = ""
+    for line in MAP.splitlines():
+        if line.startswith("## "):
+            section = line[3:]
+        elif line.startswith("| ") and not line.startswith("| Feature |"):
+            rows.setdefault(section, []).append(line)
+    return rows
+
+
+def _map_row(title: str) -> tuple[str, str]:
+    """The section of the feature map's row *title*, and its last cell."""
+    for section, rows in _map_rows().items():
+        for row in rows:
+            if row.startswith(f"| {title} |"):
+                return section, row.rstrip(" |").rsplit(" | ", 1)[1]
+    raise AssertionError(f"no row {title!r}")
+
+
+class TestUpgradeAndFeatureMapDocs:
+    """What changed since 0.2.0, and what the feature map says was absorbed,
+    never said more broadly than the code does."""
+
+    def test_the_count_line_counts_the_rows(self) -> None:
+        rows = _map_rows()
+        absorbed, partly, deferred = (len(rows[s]) for s in ("Absorbed", "Partly absorbed", "Deferred"))
+        total = absorbed + partly + deferred
+        assert f"{absorbed} absorbed, {partly} partly absorbed, {deferred} deferred, of {total}." in MAP
+
+    def test_the_readme_says_a_pull_request_too_large_to_diff_now_passes(self) -> None:
+        # 0.2.0 failed such a pull request; now one whose files have no patch
+        # passes unless fail-on-incomplete is on (tests/test_review_scope.py).
+        readme = " ".join(DOCS["README.md"].split())
+        always = readme[readme.index("Every run also does these, with no setting:"):readme.index("## Workflow recipes")]
+        bullet = always[always.index("- A pull request GitHub refuses to diff as too large"):]
+        bullet = bullet[:bullet.index(" - ", 2)]
+        assert "which 0.2.0 failed" in bullet, bullet
+        assert "no review runs and the check passes with a warning" in bullet, bullet
+        assert "`fail-on-incomplete: true` to fail it, as 0.2.0 did" in bullet, bullet
+
+    def test_mergify_draft_queues_are_deferred(self) -> None:
+        # Only merge_group is handled; nothing knows Mergify's draft pull requests.
+        section, cell = _map_row(
+            "Merge-queue compatibility (GitHub merge_group, Mergify draft and in-place checks)",
+        )
+        assert section == "Partly absorbed"
+        assert "Deferred: Mergify draft-PR queues" in cell, cell
+        assert "`mergify/merge-queue/`" in _section(DOCS["docs/REFERENCE.md"], "## Merge queue")
+
+    def test_size_skips_are_deferred(self) -> None:
+        from answerable.skip import SKIP_SETTINGS
+
+        assert not [name for name in SKIP_SETTINGS if "size" in name]
+        _, cell = _map_row("Skip rules: drafts, bots, labels, branches, authors, titles, size")
+        assert "size skips" in cell.split("Deferred:", 1)[1], cell
+
+    @pytest.mark.parametrize("claim", [
+        # Nothing re-reads the head before posting. GitHub refuses only a
+        # commit no longer in the pull request (after a force-push), so after
+        # an ordinary push the review posts on the commit it read.
+        "a head that moved during the run fails the post",
+        "including when the pull request's head moved after it was read",
+        "(the head moved after the review was read)",
+        # RunReport.summary_markdown never prints the review's summary.
+        "job summary carry the review's summary",
+    ])
+    def test_no_doc_says(self, claim: str) -> None:
+        for name, text in {**DOCS, "docs/COMPETITOR-FEATURES.md": MAP}.items():
+            assert claim not in " ".join(text.split()), name

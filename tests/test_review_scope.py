@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -198,6 +200,46 @@ class TestTooLarge:
     async def test_a_diff_from_github_lists_no_paths(self) -> None:
         result, _ = await _review(_reviewer(_host()))
         assert result.listed_paths == frozenset()
+
+    # 0.2.0 failed every pull request GitHub refused to diff. Now one whose
+    # files GitHub gives no patch for passes with a warning, unless
+    # fail-on-incomplete is on (the README's always-on list says so).
+    @pytest.mark.parametrize(("argv", "code", "result"), [
+        ((), 0, "passed"),
+        (("--fail-on-incomplete",), 1, "failed-incomplete"),
+    ])
+    def test_a_refused_diff_with_no_patch_passes_unless_fail_on_incomplete(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...], code: int, result: str,
+    ) -> None:
+        from test_cli_scope import FakeBranchHost, _pr_host
+
+        host = _host(DiffTooLargeError("HTTP 406: Sorry, the diff exceeded", status=406))
+        host.get_pr_files.return_value = PRFileList(
+            files=(PRFile("src/huge.py", patch=None, changes=25000),), total=1,
+        )
+        record, outputs = tmp_path / "run.json", tmp_path / "outputs"
+        outputs.write_text("")
+        with (
+            patch.object(sys, "argv", ["answerable", "--repo", "o/r", "--pr", "7", "--run-record", str(record), *argv]),
+            patch.dict("os.environ", {"GITHUB_ACTIONS": "true", "GITHUB_OUTPUT": str(outputs), "ANTHROPIC_API_KEY": "k"}),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.cli._config_host", return_value=FakeBranchHost()),
+            patch("answerable.cli._pr_host", return_value=_pr_host()),
+            patch("answerable.cli.find_exposed_credentials", return_value=[]),
+            patch("answerable.cli.PRReviewer", side_effect=lambda *a, **kw: PRReviewer(*a, **{**kw, "code_host": host})),
+            patch("answerable.review.query", new_callable=AsyncMock) as query,
+        ):
+            try:
+                cli.main()
+                exit_code = 0
+            except SystemExit as exc:
+                exit_code = int(exc.code or 0)
+        out = capsys.readouterr().out
+        query.assert_not_awaited()
+        host.post_pr_review.assert_not_called()
+        assert (exit_code, json.loads(record.read_text())["result"]) == (code, result)
+        assert f"result={result}\n" in outputs.read_text()
+        assert "::warning title=Answerable::The review did not read every changed file in full" in out
 
 
 class TestReviewBody:
