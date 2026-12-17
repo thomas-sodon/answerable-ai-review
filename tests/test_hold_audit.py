@@ -9,6 +9,7 @@ honest cases, which must hold as before.
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import json
 import logging
@@ -611,6 +612,40 @@ class TestReporting:
         result = ReviewResult(findings=[])
         withheld = [WithheldFinding(bug, "existing-thread", entry)]
         assert cli._dry_run_audit(reviewer, 1, result, withheld, set()) == []
+
+    def test_a_dry_run_counts_a_far_match_its_disputed_thread_would_escalate_as_escalated(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # The dedupe ties a reworded bug 38 lines away to the reviewer's
+        # disputed thread in its file. A real run escalates it there
+        # (_escalate_matched, which asks for the same file, not the same
+        # place) and passes; a dry run must say so too.
+        node = _node(replies=(("Could not prove this defect: x is never 0.", MAINTAINER),))
+        bug = _bug("Leaked file handle", line=40)
+        entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
+        real = _post(_host([node]), disputed=[entry])
+        assert real.disputed == [bug] and real.posted == [] and real.audited == []
+        result = ReviewResult(findings=[], disputed_matches=[entry], whole_diff=True)
+        report = RunReport()
+        with pytest.raises(SystemExit) as stop:
+            cli._finish_dry_run(argparse.Namespace(pr=1), _reviewer(_host([node])), report, result, Settings())
+        assert stop.value.code == 0 and report.blocking == 0 and report.hold_audit == {}
+        assert "Posted by the hold audit" not in capsys.readouterr().out
+
+    def test_a_dry_run_posts_a_disputed_match_whose_thread_no_longer_escalates_it(self) -> None:
+        # Answered since the dedupe saw it, the far thread holds nothing at
+        # the finding's place: a real run reposts the bug, and so does the
+        # dry run's audit.
+        node = _node(replies=(
+            ("Could not prove this defect: x is never 0.", MAINTAINER), ("It is, see the test.", PR_AUTHOR),
+        ))
+        bug = _bug("Leaked file handle", line=40)
+        entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
+        real = _post(_host([node]), disputed=[entry])
+        assert real.posted == [bug] and [a.finding for a in real.audited] == [bug]
+        withheld = [WithheldFinding(bug, "escalated", entry)]
+        audited = cli._dry_run_audit(_reviewer(_host([node])), 1, ReviewResult(), withheld, set())
+        assert [(a.finding, a.reason) for a in audited] == [(bug, "elsewhere")]
 
     def test_the_run_record_and_summary_say_why(self, caplog: pytest.LogCaptureFixture) -> None:
         host = _host([_node()])

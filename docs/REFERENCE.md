@@ -1355,8 +1355,9 @@ honest:
 - **What the rules above promise besides.** A nit or suggestion found again
   on the reviewer's own outdated open thread, or on its own resolved
   thread a person resolved, is not posted again when the thread's root
-  fails the check too; a dry run counts a finding its own disputed thread
-  would escalate as escalated.
+  fails the check too; a dry run counts a finding as escalated where a
+  real run would escalate it: on its own disputed thread at its place, or
+  on the disputed thread in its file the dedupe session tied it to.
 
 Anything else is posted after all, as a new finding (`max-findings` applies
 to it, so never to a bug), and counts toward the run's blocking count. The

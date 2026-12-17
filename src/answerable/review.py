@@ -1310,7 +1310,8 @@ class WithheldFinding:
     *step* is what held it back, as the findings file names it
     (:data:`answerable.ledger.STATUSES`): ``duplicate``, ``existing-thread``,
     ``tracked`` or ``escalated``.  *cited* is the dedupe session's match, for
-    a duplicate.
+    a duplicate, and in a dry run for an ``escalated`` finding, one the
+    dedupe session tied to a disputed thread, which a real run escalates.
     """
 
     finding: ReviewFinding
@@ -3486,10 +3487,19 @@ class PRReviewer:
         reason = "no-record"
         candidates = [t for t in threads if t.path == finding.file]
         cited = entry.cited.thread if entry.cited is not None else None
-        if cited is not None:
-            fresh = by_id.get(cited.thread_id)
-            if fresh is not None and fresh not in candidates:
-                candidates.append(fresh)
+        fresh = by_id.get(cited.thread_id) if cited is not None else None
+        if (
+            escalating and entry.step == "escalated" and fresh is not None
+            and fresh.path == finding.file and self._is_own_finding_thread(fresh, ctx)
+            and self._escalates(finding, fresh, ctx)
+        ):
+            # A dry run escalates nothing: the disputed thread the dedupe
+            # session tied it to holds it where posting would escalate it
+            # there (_recheck_disputed, _escalate_matched), anywhere in its
+            # file.
+            return None
+        if fresh is not None and fresh not in candidates:
+            candidates.append(fresh)
         cited_id = cited.thread_id if cited is not None else None
         for thread in candidates:
             why = self._thread_hold(finding, thread, ctx, reopening, escalating=escalating)
@@ -3541,7 +3551,9 @@ class PRReviewer:
         session matched it to.  *reopening*
         names the threads this run replies on that the defect persists;
         with *escalating* (a dry run, which escalates nothing) a thread that
-        would escalate the finding to an issue holds it.
+        would escalate the finding to an issue holds it: one at its place,
+        or, for an ``escalated`` entry, the disputed thread in its file the
+        dedupe session tied it to (*cited*), as posting escalates it there.
 
         The steps keep their own rules; this is the backstop behind them.
         The caller posts what it returns, and counts it.  A finding no

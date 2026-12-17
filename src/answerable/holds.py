@@ -50,8 +50,9 @@ back only when one of these records carries it and keeps the gate honest:
 (d) What the docs promise besides: a nit or suggestion found again on the
     reviewer's own open, outdated thread, or on its own resolved thread
     that a person resolved, is not posted again (both gated it when they
-    were posted); a dry run counts a finding its own disputed thread would
-    escalate as escalated.
+    were posted); a dry run counts a finding as escalated where a real run
+    would escalate it: on its own disputed thread at its place, or on the
+    disputed thread in its file the dedupe session tied it to.
 
 Anything else is posted, and counts toward the review's blocking count.
 The audit says why in fixed words (:data:`REASONS`).

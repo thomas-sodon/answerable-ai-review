@@ -1786,7 +1786,7 @@ def _finish_dry_run(
         audited = _dry_run_audit(reviewer, args.pr, result, [
             *(WithheldFinding(f, "tracked") for f in tracked),
             *(WithheldFinding(f, "existing-thread") for f in skipped),
-            *(WithheldFinding(d.finding, "existing-thread", d) for d in disputed_matches),
+            *(WithheldFinding(d.finding, "escalated", d) for d in disputed_matches),
         ], reopening)
         back = {id(a.finding) for a in audited}
         skipped = [f for f in skipped if id(f) not in back]
