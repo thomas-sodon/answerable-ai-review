@@ -110,7 +110,9 @@ jobs:
 **Review only once CI passes.** Put the review in your CI workflow, after the
 jobs it waits for. When one of them fails, the review is skipped, and a
 skipped job passes a required check, so make each of them a required check
-too:
+too. A `push` event names no pull request, and the step fails there, so if
+your CI also runs on `push`, run the review only for pull requests and the
+merge queue:
 
 ```yaml
 jobs:
@@ -118,7 +120,12 @@ jobs:
     # ...
   review:
     needs: test
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
 ```
+
+That `if:` names no status function such as `always()`, so the review still
+waits for `test` to pass. A replies job in the same workflow needs the same two
+events in its `if:`.
 
 **Run the gate even when the review fails.** The replies job runs after the
 review, so threads the review just resolved count as answered, and is skipped

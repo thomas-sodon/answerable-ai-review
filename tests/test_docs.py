@@ -378,3 +378,67 @@ class TestPinnedInstallDocs:
             assert "setuptools" in text and "`python-version`" in text, text
         for text in (readme, reference, " ".join(_input_block("python-version").split())):
             assert "full version" in text, text
+
+
+def _doc_sections() -> list[tuple[str, str, str]]:
+    """(doc, heading, body) for every ``##`` section of the docs."""
+    found = []
+    for name, text in DOCS.items():
+        parts = re.split(r"^(## .*)$", text, flags=re.MULTILINE)
+        found += [(name, parts[i], parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
+    return found
+
+
+class TestOidcRecipes:
+    """An auth action that signs in with GitHub's OIDC token needs
+    ``id-token: write``, which a ``permissions:`` block without it turns off."""
+
+    OIDC = ("role-to-assume:", "workload_identity_provider:")
+
+    def test_there_is_one(self) -> None:
+        assert any(any(key in block for key in self.OIDC) for _, _, body in _doc_sections()
+                   for block in _yaml_blocks(body))
+
+    @pytest.mark.parametrize(("doc", "heading", "body"), _doc_sections(),
+                             ids=[f"{d}:{h}" for d, h, _ in _doc_sections()])
+    def test_its_section_grants_the_id_token(self, doc: str, heading: str, body: str) -> None:
+        blocks = _yaml_blocks(body)
+        if not any(key in block for block in blocks for key in self.OIDC):
+            return
+        assert any(re.search(r"^ *permissions:\n(?: +.*\n)*? +id-token: write\b", block, re.MULTILINE)
+                   for block in blocks), (doc, heading)
+
+
+def _event_condition(condition: str) -> set[str]:
+    """The events an ``if:`` of ``github.event_name == '...'`` tests joined by ``||`` lets through."""
+    events = set()
+    for operand in condition.split("||"):
+        match = re.fullmatch(r"\s*github\.event_name == '([a-z_]+)'\s*", operand)
+        assert match, f"expression not supported by this test: {condition!r}"
+        events.add(match.group(1))
+    return events
+
+
+class TestCiRecipe:
+    def _review_if(self) -> str:
+        readme = DOCS["README.md"]
+        (block,) = [b for b in _yaml_blocks(readme) if re.search(r"^    needs: test$", b, re.MULTILINE)]
+        match = re.search(r"^  review:\n(?:    .*\n)*?    if: (.*)$", block, re.MULTILINE)
+        assert match, "the review job in the CI recipe has no if:"
+        return match.group(1)
+
+    def test_the_review_runs_only_where_a_pull_request_is_named(self) -> None:
+        # CI also runs on push, where pr-number is empty and the step fails.
+        events = _event_condition(self._review_if())
+        assert {"pull_request", "merge_group"} <= events
+        assert "push" not in events
+
+    def test_it_still_waits_for_ci(self) -> None:
+        # Without a status function, GitHub adds success(), so a failed
+        # `needs` still skips the review.
+        assert not re.search(r"\b(?:always|success|failure|cancelled)\(", self._review_if())
+
+    def test_it_says_the_replies_job_needs_the_same_events(self) -> None:
+        paragraph = _section(DOCS["README.md"], "## Workflow recipes")
+        text = paragraph[paragraph.index("**Review only once CI passes.**"):paragraph.index("**Run the gate")]
+        assert "`push`" in text and "replies job" in text

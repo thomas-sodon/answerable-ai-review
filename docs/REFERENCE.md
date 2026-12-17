@@ -179,7 +179,17 @@ providers. The run sets `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or
 before the first one. A missing one stops the run with exit `1` and an error
 that names it. In the action, give the credentials as the step's or the job's
 `env`, or with the provider's own auth action, and leave `anthropic-api-key`
-empty:
+empty. The two auth actions below sign in with GitHub's OIDC token, which needs
+`id-token: write`. A `permissions:` block gives the job only what it names, so
+add it to the quickstart's:
+
+```yaml
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write       # the auth action asks GitHub for an OIDC token
+```
 
 ```yaml
       - uses: aws-actions/configure-aws-credentials@v4
