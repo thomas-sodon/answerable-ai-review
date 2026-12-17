@@ -733,6 +733,9 @@ different severity, folded into a broader comment, or already resolved.
   posted: neither can be reopened or gates the merge, so dropping it would let
   a verified, still-present bug pass the run. Nits and suggestions that repeat
   one are dropped.
+- A bug here, and when posting reopens a thread, is one by the severity the
+  gate judges ([Gate policy](#gate-policy)): a finding the verifier revised
+  down from a bug still counts as one.
 - Findings that the title matcher already ties to one of the reviewer's own
   threads are not sent: posting still applies its deterministic skip,
   *defect persists* re-flag and disputed-finding escalation to them.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import sys
@@ -412,6 +413,78 @@ def test_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     host.reply_to_review_comment.assert_called_once()
     assert len(result.reopened) == 1
     assert "could not unresolve" in caplog.text
+
+
+# ------------------------------------------------------------------
+# A bug the verifier revised down
+# ------------------------------------------------------------------
+
+
+def _revised_bug() -> ReviewFinding:
+    """Reported as a bug, kept by the verifier as a suggestion: the gate judges
+    it by the higher of the two (gate_severity), so it still blocks as a bug."""
+    return dataclasses.replace(_bug(severity="suggestion"), reported_severity="bug")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", [
+    _node("PRRT_h", HUMAN),  # someone else's resolved thread
+    _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions"),
+])
+async def test_revised_down_bug_repeating_a_thread_is_persisting(node: dict[str, Any]) -> None:
+    finding = _revised_bug()
+    result = await _dedupe([node], [finding], [{"id": 0, "existing": "T0", "reason": "r"}])
+
+    assert result.duplicates == []
+    assert [p.finding for p in result.persisting] == [finding]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_id", ["R0", "C0"])
+async def test_revised_down_bug_matching_summary_or_comment_is_still_posted(
+    existing_id: str,
+) -> None:
+    finding = _revised_bug()
+    result = await _dedupe_against_bodies(finding, existing_id)
+
+    assert result.findings == [finding]
+    assert result.duplicates == []
+
+
+@pytest.mark.parametrize(("node", "unresolves"), [
+    # The reviewer's own resolved thread, matched by title.
+    (_node("PRRT_t", PRReviewer._format_finding_body(_bug()), author="github-actions"), True),
+    # The reviewer's own open thread on code that changed since.
+    (_node("PRRT_t", PRReviewer._format_finding_body(_bug()), resolved=False, outdated=True,
+           author="github-actions"), False),
+    # Someone else's resolved thread, matched by title.
+    (_node("PRRT_t", PRReviewer._format_finding_body(_bug())), True),
+])
+def test_revised_down_bug_matching_a_thread_by_title_reopens_it(
+    node: dict[str, Any], unresolves: bool,
+) -> None:
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    finding = _revised_bug()
+
+    result = reviewer.post_review(1, [finding], "S", diff=None)
+
+    assert result.reopened == [finding]
+    assert result.skipped == []
+    host.reply_to_review_comment.assert_called_once()
+    assert host.unresolve_review_thread.called is unresolves
+
+
+def test_revised_down_bug_persisting_is_reopened_after_the_recheck() -> None:
+    node = _node("PRRT_h", HUMAN)
+    host = _host([node])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    pf = _persisting(node, _revised_bug())
+
+    result = reviewer.post_review(1, [], "S", diff="", persisting=[pf])
+
+    assert result.reopened == [pf.finding]
+    host.unresolve_review_thread.assert_called_once_with("PRRT_h")
 
 
 # ------------------------------------------------------------------

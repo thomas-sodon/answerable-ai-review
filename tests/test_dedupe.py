@@ -268,18 +268,21 @@ async def test_usage_summed() -> None:
 @pytest.mark.asyncio
 async def test_runs_after_verification_on_its_output() -> None:
     """Verify first, then dedupe what survived (with revisions applied)."""
+    # Reported as a suggestion, which a review-summary match may drop (a bug
+    # matching one would still be posted, even one the verifier revised down).
+    review = _result({"summary": "s", "findings": [
+        FINDINGS[0], {**FINDINGS[1], "severity": "suggestion"},
+    ]})
     verify = _result({"verdicts": [
         {"id": 0, "verdict": "refuted", "reason": "x is never 0"},
-        # Downgraded to a suggestion, which a review-summary match may drop
-        # (a bug matching one would still be posted).
         {"id": 1, "verdict": "revised",
-         "revised": {"title": "Lock is None", "severity": "suggestion"}},
+         "revised": {"title": "Lock is None", "severity": "nit"}},
     ]})
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "R0", "reason": "other bot said so"},
     ]})
     host = _host(reviews=["lock is never initialised"])
-    result, mock_query = await _run(host, _review(), verify, dedupe, verify=True)
+    result, mock_query = await _run(host, review, verify, dedupe, verify=True)
 
     assert mock_query.await_count == 3
     prompt = mock_query.await_args_list[2].kwargs["prompt"]
@@ -288,6 +291,27 @@ async def test_runs_after_verification_on_its_output() -> None:
     assert [r.finding.title for r in result.refuted] == ["Division by zero"]
     assert [d.finding.title for d in result.duplicates] == ["Lock is None"]
     assert result.duplicates[0].existing == "R0 (review summary)"
+
+
+@pytest.mark.asyncio
+async def test_bug_the_verifier_revised_down_survives_a_summary_match() -> None:
+    """A bug the verifier revised to a suggestion still blocks as a bug
+    (gate_severity), so repeating a review summary does not drop it."""
+    verify = _result({"verdicts": [
+        {"id": 0, "verdict": "refuted", "reason": "x is never 0"},
+        {"id": 1, "verdict": "revised",
+         "revised": {"title": "Lock is None", "severity": "suggestion"}},
+    ]})
+    dedupe = _result({"duplicates": [
+        {"id": 0, "existing": "R0", "reason": "other bot said so"},
+    ]})
+    host = _host(reviews=["lock is never initialised"])
+    result, _ = await _run(host, _review(), verify, dedupe, verify=True)
+
+    assert [(f.title, f.severity, f.reported_severity) for f in result.findings] == [
+        ("Lock is None", "suggestion", "bug"),
+    ]
+    assert result.duplicates == []
 
 
 def test_long_items_are_clipped_and_budget_enforced(

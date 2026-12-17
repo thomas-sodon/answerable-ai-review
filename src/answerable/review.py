@@ -1932,13 +1932,14 @@ class PRReviewer:
         """Return ``True`` when *finding* re-raises *thread* and should reopen it.
 
         The thread must be resolved without an issue link (a linked issue
-        already tracks it), and the finding must be a ``bug`` — nits and
-        suggestions on a resolved thread are left alone.
+        already tracks it), and the finding must be a ``bug`` by the severity
+        the gate judges it by (:func:`~answerable.policy.gate_severity`) —
+        nits and suggestions on a resolved thread are left alone.
         """
         return (
             thread.is_resolved
             and not self._thread_has_issue_link(thread, ctx)
-            and finding.severity == "bug"
+            and gate_severity(finding) == "bug"
         )
 
     def _should_raise_again(
@@ -1947,14 +1948,15 @@ class PRReviewer:
         """Whether *finding* re-raises an open, outdated thread of the reviewer's.
 
         The code the thread was on changed, so a remediation run no longer
-        acts on it.  A ``bug`` found again there gets the "defect persists"
-        reply, as on a resolved thread — unless an issue link tracks it, or
-        the reviewer's last reply already says so.
+        acts on it.  A ``bug`` (by :func:`~answerable.policy.gate_severity`)
+        found again there gets the "defect persists" reply, as on a resolved
+        thread — unless an issue link tracks it, or the reviewer's last reply
+        already says so.
         """
         return (
             not thread.is_resolved
             and thread.is_outdated
-            and finding.severity == "bug"
+            and gate_severity(finding) == "bug"
             and not self._thread_has_issue_link(thread, ctx)
             and self._last_reviewer_marker(thread, ctx) != _DEFECT_PERSISTS_MARKER
         )
@@ -2827,11 +2829,12 @@ class PRReviewer:
                     existing=labels[existing_id], reason=reason,
                 ))
                 continue
-            if thread is None and finding.severity == "bug":
+            if thread is None and gate_severity(finding) == "bug":
                 # A review summary or conversation comment can't be reopened
                 # and nothing gates on it, so dropping a verified bug that
                 # repeats one would let a still-present defect pass the run.
-                # Post it instead.
+                # Post it instead.  A bug the verifier revised down still
+                # blocks as one (gate_severity), so it is kept too.
                 logger.info(
                     "Dedupe matched bug '%s' in %s:%d to %s, which cannot be "
                     "reopened — posting it anyway: %s",
