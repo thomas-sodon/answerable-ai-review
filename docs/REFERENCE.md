@@ -1230,7 +1230,13 @@ error.
   to the unanswered findings. Their severity is read from the finding
   marker of a comment the reviewer wrote and nobody else edited, else from
   the icon of such a comment; for an *Additional findings* line, from the
-  line, when the review body is the reviewer's and nobody else edited it.
+  line, when the review body is the reviewer's and nobody else edited it,
+  and the line reads only one way. A file name in a code span is read
+  whole, so a name such as ``x:1** [nit] — y.py`` cannot change the
+  severity. A line whose title or description holds another place and
+  severity, such as a v0.2.0 line that showed that name bare, or whose
+  `of-<hash>` is not the one its severity, file and line give (also for a
+  path shown clipped or with hidden characters), fails at every `fail_on`.
   A review body someone else wrote may add *Additional findings* lines,
   which fail at every `fail_on`, but never takes the place of the
   reviewer's line at the same severity, file and line (it makes that one

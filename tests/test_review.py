@@ -1212,6 +1212,24 @@ def test_a_bare_path_with_backticks_is_kept_as_written() -> None:
     assert parsed.file == "`x`"
 
 
+@pytest.mark.parametrize("path", [
+    "src/x:1** [nit] \u2014 y.py",
+    "a`:2** [nit] \u2014 `b.py",
+    "``:3** [nit] \u2014 ``",
+    "x:5**  [nit]\u2014y: z.py",
+])
+def test_a_path_shown_as_code_cannot_end_its_place_early(path: str) -> None:
+    """A file name holding what a place and severity look like is read back whole."""
+    finding = ReviewFinding(file=path, line=40, severity="bug", title="Use after free",
+                            description="Real bug.", fix_plan="p")
+    body = _reviewer()._build_review_payload([finding], {}, "Summary")["body"]
+    (parsed,) = _parse_overflow_findings(body)
+    assert (parsed.file, parsed.line, parsed.severity, parsed.title, parsed.description) == (
+        path, 40, "bug", "Use after free", "Real bug.",
+    )
+    assert parsed.fingerprint == _overflow_fingerprint(finding)
+
+
 def test_parse_overflow_ack_mixed_lines() -> None:
     """Every of-<hash> handle on a terminal-verdict line under the ack sentinel is
     collected, across comments, and comments without the sentinel are ignored."""

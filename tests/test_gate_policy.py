@@ -830,6 +830,39 @@ class TestRepliesOverflow:
         assert sorted(f.severity for f in audit.overflow) == ["bug", "nit", "nit"]
         assert audit.non_blocking_overflow == []
 
+    HOSTILE = "src/x:1** [nit] \u2014 y.py"
+
+    def test_a_file_name_cannot_lower_the_severity_of_its_line(self) -> None:
+        # The name holds what an overflow line's place and severity look like.
+        host = _post_host()
+        bug = _finding(file=self.HOSTILE, line=40, title="Use after free", description="Real bug.")
+        _reviewer(host, fail_on="bug").post_review(1, [bug], "Summary", diff=DIFF, head_sha=SHA)
+        (payload,) = _posted_bodies(host)
+        audit = _audit(_host(reviews=[_review(payload["body"])]), fail_on="bug")
+        assert [(f.file, f.line, f.severity) for f in audit.overflow] == [(self.HOSTILE, 40, "bug")]
+        assert audit.non_blocking_overflow == []
+
+    def test_a_file_name_cannot_raise_a_nit_to_block_either(self) -> None:
+        host = _post_host()
+        nit = _finding(file="src/x:1** [bug] \u2014 y.py", line=40, severity="nit")
+        _reviewer(host, fail_on="bug").post_review(1, [nit], "Summary", diff=DIFF, head_sha=SHA)
+        (payload,) = _posted_bodies(host)
+        audit = _audit(_host(reviews=[_review(payload["body"])]), fail_on="bug")
+        assert [(f.line, f.severity) for f in audit.non_blocking_overflow] == [(40, "nit")]
+
+    @pytest.mark.parametrize("line", [40, 0])
+    def test_a_bare_file_name_that_reads_two_ways_blocks(self, line: int) -> None:
+        # v0.2.0 showed every path bare, so its lines can be read more than one way.
+        handle = _overflow_fingerprint(_finding(file=self.HOSTILE, line=line, title="Use after free"))
+        body = _review_body(f"- {handle} **{self.HOSTILE}:{line}** [bug] — Use after free: Real bug.")
+        audit = _audit(_host(reviews=[_review(body)]), fail_on="bug")
+        assert [f.fingerprint for f in audit.overflow] == [handle]
+        assert audit.non_blocking_overflow == []
+
+    def test_a_line_whose_handle_is_not_its_own_takes_the_strict_side(self) -> None:
+        body = _review_body(_overflow_line("nit", 7, handle=_handle("bug", 40)))
+        assert _counts(_audit(_host(reviews=[_review(body)]), fail_on="bug")) == (0, 0, 1, 0)
+
     def test_a_forged_copy_of_the_line_takes_the_strict_side(self) -> None:
         line = _overflow_line("nit", 7)
         reviews = [

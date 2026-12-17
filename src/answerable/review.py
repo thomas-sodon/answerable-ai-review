@@ -527,6 +527,21 @@ def _derived_handles(finding: OverflowFinding) -> set[str]:
     return {_overflow_fingerprint(probe), _legacy_overflow_fingerprint(probe)}
 
 
+def _severity_readable(finding: OverflowFinding) -> bool:
+    """Whether the severity of *finding*'s line is surely the one it was posted with.
+
+    Not when its title or description holds another place and severity
+    (``:40** [bug] —``): the line then reads more than one way, as a v0.2.0
+    line does that showed a file name such as ``x:1** [nit] — y.py`` bare.
+    Not when it has a line and the handle it shows is none of those its own
+    severity, file and line give (:func:`_derived_handles`), which also holds
+    for a path shown clipped or with hidden characters.
+    """
+    if _OVERFLOW_SITE_RE.search(finding.title) or _OVERFLOW_SITE_RE.search(finding.description):
+        return False
+    return finding.line <= 0 or finding.fingerprint in _derived_handles(finding)
+
+
 def _overflow_merge_key(finding: OverflowFinding) -> str:
     """Return the canonical cross-block dedupe key for a *parsed* finding.
 
@@ -561,18 +576,26 @@ def _overflow_merge_key(finding: OverflowFinding) -> str:
 # The ``of-<hash>`` handle is present in the hardened block and absent in the
 # legacy block (recomputed via :func:`_overflow_fingerprint` when missing).
 # This reader keeps every severity; a downstream consumer may keep only ``bug``.
+# A ``<file>`` in a code span ends at the fence that opened it, one backtick
+# longer than any run inside (:func:`~answerable.sanitize.code_span`), so a
+# file name such as ``x:1** [nit] — y.py`` cannot end the place early.  A bare
+# one (a plain path, or any path as v0.2.0 showed it) ends at the first place
+# that fits; :func:`_severity_readable` tells when that reads two ways.
 _OVERFLOW_LINE_RE = re.compile(
     r"^-\s+"
-    r"(?:(of-[0-9a-f]{8})\s+)?"
-    r"\*\*(.+?):(-?\d+)\*\*\s+"
-    r"\[([a-z]+)\]\s*"
+    r"(?:(?P<handle>of-[0-9a-f]{8})\s+)?"
+    r"\*\*(?P<file>(?P<fence>`+).+?(?<!`)(?P=fence)(?!`)|.+?):(?P<line>-?\d+)\*\*\s+"
+    r"\[(?P<severity>[a-z]+)\]\s*"
     r"—\s*"
-    r"(.+?)"
+    r"(?P<title>.+?)"
     # Title/description boundary is the reviewer's ``": "`` (colon + space); a
     # bare ``A:B`` colon stays in the title.  A lone trailing colon (the
     # stripped ``"Title: "`` empty-description form) closes the title.
-    r"(?::\s+(.*)|:)?$",
+    r"(?::\s+(?P<description>.*)|:)?$",
 )
+
+# What an overflow line's place and severity look like, as in ``:40** [bug] —``.
+_OVERFLOW_SITE_RE = re.compile(r":-?\d+\*\*\s+\[[a-z]+\]\s*—")
 
 # Matches an ``of-<hash>`` handle anywhere in an acknowledgement-comment line.
 _OVERFLOW_ACK_LINE_RE = re.compile(r"of-[0-9a-f]{8}")
@@ -667,10 +690,10 @@ def _parse_overflow_findings(body: str) -> list[OverflowFinding]:
         match = _OVERFLOW_LINE_RE.match(line.strip())
         if match is None:
             continue
-        handle, file, line_str, severity, title, description = match.groups()
-        file = _unshown_path(file)
-        title = title.strip()
-        line_no = int(line_str)
+        handle, severity, description = match["handle"], match["severity"], match["description"]
+        file = _unshown_path(match["file"])
+        title = match["title"].strip()
+        line_no = int(match["line"])
         fingerprint = handle or _overflow_fingerprint(
             ReviewFinding(
                 file=file, line=line_no, severity=severity,
@@ -4556,8 +4579,9 @@ class PRReviewer:
             if handles & acked:
                 continue
             # Severity and pre-existing are read only from the reviewer's own,
-            # unedited review body (rule S3); anything else blocks.
-            severity = finding.severity if trusted else None
+            # unedited review body (rule S3), and the severity only from a
+            # line that reads one way; anything else blocks.
+            severity = finding.severity if trusted and _severity_readable(finding) else None
             pre = trusted and finding.fingerprint in pre_list
             if self.gate.blocks(severity, pre_existing=pre):
                 audit.overflow.append(finding)
