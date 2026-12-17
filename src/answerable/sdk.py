@@ -398,11 +398,22 @@ def _served_models(result: ResultMessage) -> tuple[list[str], set[str]]:
     return keys, canonical
 
 
+# A context-window suffix such as "[1m]": Claude Code drops it from the ID it
+# calls the API with and reports in ``model_usage``.
+_CONTEXT_SUFFIX_RE = re.compile(r"\[[^\[\]]*\]$")
+
+
+def _base_model(model: str) -> str:
+    """*model* without a context-window suffix."""
+    return _CONTEXT_SUFFIX_RE.sub("", model)
+
+
 def _record_models(stats: RunStats, result: ResultMessage, configured: str | None) -> list[str]:
     """Count the models that served *result* in *stats*; flag a substitute."""
     models, canonical = _served_models(result)
     stats.models.update(models)
-    if configured and models and configured not in models and configured not in canonical:
+    served = {_base_model(model) for model in (*models, *canonical)}
+    if configured and models and _base_model(configured) not in served:
         stats.fallback_sessions += 1
         logger.warning(
             "Session served by %s, not the configured model %s",

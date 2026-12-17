@@ -117,8 +117,9 @@ Write model IDs as your provider names them, for example `model: <model-id>`.
 The run record's `models` lists the models that served the sessions, as Claude
 Code reports them, and `fallback_sessions` counts the sessions the configured
 model didn't serve, such as ones the fallback model took over. The comparison is
-by exact ID, so an alias counts as another model. To fail rather than be served
-by another model, leave `fallback_model` empty and set
+by exact ID, leaving out a context-window suffix such as `[1m]` (Claude Code
+drops it from the ID it reports), so an alias counts as another model. To fail
+rather than be served by another model, leave `fallback_model` empty and set
 `CLAUDE_CODE_NO_MODEL_FALLBACK=1` in the job's environment.
 
 **Budget.** With `max_cost_usd`, each session gets at most 90% of what is left

@@ -405,6 +405,29 @@ class TestModelsServed:
         assert stats.fallback_sessions == 0
 
     @pytest.mark.asyncio
+    async def test_a_context_suffix_is_not_another_model(self, caplog: pytest.LogCaptureFixture) -> None:
+        # Claude Code drops "[1m]" from the ID it calls the API with and reports.
+        stats = RunStats()
+        usage = _usage("main-model", canonical={"main-model": "main-model"})
+        with caplog.at_level(logging.WARNING, logger="answerable"):
+            await _run(_Session([_result(model_usage=usage)]), QueryOptions(model="main-model[1m]", stats=stats))
+        assert stats.models == {"main-model": 1}
+        assert stats.fallback_sessions == 0
+        assert "configured model" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_suffixed_model_served_is_the_configured_one(self) -> None:
+        stats = RunStats()
+        await _run(_Session([_result(model_usage=_usage("main-model[1m]"))]), QueryOptions(model="main-model", stats=stats))
+        assert stats.fallback_sessions == 0
+
+    @pytest.mark.asyncio
+    async def test_a_suffix_does_not_hide_another_model(self) -> None:
+        stats = RunStats()
+        await _run(_Session([_result(model_usage=_usage("spare-model"))]), QueryOptions(model="main-model[1m]", stats=stats))
+        assert stats.fallback_sessions == 1
+
+    @pytest.mark.asyncio
     async def test_unsafe_keys_are_left_out(self) -> None:
         stats = RunStats()
         usage = _usage("main-model", "bad model\n::error::x", "<script>", "x" * 300)
