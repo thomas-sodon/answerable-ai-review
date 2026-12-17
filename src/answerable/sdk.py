@@ -238,7 +238,8 @@ class RunStats:
     ``caps`` counts sessions stopped, or not started, by each cap
     (:mod:`answerable.caps`).  ``models`` counts sessions per model that
     served them, as the CLI reports (``ResultMessage.model_usage``), and
-    ``fallback_sessions`` those the configured model did not serve.
+    ``fallback_sessions`` those the configured model did not serve, or the
+    fallback model served in whole or in part.
     ``unreported_cost_sessions`` counts sessions that started but stopped
     before the CLI reported their cost (the timeout cap, a crash, a
     disallowed tool): each is in ``cost_usd`` at all it was allowed to spend
@@ -408,16 +409,33 @@ def _base_model(model: str) -> str:
     return _CONTEXT_SUFFIX_RE.sub("", model)
 
 
-def _record_models(stats: RunStats, result: ResultMessage, configured: str | None) -> list[str]:
-    """Count the models that served *result* in *stats*; flag a substitute."""
+def _record_models(
+    stats: RunStats, result: ResultMessage, configured: str | None, fallback: str | None = None,
+) -> list[str]:
+    """Count the models that served *result* in *stats*; flag a substitute.
+
+    A session is flagged when the configured model did not serve it, or when
+    the *fallback* model served it in part: Claude Code switches to it
+    mid-session, and the configured model is then listed too.  Other models
+    are not flagged, as the CLI may list a small model it used for chores.
+    """
     models, canonical = _served_models(result)
     stats.models.update(models)
+    if not models:
+        return models
     served = {_base_model(model) for model in (*models, *canonical)}
-    if configured and models and _base_model(configured) not in served:
+    configured_base = _base_model(configured) if configured else None
+    if configured_base is not None and configured_base not in served:
         stats.fallback_sessions += 1
         logger.warning(
             "Session served by %s, not the configured model %s",
-            ", ".join(models), _truncate(configured, 100),
+            ", ".join(models), _truncate(configured or "", 100),
+        )
+    elif fallback and _base_model(fallback) != configured_base and _base_model(fallback) in served:
+        stats.fallback_sessions += 1
+        logger.warning(
+            "Session served in part by the fallback model %s, not only the configured model %s",
+            _truncate(fallback, 100), _truncate(configured or "(default)", 100),
         )
     return models
 
@@ -697,7 +715,7 @@ async def query(
             if last is not None:
                 if last.total_cost_usd is not None:
                     stats.cost_usd = (stats.cost_usd or 0.0) + last.total_cost_usd
-                _record_models(stats, last, opts.model)
+                _record_models(stats, last, opts.model, sdk_opts.get("fallback_model"))
             elif started:
                 _unreported_cost(stats, attempt_opts.get("max_budget_usd"))
             if opts.budget is not None:

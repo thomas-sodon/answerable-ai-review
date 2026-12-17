@@ -405,6 +405,39 @@ class TestModelsServed:
         assert stats.fallback_sessions == 0
 
     @pytest.mark.asyncio
+    async def test_a_fallback_that_took_over_part_way_is_flagged(self, caplog: pytest.LogCaptureFixture) -> None:
+        # The configured model served the first turns, then the fallback model the rest.
+        stats = RunStats()
+        session = _Session([_result(model_usage=_usage("main-model", "spare-model"))])
+        with caplog.at_level(logging.WARNING, logger="answerable"):
+            result = await _run(session, QueryOptions(model="main-model", fallback_model="spare-model", stats=stats))
+        assert result.models == ["main-model", "spare-model"]
+        assert stats.fallback_sessions == 1
+        assert "in part by the fallback model spare-model" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_is_found_by_its_canonical_model(self) -> None:
+        stats = RunStats()
+        usage = _usage("main-model", "region.spare-model-v1:0", canonical={"region.spare-model-v1:0": "spare-model"})
+        await _run(_Session([_result(model_usage=usage)]),
+                   QueryOptions(model="main-model", fallback_model="spare-model", stats=stats))
+        assert stats.fallback_sessions == 1
+
+    @pytest.mark.asyncio
+    async def test_a_chore_model_is_not_the_fallback(self) -> None:
+        stats = RunStats()
+        await _run(_Session([_result(model_usage=_usage("chore-model", "main-model"))]),
+                   QueryOptions(model="main-model", fallback_model="spare-model", stats=stats))
+        assert stats.fallback_sessions == 0
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_that_is_the_model_without_its_suffix_is_not_flagged(self) -> None:
+        stats = RunStats()
+        await _run(_Session([_result(model_usage=_usage("main-model"))]),
+                   QueryOptions(model="main-model[1m]", fallback_model="main-model", stats=stats))
+        assert stats.fallback_sessions == 0
+
+    @pytest.mark.asyncio
     async def test_a_context_suffix_is_not_another_model(self, caplog: pytest.LogCaptureFixture) -> None:
         # Claude Code drops "[1m]" from the ID it calls the API with and reports.
         stats = RunStats()

@@ -116,11 +116,14 @@ what was wrong. If the second answer is unusable too, the run fails:
 Write model IDs as your provider names them, for example `model: <model-id>`.
 The run record's `models` lists the models that served the sessions, as Claude
 Code reports them, and `fallback_sessions` counts the sessions the configured
-model didn't serve, such as ones the fallback model took over. The comparison is
-by exact ID, leaving out a context-window suffix such as `[1m]` (Claude Code
-drops it from the ID it reports), so an alias counts as another model. To fail
-rather than be served by another model, leave `fallback_model` empty and set
-`CLAUDE_CODE_NO_MODEL_FALLBACK=1` in the job's environment.
+model didn't serve, and the ones `fallback_model` served in whole or in part
+(Claude Code can switch to it part-way through a session; a session in which it
+used that model only for a small side task counts too). Each such session logs
+a warning. The comparison is by exact ID, leaving out a context-window suffix
+such as `[1m]` (Claude Code drops it from the ID it reports), so an alias counts
+as another model. To fail rather than be served by another model, leave
+`fallback_model` empty and set `CLAUDE_CODE_NO_MODEL_FALLBACK=1` in the job's
+environment.
 
 **Budget.** With `max_cost_usd`, each session gets at most 90% of what is left
 of it, divided by the number of sessions starting together (the parts of a
@@ -1472,7 +1475,7 @@ review:
 | `estimated_cost_usd` | Sum of the costs the SDK reported, plus the whole budget share of each session that stopped before reporting its cost ([Budget](#models-effort-and-caps)); `null` if there were none |
 | `provider` | The `provider` setting |
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
-| `fallback_sessions` | Sessions the configured model didn't serve |
+| `fallback_sessions` | Sessions the configured model didn't serve, or `fallback_model` served in part |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
 | `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check` |
 | `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
