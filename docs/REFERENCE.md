@@ -225,9 +225,11 @@ A thread is a candidate when it is unresolved, has no
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title), open or outdated, with or without replies; or
 - its root is someone else's, but the reviewer's latest reply on it is the
-  *"This finding was previously resolved, but the defect persists"* one.
+  *"This finding was previously resolved, but the defect persists"* or
+  *"Dispute not accepted"* one; or
+- its answer is [a dispute to check](#disputed-threads).
 
-Threads that a finding from this run may match are never sent, because the
+Otherwise, threads that a finding from this run may match are never sent, because the
 reviewer may just have found that defect again. That covers a dedupe match and
 the thread the finding [matches by title and line](#de-duplication-rules). For a
 finding with no such match, it covers every thread on the file with a similar
@@ -236,13 +238,15 @@ also runs when the review produced no findings, which is the usual case once
 every finding has been fixed. It is skipped only when no open thread is a
 candidate.
 
-- **Only a `fixed` verdict with a reason resolves a thread.** `present`,
+- **Only a `fixed` verdict with a reason resolves a thread,** or one that its
+  dispute is right. `present`,
   `unsure`, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
   open.
 - At posting time each thread is re-checked. It is skipped if it is gone,
-  resolved, now issue-linked, matched by a finding in the same way, or has
+  resolved, now issue-linked, matched by a finding in the same way (unless
+  disputed), or has
   new replies since the check (someone may have said it is not fixed). Otherwise
   it is resolved, and once GitHub confirms that, it gets a reply starting
   *"Resolved automatically: this defect is no longer present"* with the
@@ -250,11 +254,12 @@ candidate.
   tries again. If the reply fails, the thread is unresolved again, so it is
   never left resolved without the reply that records why.
 - **Someone can overrule it** by unresolving the thread. The reviewer never
-  resolves that thread again, and the reply check counts it as unanswered
+  resolves that thread again, unless a new dispute on it is right, and the reply check counts it as unanswered
   until someone [answers](#what-counts-as-answered) after the automatic reply.
 - Resolving threads never fails the run, though an answer
   [unusable twice](#claude-sessions) does. `--dry-run` lists the threads under
-  *Fixed in the current code (would resolve)* and resolves none.
+  *Fixed in the current code (would resolve)*, *Rightly disputed (would resolve)*
+  and *Wrongly disputed (would reply)*, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
 
@@ -262,17 +267,18 @@ candidate.
 
 When a thread's standing [answer](#what-counts-as-answered) is a dispute
 (`disputed: <reason>`, `not a bug: <reason>` and so on, or `Could not prove this
-defect`), the same session checks the reason against the code:
+defect`) and the thread is open, the same session checks the reason against the code:
 
 | The reason | What happens |
 |---|---|
-| Holds up | The thread is resolved with a reply starting *"Dispute accepted"* that cites the code. The reviewer doesn't reopen it, even if a later change brings the defect about |
+| Holds up | The thread is resolved with a reply starting *"Dispute accepted"* that cites the code. The reviewer doesn't reopen it, even if a later change brings the defect about, unless someone has since replied that it is fixed, tracked or reopened |
 | Is contradicted by the code | The thread stays open and gets a reply starting *"Dispute not accepted"* that says why. The dispute no longer counts, so the reply check fails until someone answers again or resolves the thread |
 | Can't be settled | Nothing. The dispute stands as an answer |
 
-Someone who [can answer](#who-can-answer) always has the last word: resolving the
-thread overrules the reviewer. A new dispute is checked again. One reply that also
-says `fixed` or `tracked` isn't checked.
+Someone who [can answer](#who-can-answer) has the last word: if they resolve the
+thread after *"Dispute not accepted"*, the reviewer doesn't reopen it. A new dispute
+is checked again. A reply that also says `fixed` or `tracked`, or is longer than
+6,000 characters, isn't checked, and its dispute stands.
 
 This happens when the review runs, on a push or a re-run, not when the reply is
 posted. Until then the dispute counts, so a pull request can be merged before its
@@ -690,8 +696,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   starts with *"Could not prove this defect"* (or *"bug"*) and a later review
   finds it again under the same title. Only replies by people and bots who
   [can answer](#who-can-answer) are read for that. The thread has to be open, not
-  outdated and without an issue link. Other replies don't open an issue. After
-  `disputed: <reason>` the finding is skipped as already commented, and the dispute still answers it;
+  outdated and without an issue link, and the [fix check](#disputed-threads) must
+  have left the dispute standing. Other replies don't open an issue. After
+  `disputed: <reason>` the finding is skipped as already commented, and the dispute still answers it unless the fix check rejects it;
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.

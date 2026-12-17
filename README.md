@@ -217,7 +217,7 @@ inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs)
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
   replying with the evidence. A thread that a finding from this run matches is
-  never resolved, and when the session is unsure the thread stays open. If you
+  never resolved as fixed, and when the session is unsure the thread stays open. If you
   disputed a finding, it checks your reason: it resolves the thread if you are
   right, and replies if the code contradicts you. Turn it off with `resolve-fixed-threads: false`.
 - **De-duplicate:** skips a finding that an open thread already raises under the

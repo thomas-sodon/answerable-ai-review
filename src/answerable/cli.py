@@ -22,7 +22,7 @@ reply saying the defect persists and is unresolved instead.
 
 Another fresh session checks the reviewer's open review threads against the
 current code. Threads whose defect is gone are resolved, with a reply saying
-why; threads this run's findings match again are never resolved. When unsure,
+why; threads this run's findings match again are never resolved as fixed. When unsure,
 the thread stays open. It also checks the reason of a "disputed: <reason>" answer:
 the thread is resolved if the reason holds, and gets a reply, after which it needs
 another answer, if the code contradicts it. ``--skip-resolve-fixed`` turns that
