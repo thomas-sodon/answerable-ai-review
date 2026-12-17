@@ -907,7 +907,14 @@ reads the code at the PR's head with the same read-only tools and answers one
 verdict per thread: `fixed`, `present` or `unsure`.
 
 A thread is a candidate when it is unresolved, has no issue link, and is the
-reviewer's to close:
+reviewer's to close. An issue link is a reply, by anyone, that names an issue;
+one posted before the reviewer's own latest *defect persists* reply does not
+count, unless it is the reviewer's own *Tracked in #N* reply: the reviewer
+raised the finding again on that thread past the link, which does not hold it
+(a person's link holds no bug; see
+[Dedupe against existing feedback](#dedupe-against-existing-feedback)), so it
+resolves the thread once the defect is gone, as without the link. The
+reviewer's to close means:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title, written by the reviewer and edited by nobody else), open or outdated,

@@ -3892,8 +3892,8 @@ class PRReviewer:
         """Return ``True`` if *thread* may be resolved once its defect is fixed.
 
         The thread must be unresolved and carry no issue link (an issue tracks
-        it then, and closing that issue is a person's call).  It must also be
-        the reviewer's to close:
+        it then, and closing that issue is a person's call;
+        :meth:`_link_keeps_open`).  It must also be the reviewer's to close:
 
         * its root is one of the reviewer's findings — written by the reviewer
           identity, edited by nobody else, and shaped like a finding
@@ -3907,14 +3907,36 @@ class PRReviewer:
 
         With the reviewer's identity unknown, no thread is.
         """
-        if thread.is_resolved or not thread.thread_id or self._thread_has_issue_link(thread):
+        if thread.is_resolved or not thread.thread_id or ctx.reviewer is None:
             return False
-        if ctx.reviewer is None:
+        if self._link_keeps_open(thread, ctx):
             return False
         last = self._last_reviewer_marker(thread, ctx)
         if ctx.is_reviewer_item(thread.root_by) and _AI_FINDING_RE.match(thread.body or ""):
             return last != _AUTO_RESOLVED_MARKER
         return last == _DEFECT_PERSISTS_MARKER
+
+    def _link_keeps_open(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether an issue link keeps *thread* out of the fix check.
+
+        Any reply that names an issue explicitly does, whoever wrote it (the
+        strict side), except one posted before the reviewer's own latest
+        "defect persists" reply: the reviewer raised the finding again on the
+        thread past that link, which does not hold it (:meth:`_link_holds`:
+        a person's link holds no bug), so the thread is the reviewer's to
+        resolve once the defect is gone, as without the link.  The reviewer's own "Tracked in #N" reply keeps it
+        open wherever it is.
+        """
+        replies = thread.replies()
+        reopened = 0
+        for index, (body, by) in enumerate(replies):
+            if ctx.is_reviewer_item(by) and body.startswith(_DEFECT_PERSISTS_MARKER):
+                reopened = index + 1
+        return any(
+            self._links_issue(body)
+            and (index >= reopened or (ctx.is_reviewer_item(by) and is_tracked_reply(body)))
+            for index, (body, by) in enumerate(replies)
+        )
 
     def _claimed_thread_ids(
         self,

@@ -338,6 +338,60 @@ class TestIssueLinkHold:
         assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
         host.unresolve_review_thread.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_a_bug_reopened_past_a_maintainers_link_is_resolved_once_fixed(self) -> None:
+        # The run that finds the bug again reopens the linked thread with the
+        # "defect persists" reply; once the code is fixed, the fix check must
+        # resolve it again, or the replies check stays red for a defect that
+        # is gone until a person answers.
+        linked = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
+        host = _host([linked])
+        assert _post(host, [_bug()]).reopened
+        persists = host.reply_to_review_comment.call_args.args[2]
+        reopened = _node(replies=(("see #12", MAINTAINER), (persists, REVIEWER)))
+        host = _host([reopened])
+        host.get_pr_diff.return_value = (
+            "diff --git a/app/a.py b/app/a.py\n--- a/app/a.py\n+++ b/app/a.py\n"
+            "@@ -1,2 +1,3 @@\n x = 1\n+y = x / 1 if x else 0\n z = 2\n"
+        )
+        host.get_pr_info.return_value = {"title": "Guard y", "body": ""}
+        host.resolve_review_thread.return_value = True
+        reviewer = _reviewer(host)
+        answers = [
+            QueryResult(response=json.dumps({"summary": "s", "findings": []}), usage=QueryUsage()),
+            QueryResult(
+                response=json.dumps({"verdicts": [{"id": 0, "verdict": "fixed", "reason": "x is checked"}]}),
+                usage=QueryUsage(),
+            ),
+        ]
+        with patch("answerable.review.query", new_callable=AsyncMock, side_effect=answers):
+            review = await reviewer.review(1)
+        assert [entry.thread.thread_id for entry in review.fixed] == ["PRRT_0"]
+        out = reviewer.post_review(1, [], "S", diff=review.diff, fixed=review.fixed)
+        assert [thread.thread_id for thread in out.resolved] == ["PRRT_0"]
+        auto = host.reply_to_review_comment.call_args.args[2]
+        assert auto.startswith(_AUTO_RESOLVED_MARKER)
+        after = _thread(_node(
+            resolved=True, resolved_by=REVIEWER,
+            replies=(("see #12", MAINTAINER), (persists, REVIEWER), (auto, REVIEWER)),
+        ))
+        assert not reviewer._thread_unanswered(after, reviewer._trust_context(1), reviewer._answer_authors())
+
+    @pytest.mark.parametrize("replies", [
+        # Linked again after the reopen: an issue may track it now.
+        (("see #12", MAINTAINER), ("persists", REVIEWER), ("see #13", MAINTAINER)),
+        (("persists", REVIEWER), ("see #13", PR_AUTHOR)),
+        # The reviewer's own escalation reply links it wherever it is.
+        (("Tracked in #99 because this finding was disputed.", REVIEWER), ("persists", REVIEWER)),
+    ])
+    def test_a_link_still_keeps_a_reopened_thread_from_the_fix_check(
+        self, replies: tuple[tuple[str, Actor], ...],
+    ) -> None:
+        persists = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n..."
+        node = _node(replies=tuple((persists if body == "persists" else body, by) for body, by in replies))
+        reviewer = _reviewer(_host([node]))
+        assert not reviewer._is_fix_candidate(_thread(node), reviewer._trust_context(1))
+
     def test_a_maintainers_link_on_the_reviewers_resolved_thread_still_holds_a_nit(self) -> None:
         node = _node(body=OWN_NIT, resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
         host = _host([node])
