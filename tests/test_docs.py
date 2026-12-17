@@ -295,3 +295,41 @@ class TestTamperCheckDocs:
     def test_each_says_a_deleted_reply_is_not_noticed(self) -> None:
         for where, text in self._descriptions().items():
             assert "deleted reply on a thread is not noticed" in text or "deleted reply is not noticed" in text, where
+
+
+class TestSettingsFileExample:
+    """The settings-file example in docs/REFERENCE.md shows the defaults, so a
+    team that copies it gets the run it had without one."""
+
+    @staticmethod
+    def _example() -> str:
+        blocks = re.findall(r"^```toml\n(.*?)^```$", DOCS["docs/REFERENCE.md"], re.MULTILINE | re.DOTALL)
+        (example,) = [b for b in blocks if "max_diff_chars" in b and "session_timeout_minutes" in b]
+        return example
+
+    @staticmethod
+    def _read(layers: list[tuple[str, Any]]) -> Any:
+        from answerable.github import FileContentError
+        from answerable.instructions import fetch_context_files
+        from answerable.settings import resolve
+
+        class Host:
+            def get_file_text(self, path: str, sha: str, max_bytes: int) -> str | None:
+                if path == "REVIEW.md":
+                    raise FileContentError(f"{path} is too large", reason="too large")
+                return "Every migration must be reversible." if path == ".github/answerable/REVIEW.md" else None
+
+        return fetch_context_files(Host(), "sha", resolve(layers), default_branch=True)
+
+    def test_copying_it_reads_the_instructions_files_as_with_none(self) -> None:
+        # A REVIEW.md written for people is left out and the fallback read,
+        # rather than the run stopping because the example named the file.
+        import tomllib
+
+        from answerable.settings import values_from_file
+
+        values = values_from_file(tomllib.loads(self._example())["review"])
+        without, copied = self._read([]), self._read([("file", values)])
+        assert copied.instructions is not None and without.instructions is not None
+        assert copied.instructions.path == without.instructions.path == ".github/answerable/REVIEW.md"
+        assert (copied.asked, copied.unused) == (without.asked, without.unused)

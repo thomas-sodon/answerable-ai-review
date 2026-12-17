@@ -580,7 +580,10 @@ exit `1` (`failure_reason` `trusted_files`). With the default name, a file that
 is over 20 KB or isn't a UTF-8 text file, such as a `REVIEW.md` written for
 people, is left out with a warning (for `REVIEW.md`, then
 `.github/answerable/REVIEW.md` is tried); a failed API call still stops the
-run. An agent guideline file that is over 64 KB, isn't a UTF-8 text file or
+run. A name given in the settings file, a flag, an action input or the
+environment counts as naming the file, even when it is the default name:
+only that file is tried, and one that can't be read stops the run. An
+agent guideline file that is over 64 KB, isn't a UTF-8 text file or
 can't be read is left out with a warning that says which; the rest are each
 cut at 20,000 characters. A pull request
 that edits any of these files gets a notice: the change applies after merge.
@@ -2037,8 +2040,9 @@ skip_labels = []
 require_labels = []
 base_branches = []                # such as ["main", "release/**"]
 review_instructions = ""          # the team's review instructions
-instructions_file = "REVIEW.md"   # "off" = none
-learnings_file = ".github/answerable/learnings.md"
+# instructions_file = "REVIEW.md"  # the default; naming any file, even this one,
+#                                   # makes it required and skips the fallback; "off" = none
+# learnings_file = ".github/answerable/learnings.md"  # the default; naming it makes it required
 exclusions = []                   # such as ["[no-docstrings] Missing docstrings"]
 agent_guidelines = "off"          # "default-branch" = show AGENTS.md and CLAUDE.md
 linked_issues = "off"             # "on" = show the issues the PR closes

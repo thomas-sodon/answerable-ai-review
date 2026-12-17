@@ -58,7 +58,8 @@ Every run also does these, with no setting:
 - It reads `REVIEW.md` (else `.github/answerable/REVIEW.md`) and
   `.github/answerable/learnings.md` from the default branch as the team's
   [instructions](docs/REFERENCE.md#team-instructions-and-context). One over
-  20 KB or not text is left out with a warning. `instructions-file: off` and
+  20 KB or not text is left out with a warning; one a setting names, even by
+  its default name, stops the run instead. `instructions-file: off` and
   `learnings-file: off` read none, as does `config: off`.
 - It stops before any Claude session when credentials are readable in the
   checkout, such as the token `actions/checkout` leaves in `.git/config`.
