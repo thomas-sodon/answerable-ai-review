@@ -60,6 +60,7 @@ from answerable.markers import (
     ReviewStamp,
     diff_hash,
     finding_marker,
+    has_marker,
     pre_handles,
     strip_markers,
 )
@@ -695,12 +696,16 @@ class OverflowFinding:
     answer_handle: str = field(default="", compare=False)
 
 
-def _extract_overflow_block(body: str) -> str | None:
+def _extract_overflow_block(body: str, *, legacy: bool = True) -> str | None:
     """Return the raw overflow-list text from a review *body*, or ``None``.
 
     Prefers the sentinel-delimited block; falls back to the legacy
     ``**Additional findings**`` header, collecting the bullet lines up to the
-    next blank-line section boundary.
+    next blank-line section boundary.  The fallback is only for a body with
+    no review marker (and never without *legacy*): every body this version
+    posts carries one and keeps its overflow lines between the sentinels, so
+    in such a body the header can only be the model's summary repeating it,
+    and its lines are not the reviewer's.
     """
     if not body:
         return None
@@ -709,6 +714,8 @@ def _extract_overflow_block(body: str) -> str | None:
         close_idx = body.find(_OVERFLOW_SENTINEL_CLOSE, open_idx)
         if close_idx != -1:
             return body[open_idx + len(_OVERFLOW_SENTINEL_OPEN):close_idx]
+    if not legacy or has_marker(body, REVIEW_MARKER):
+        return None
     header_idx = body.find(_OVERFLOW_LEGACY_HEADER)
     if header_idx == -1:
         return None
@@ -716,6 +723,14 @@ def _extract_overflow_block(body: str) -> str | None:
     chunk = rest.split("\n\n", 1)[0]
     lines = [ln for ln in chunk.splitlines() if ln.strip().startswith("- ")]
     return "\n".join(lines) if lines else None
+
+
+def _without_overflow_header(text: str) -> str:
+    """*text*, a model-written summary, with the legacy *Additional findings*
+    header (:data:`_OVERFLOW_LEGACY_HEADER`) escaped, so that nothing reading
+    the posted body takes lines under it for the reviewer's overflow list.
+    The header then shows its asterisks instead of bold text."""
+    return text.replace(_OVERFLOW_LEGACY_HEADER, _OVERFLOW_LEGACY_HEADER.replace("*", "\\*"))
 
 
 def _unshown_path(file: str) -> str:
@@ -741,16 +756,17 @@ def _unshown_path(file: str) -> str:
     return file
 
 
-def _parse_overflow_findings(body: str) -> list[OverflowFinding]:
+def _parse_overflow_findings(body: str, *, legacy: bool = True) -> list[OverflowFinding]:
     """Parse every overflow finding rendered in a review *body*.
 
-    Reads the sentinel-delimited block (legacy-header fallback), parsing each
+    Reads the sentinel-delimited block (legacy-header fallback, as
+    :func:`_extract_overflow_block` allows it with *legacy*), parsing each
     bullet across all severities.  Uses the embedded ``of-<hash>`` handle when
     present, otherwise recomputes it via :func:`_overflow_fingerprint`.  A path
     shown as a code span is read without it (:func:`_unshown_path`).  A line
     that does not match the rendered shape is skipped without raising.
     """
-    block = _extract_overflow_block(body)
+    block = _extract_overflow_block(body, legacy=legacy)
     if block is None:
         return []
     findings: list[OverflowFinding] = []
@@ -1160,7 +1176,9 @@ def _stamped(
         above = ""
     else:
         raise UnsafeOutputError("A review body lost its footer; nothing more was posted")
-    lines = _parse_overflow_findings(body)
+    # Counted as the gate will read the body once it carries the marker:
+    # between the sentinels only (_extract_overflow_block).
+    lines = _parse_overflow_findings(body, legacy=False)
     wanted = set(pre)
     line = stamp.line(
         inline=inline, overflow=len(lines), body_above=above,
@@ -4194,7 +4212,7 @@ class PRReviewer:
             for f in filtered
         )
         parts = ReviewBodyParts(
-            summary=policy.reclean(summary) if isinstance(summary, str) else "",
+            summary=_without_overflow_header(policy.reclean(summary)) if isinstance(summary, str) else "",
             overflow=tuple(overflow),
             overflow_open="\n\n" + _OVERFLOW_LEGACY_HEADER + "\n" + _OVERFLOW_SENTINEL_OPEN,
             overflow_close=_OVERFLOW_SENTINEL_CLOSE + "\n" + _OVERFLOW_ANSWER_HINT,

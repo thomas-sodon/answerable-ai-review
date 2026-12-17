@@ -1267,7 +1267,7 @@ Each review body has one just above its footer:
 | `complete` | `1` when the review covered the whole diff and every pass finished |
 | `tracked` | `1` when the run left findings out because open issues track them. Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): the issues may be closed since |
 | `capped` | `1` when the run left new findings out past `max_findings`. Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): a full review of the same diff would post them |
-| `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0` |
+| `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0`. The lines are those between the `<!-- answerable:overflow -->` sentinels: in a body with a review marker, an *Additional findings* header outside them (say, one the summary repeats, which is posted with its asterisks escaped) lists no finding. Only an older body with no review marker is read under its header alone |
 | `end` | `1` on the last body a run posted: the review itself, or its last continuation. A run that stopped part-way leaves none, so its verdict is never [carried forward](#carrying-a-verdict-forward) |
 | `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42 (past that, the gate takes them as new), and written only when there is one |
 | `mac` | Only with `marker-key`: HMAC-SHA256 with that key over the repository, pull request, the other keys and the body above the line |

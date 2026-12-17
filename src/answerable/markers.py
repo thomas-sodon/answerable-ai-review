@@ -316,6 +316,24 @@ def parse_marker(body: object, kind: str) -> Marker | None:
     return marker
 
 
+def has_marker(body: object, kind: str) -> bool:
+    """Whether *body* holds a *kind* marker line, of any version.
+
+    Model text never holds ``<!--`` once cleaned, so in a body Answerable
+    posted such a line is Python's.
+    """
+    if not isinstance(body, str) or _MARKER_START not in body:
+        return False
+    prefix = f"{_MARKER_START}{kind}"
+    for line in body.splitlines():
+        text = line.strip()
+        if text.startswith(prefix) and text.endswith("-->") and (
+            len(text) == len(prefix) + 4 or text[len(prefix)] == " "
+        ):
+            return True
+    return False
+
+
 def strip_markers(body: str) -> str:
     """*body* without its well-formed marker lines, for the last check before posting."""
     return _MARKER_LINE_RE.sub("", body)

@@ -12,6 +12,7 @@ from answerable.markers import (
     ReviewStamp,
     diff_hash,
     finding_marker,
+    has_marker,
     mac_matches,
     parse_marker,
     render_marker,
@@ -97,6 +98,23 @@ class TestParseMarker:
     def test_strip_markers_removes_only_well_formed_lines(self) -> None:
         body = f"text\n{finding_marker('nit')}\n<!-- other -->"
         assert strip_markers(body) == "text\n\n<!-- other -->"
+
+
+class TestHasMarker:
+    @pytest.mark.parametrize("line", [
+        "<!-- answerable:review v=1 sha=- inline=0 -->",
+        "<!-- answerable:review v=2 something -->",
+        "  <!-- answerable:review -->  ",
+    ])
+    def test_any_version_counts(self, line: str) -> None:
+        assert has_marker(f"Summary\n\n{line}\n---", REVIEW_MARKER)
+
+    @pytest.mark.parametrize("body", [
+        "", None, "Summary", "<!-- answerable:reviewer v=1 -->", "<!-- answerable:finding v=1 sev=bug -->",
+        "text <!-- answerable:review v=1 --> text", "<!-- answerable:review v=1",
+    ])
+    def test_anything_else_does_not(self, body: object) -> None:
+        assert not has_marker(body, REVIEW_MARKER)
 
 
 class TestDiffHash:
