@@ -82,7 +82,8 @@ from answerable.sdk import QueryResult, QueryUsage
     "tracked in #12", "Tracked: #12", "tracked in o/r#12", "tracked in https://github.com/o/r/issues/12",
     "Tracked in [#12](https://github.com/o/r/issues/12)", "tracked in PROJ-12", "Tracked as issue #12",
     "Tracked by `PROJ-12`", "Tracked in #12. OK?",
-    "_Tracked in #12_", "(Tracked in #12)", "Tracked in <#12>", "Tracked in [**PROJ-12**]",
+    "_Tracked in #12_", "(Tracked in #12)", "Tracked in <#12>", "Tracked in `https://github.com/o/r/issues/12`.", "Tracked in [https://github.com/o/r/issues/12]",
+    "Tracked in [Why is the cache slow?](https://github.com/o/r/issues/12)", "- ```\n  npm test\n\nFixed in abc1234.", "Tracked in [**PROJ-12**]",
     "Tracked: [[#12]](https://github.com/o/r/issues/12)", "Tracked in [[PROJ-12] cache bug](https://example.com/12)", "Tracked in [the cache issue](https://github.com/o/r/issues/12)",
 ])
 def test_reply_states_an_answer(reply: str) -> None:
@@ -108,6 +109,9 @@ def test_remediation_phrases_still_answer(marker: str) -> None:
     ("Reply like this:\n\n    fixed in abc1234\n", REPLY_NO_ANSWER),
     ("1. Say:\n\n    ```\n    fixed in abc1234\n    ```", REPLY_NO_ANSWER),
     ("- ```\n  fixed in abc1234\n  ```", REPLY_NO_ANSWER), ("```\nx\n```\n    fixed in abc1234", REPLY_NO_ANSWER),
+    ("Tracked in [#12?](https://github.com/o/r/issues/12)", REPLY_NO_ISSUE),
+    ("Tracked in [PROJ-12, right?](https://example.com/PROJ-12)", REPLY_NO_ISSUE), ("_Tracked in #12?_", REPLY_NO_ISSUE),
+    ("- ```\nnpm test\n```\nfixed in abc1234\n```", REPLY_NO_ANSWER),
     ("Tracked in [the backlog], see [#12](https://github.com/o/r/issues/12)", REPLY_NO_ISSUE), ("```\n```python\nfixed in abc1234\n```", REPLY_NO_ANSWER),
     ("<!--\nfixed in abc1234\n-->\nlooking", REPLY_NO_ANSWER), ("<!-- tracked in #12 -->", REPLY_NO_ANSWER),
     ("<!--\nfixed in abc1234", REPLY_NO_ANSWER), ("- [ ] fixed in abc1234", REPLY_NO_ANSWER),

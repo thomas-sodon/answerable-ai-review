@@ -469,13 +469,19 @@ _UNSPACED_RE = re.compile(
 _TRACKED_RE = re.compile(
     _REPLY_START
     + r"[*_(]*+tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:(?:github\s+)?issue\s+)?[*_]*+"
-    r"(?:(?:\[(?:[^\[\]]|\[[^\[\]]{0,100}\]){0,300}\]\()?<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
-    r"|[`\[<*_]*+(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_]))",
+    r"(?:\[(?P<label>(?:[^\[\]]|\[[^\[\]]{0,100}\]){0,300})\]\(<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
+    r"|[`\[<*_]*+(?:https?://(?:[^\s>)\]`?]|\?(?=[^\s>)\]`?]))++"
+    r"|(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_])))",
     re.IGNORECASE,
 )
 # What follows makes it a question: "Tracked in #12, right?"; not a new sentence,
 # clause or aside that asks something else ("Tracked in #12 - OK to resolve?").
-_TRACKED_ASKS_RE = re.compile(r"\S{0,200}(?<![.!])(?:\s[^.!?(\u2014\u2013-]{0,200})?\?(?!\w)")
+_TRACKED_ASKS_RE = re.compile(r"\S{0,200}(?<![.!])(?:\s[^.!?(\u2014\u2013-]{0,200})?\?(?![^\W_])")
+# An issue named in a link's text, next to which a question mark is the writer's
+# ("[#12, right?](<URL>)") and not part of the issue's title.
+_NAMED_ISSUE_RE = re.compile(r"#\d|\b[A-Z][A-Z0-9]+-\d")
+# A heading or a rule: the line below starts a paragraph.
+_BLOCK_LINE_RE = re.compile(r"#{1,6}\s|([-*_])(?:\s*\1){2,}+\s*$")
 
 # Takes an earlier answer back: "Reopened", "Reopened this: still broken",
 # "reopened because ..."; not "Reopened the connection after the timeout".
@@ -504,7 +510,7 @@ _ALMOST_ANSWER_RE = re.compile(
 
 # A line that opens a code fence, at any depth or right after a list marker.
 # Backticks later on the line make it inline code.
-_FENCE_RE = re.compile(r"\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:(`{3,})[^`]*|(~{3,}).*)$")
+_FENCE_RE = re.compile(r"\s*((?:[-*+]|\d{1,9}[.)])\s+)?(?:(`{3,})[^`]*|(~{3,}).*)$")
 
 # What a reply says, as :func:`_read_reply` returns it.
 REPLY_ANSWERS = "answers"
@@ -552,11 +558,14 @@ def _prose(body: str) -> list[tuple[str, str]]:
     in_comment = False
     after_blank = True  # an indented line is code after a blank one, else part of the paragraph
     in_list = False  # indented text belongs to the item
+    fence_indent = 0  # of a fence right after a list marker: text left of it ends the item
     for i, line in enumerate(raw):
+        if fence and line.strip() and len(line) - len(line.lstrip()) < fence_indent:
+            fence = ""
         if not fence:
             line, in_comment = _drop_comments(line, in_comment, i < last_close)
         match = _FENCE_RE.match(line)
-        marker = (match.group(1) or match.group(2)) if match else ""
+        marker = (match.group(2) or match.group(3)) if match else ""
         text = line.strip()
         if fence:
             if text.startswith(fence) and not text.strip(fence[0]):
@@ -564,6 +573,7 @@ def _prose(body: str) -> list[tuple[str, str]]:
                 after_blank = True
         elif marker:
             fence, previous = marker, ""
+            fence_indent = match.start(2 if match.group(2) else 3) if match and match.group(1) else 0
             in_list = in_list or _LIST_ITEM_RE.match(text) is not None
             after_blank = False
         elif not text:
@@ -578,7 +588,7 @@ def _prose(body: str) -> list[tuple[str, str]]:
             after_blank = False
             if not text.startswith(">"):
                 lines.append((previous, text))
-            previous = text
+            previous = "" if _BLOCK_LINE_RE.match(text) else text
     return lines
 
 
@@ -655,10 +665,17 @@ def _disputes(text: str, following: str = "") -> bool:
     return len(words) > 1 or len(letters) + len(_UNSPACED_RE.findall(letters)) >= _LONG_REASON
 
 
+def _tracked(text: str) -> re.Match[str] | None:
+    """Match :data:`_TRACKED_RE`, unless the link it names asks something."""
+    match = _TRACKED_RE.match(text)
+    label = (match["label"] or "") if match else ""
+    return None if "?" in label and _NAMED_ISSUE_RE.search(label) else match
+
+
 def _tracks(text: str) -> bool:
     """Whether *text* starts by naming the issue that tracks the finding, other
     than in a question."""
-    match = _TRACKED_RE.match(text)
+    match = _tracked(text)
     return match is not None and not _asks(text[match.end():])
 
 
@@ -671,7 +688,7 @@ def _names_issue(body: str) -> bool:
     "tracked" isn't cut in two.
     """
     return any(
-        (match := _TRACKED_RE.match(line)) is not None
+        (match := _tracked(line)) is not None
         and not _TRACKED_ASKS_RE.match(line, match.end())
         and (not previous or previous.endswith((".", "!")) or _LIST_ITEM_RE.match(line) is not None)
         for previous, line in _prose(body)

@@ -2301,7 +2301,7 @@ _AI_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
     "Out of scope here.\nTracked in #42", "```python\nload(None)\n```\n\nTracked in #42",
     "```\nload(None)\n```\nTracked in #42", "- ```\n  load(None)\n  ```\n\nTracked in #42",
     "```load()``` is older.\n\nTracked in #42", "1. Real\n\n    Tracked in #42",
-    "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
+    "## Status\nTracked in #42", "Real.\n\n---\nTracked in #42", "Tracked in `https://github.com/o/r/issues/42`", "Tracked in #42. OK to resolve?", "Tracked in #42 - OK to resolve?", "Tracked in #42 (want it here instead?)",
 ])
 def test_thread_has_issue_link(reply: str) -> None:
     assert _reviewer()._thread_has_issue_link(_make_thread(replies=(reply,))) is True
@@ -2323,7 +2323,7 @@ def test_thread_has_issue_link(reply: str) -> None:
     "Fixed. The other callers are\ntracked in #42.", "This is not\ntracked in #42.",
     "Fixed. Remaining callers:\ntracked in #42.", "Fixed. The other callers are\n**tracked** in #42.", "This is not\n*tracked in #42*",
     # Questions
-    "Tracked in #42?", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
+    "Tracked in #42?", "_Tracked in #42?_", "Tracked in [PROJ-42, right?](https://example.com/PROJ-42)", "Is it tracked in [#42]?", "Tracked in #42, right?", "Tracked in #42 already?",
     "Tracked in [#42](https://github.com/o/r/issues/42)?",
     # Quotes and code
     "> Tracked in #42\n\nThat one is unrelated.", "- > Tracked in #42",
