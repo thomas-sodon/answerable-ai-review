@@ -1403,6 +1403,16 @@ def _covers_whole_diff(texts: list[str]) -> bool:
     return not any(_TRUNCATED_MARKER in text or _OMITTED_NOTE_RE.search(text) for text in texts)
 
 
+def _pr_numbers(value: object) -> list[int]:
+    """*value* when it is a list of pull request numbers; else
+    :class:`~answerable.github.GitHubError`."""
+    if not isinstance(value, list) or not all(
+        isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in value
+    ):
+        raise GitHubError("Could not list the open pull requests at the head commit")
+    return value
+
+
 def _safe_int(value: object, default: int = 0) -> int:
     """Convert *value* to ``int``, returning *default* on failure."""
     try:
@@ -4720,10 +4730,17 @@ class PRReviewer:
         also show on every other pull request at that commit.  The run's
         check is posted on the commit its event names (*event_head*), which
         is no longer the head once the pull request moved on: the pull
-        requests at both commits are checked.  At most
-        :data:`MAX_SAME_HEAD_PRS` others are checked; more, a head commit
-        that cannot be read, an *event_head* that is not a commit, or any
-        failed read raises :class:`~answerable.github.GitHubError`.
+        requests at both commits are checked.
+
+        A commit's ``commits/{sha}/pulls`` list is complete only when it
+        names *pr_number*, open at that head.  When it does not (the commit
+        is already on the default branch, for which GitHub lists only the
+        merged pull request that brought it there, or it is no longer this
+        pull request's head), the repository's whole list of open pull
+        requests is read instead.  At most :data:`MAX_SAME_HEAD_PRS` others
+        are checked; more, a head commit that cannot be read, an
+        *event_head* that is not a commit, or any failed read raises
+        :class:`~answerable.github.GitHubError`.
         """
         meta = self._host.get_pr_meta(pr_number)
         head = getattr(meta, "head_sha", None)
@@ -4741,11 +4758,9 @@ class PRReviewer:
                 heads.append(event_head)
         numbers: list[int] = []
         for commit in heads:
-            found = self._host.get_open_prs_for_commit(commit)
-            if not isinstance(found, list) or not all(
-                isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in found
-            ):
-                raise GitHubError("Could not list the open pull requests at the head commit")
+            found = _pr_numbers(self._host.get_open_prs_for_commit(commit))
+            if pr_number not in found:
+                found = _pr_numbers(self._host.get_open_prs_at_head(commit))
             numbers.extend(found)
         others = sorted(set(numbers) - {pr_number})
         if len(others) > MAX_SAME_HEAD_PRS:

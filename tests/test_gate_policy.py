@@ -907,6 +907,7 @@ def _same_head_host(by_pr: dict[int, list[dict[str, Any]]], open_prs: object) ->
     host = _host()
     host.get_pr_review_threads.side_effect = lambda pr: by_pr.get(pr, [])
     host.get_open_prs_for_commit.return_value = open_prs
+    host.get_open_prs_at_head.return_value = open_prs
     return host
 
 
@@ -995,6 +996,45 @@ class TestSameHeadGuard:
         ok = _same_head_host({}, list(range(1, MAX_SAME_HEAD_PRS + 2)))
         assert _audit(ok).withheld == []
 
+    def test_a_head_on_the_default_branch_reads_every_open_pr(self) -> None:
+        # For a commit already on the default branch, commits/{sha}/pulls lists
+        # only the merged pull request that brought it there: no open pull
+        # request at that head, not even this one. PR #2 (say develop -> main)
+        # has a blocking unanswered finding at the same head.
+        host = _same_head_host({2: [_thread(_root())]}, [])
+        host.get_open_prs_at_head.return_value = [1, 2]
+        assert _audit(host).withheld == [2]
+        host.get_open_prs_at_head.assert_called_once_with(HEAD_SHA)
+
+    def test_a_list_that_names_the_pr_itself_is_complete(self) -> None:
+        host = _same_head_host({2: [_thread(_root())]}, [1, 2])
+        assert _audit(host).withheld == [2]
+        host.get_open_prs_at_head.assert_not_called()
+
+    def test_an_event_head_on_the_default_branch_reads_every_open_pr(self) -> None:
+        event_head, moved = "a" * 40, "b" * 40
+        host = _same_head_host({1: [_thread(_root())]}, [])
+        host.get_pr_meta.return_value = pr_meta(head_sha=moved)
+        host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [], moved: [2]}[sha]
+        host.get_open_prs_at_head.side_effect = lambda sha: {event_head: [1]}[sha]
+        reviewer = _reviewer(host)
+        reviewer.event_head = event_head
+        assert reviewer.find_unreplied_comments(2).withheld == [1]
+        host.get_open_prs_at_head.assert_called_once_with(event_head)
+
+    @pytest.mark.parametrize("value", [MagicMock(), None, [2, "3"], [True], [0]])
+    def test_an_odd_complete_list_fails_closed(self, value: object) -> None:
+        host = _same_head_host({}, [])
+        host.get_open_prs_at_head.return_value = value
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+    def test_a_failed_complete_read_fails_closed(self) -> None:
+        host = _same_head_host({}, [])
+        host.get_open_prs_at_head.side_effect = GitHubError("HTTP 502")
+        with pytest.raises(GitHubError):
+            _audit(host)
+
 
 class TestOpenPrsForCommit:
     SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -1044,6 +1084,66 @@ class TestOpenPrsForCommit:
         run.side_effect = GitHubError("HTTP 502", status=502)
         with pytest.raises(GitHubError):
             client.get_open_prs_for_commit(self.SHA)
+
+
+def _open_prs_page(nodes: list[Any], *, more: bool = False) -> MagicMock:
+    result = MagicMock()
+    info = {"hasNextPage": more, "endCursor": "next" if more else None}
+    result.stdout = json.dumps({"data": {"repository": {"pullRequests": {"nodes": nodes, "pageInfo": info}}}})
+    return result
+
+
+class TestOpenPrsAtHead:
+    SHA = "0123456789abcdef0123456789abcdef01234567"
+
+    def test_every_page_of_open_prs_is_read(self) -> None:
+        other = "f" * 40
+        client = GitHubClient(repo="o/r")
+        pages = [
+            _open_prs_page([{"number": 1, "headRefOid": self.SHA}, {"number": 3, "headRefOid": other}], more=True),
+            _open_prs_page([{"number": 4, "headRefOid": self.SHA}]),
+        ]
+        run = MagicMock(side_effect=pages)
+        client._run = run  # type: ignore[method-assign]
+        assert client.get_open_prs_at_head(self.SHA) == [1, 4]
+        first, second = (c.args[0] for c in run.call_args_list)
+        query = next(a for a in first if a.startswith("query="))
+        assert "pullRequests(states:OPEN" in query and "headRefOid" in query
+        assert "after=next" in second
+
+    @pytest.mark.parametrize("node", [
+        {"number": "1", "headRefOid": SHA},
+        {"number": True, "headRefOid": SHA},
+        {"number": 0, "headRefOid": SHA},
+        {"number": 1, "headRefOid": None},
+        "1",
+    ])
+    def test_a_malformed_entry_fails_closed(self, node: object) -> None:
+        client = GitHubClient(repo="o/r")
+        client._run = MagicMock(return_value=_open_prs_page([node]))  # type: ignore[method-assign]
+        with pytest.raises(GitHubError):
+            client.get_open_prs_at_head(self.SHA)
+
+    def test_more_pages_than_are_read_fail_closed(self) -> None:
+        client = GitHubClient(repo="o/r")
+        client._run = MagicMock(return_value=_open_prs_page([], more=True))  # type: ignore[method-assign]
+        with pytest.raises(GitHubError, match="pages"):
+            client.get_open_prs_at_head(self.SHA)
+
+    @pytest.mark.parametrize("sha", ["", "abc", "A" * 40, "../pulls"])
+    def test_not_a_commit_id(self, sha: str) -> None:
+        client = GitHubClient(repo="o/r")
+        run = MagicMock(return_value=_open_prs_page([]))
+        client._run = run  # type: ignore[method-assign]
+        with pytest.raises(GitHubError):
+            client.get_open_prs_at_head(sha)
+        run.assert_not_called()
+
+    def test_a_failed_read_raises(self) -> None:
+        client = GitHubClient(repo="o/r")
+        client._run = MagicMock(side_effect=GitHubError("HTTP 502", status=502))  # type: ignore[method-assign]
+        with pytest.raises(GitHubError):
+            client.get_open_prs_at_head(self.SHA)
 
 
 # -- What the reviewer posts --------------------------------------------------------------------------

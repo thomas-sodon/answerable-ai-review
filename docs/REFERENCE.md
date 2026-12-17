@@ -1277,15 +1277,21 @@ fail this check*.
 
 **Same head commit.** A check belongs to a commit, so in replies mode
 Answerable also reads the other open pull requests whose head is the same
-commit (`commits/{sha}/pulls`). On a `pull_request`, `pull_request_target`,
+commit. It asks `commits/{sha}/pulls` first. That list is complete only
+when it names the pull request itself: for a commit already on the default
+branch (a `develop` to `main` promotion, say), GitHub lists only the merged
+pull request that brought the commit there. When it does not, Answerable
+reads the repository's whole list of open pull requests instead, up to
+5,000. On a `pull_request`, `pull_request_target`,
 `pull_request_review` or `pull_request_review_comment` event it also reads
 those at the head commit the event names (`pull_request.head.sha`), which
 is the commit the check is posted on: the pull request's head may have
 moved on since. If any of them has a blocking unanswered
 finding, the check fails with result `withheld`, and the job summary names
 them. A read that fails, an event payload that cannot be read or names no
-head commit, or more than 10 other pull requests, fails the check too
-(`failed-error`). This is always on.
+head commit, more than 5,000 open pull requests to read, or more than 10
+other pull requests at the commit, fails the check too (`failed-error`).
+This is always on.
 
 ## Exit codes
 

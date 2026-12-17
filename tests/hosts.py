@@ -188,7 +188,7 @@ def trusted(
             if isinstance(i, dict)
         ]
         host.get_push_permission.return_value = push
-    lister = host.get_open_prs_for_commit
-    if lister.side_effect is None and not isinstance(lister.return_value, list):
-        lister.return_value = []
+    for lister in (host.get_open_prs_for_commit, host.get_open_prs_at_head):
+        if lister.side_effect is None and not isinstance(lister.return_value, list):
+            lister.return_value = []
     return host

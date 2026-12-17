@@ -305,6 +305,12 @@ _CLOSING_ISSUES_QUERY = (
     f"closingIssuesReferences(first:{MAX_CLOSING_ISSUES}){{nodes{{number repository{{nameWithOwner}}}}}}"
     "}}}"
 )
+_OPEN_PRS_QUERY = (
+    "query($owner:String!,$repo:String!,$after:String){"
+    "repository(owner:$owner,name:$repo){"
+    f"pullRequests(states:OPEN,first:100,after:$after){{{_PAGE_INFO} nodes{{number headRefOid}}}}"
+    "}}"
+)
 # A person's login, as the permission endpoint takes it.
 _USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
 
@@ -431,6 +437,8 @@ class CodeHost(Protocol):
     def get_issue(self, number: int) -> IssueText: ...
 
     def get_open_prs_for_commit(self, sha: str) -> list[int]: ...
+
+    def get_open_prs_at_head(self, sha: str) -> list[int]: ...
 
     def get_merge_base(self, base_branch: str, head_sha: str) -> str: ...
 
@@ -612,9 +620,11 @@ class GitHubClient:
         """The numbers of the open pull requests whose head commit is *sha*.
 
         From ``commits/{sha}/pulls``, which also lists pull requests that only
-        contain the commit; those are left out.  A first page that is full
-        (more may follow), and any failed or malformed read, raise
-        :class:`GitHubError`.
+        contain the commit; those are left out.  For a commit already on the
+        default branch GitHub lists only the merged pull request that brought
+        it there, so no open one: :meth:`get_open_prs_at_head` does not
+        depend on that.  A first page that is full (more may follow), and any
+        failed or malformed read, raise :class:`GitHubError`.
         """
         repo = self._require_repo()
         if not _COMMIT_SHA_RE.fullmatch(sha or ""):
@@ -639,6 +649,38 @@ class GitHubClient:
             ):
                 raise GitHubError("Could not list the pull requests of a commit: bad entry")
             if state == "open" and head.get("sha") == sha:
+                numbers.append(number)
+        return numbers
+
+    def get_open_prs_at_head(self, sha: str) -> list[int]:
+        """The numbers of the open pull requests whose head commit is *sha*,
+        from the repository's whole list of open pull requests.
+
+        Unlike :meth:`get_open_prs_for_commit`, the answer does not depend on
+        whether *sha* is on the default branch.  Read page by page; more
+        than :data:`MAX_PAGES` pages, and any failed or malformed read, raise
+        :class:`GitHubError`.
+        """
+        if not _COMMIT_SHA_RE.fullmatch(sha or ""):
+            raise GitHubError("Not a commit ID")
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError("No valid owner/repo configured")
+        owner, repo = parts
+        nodes = self._paginate(
+            _OPEN_PRS_QUERY, {"owner": owner, "repo": repo},
+            ("repository", "pullRequests"), "open pull requests",
+        )
+        numbers: list[int] = []
+        for node in nodes:
+            number = node.get("number") if isinstance(node, dict) else None
+            head = node.get("headRefOid") if isinstance(node, dict) else None
+            if (
+                not isinstance(number, int) or isinstance(number, bool) or number <= 0
+                or not isinstance(head, str)
+            ):
+                raise GitHubError("Could not list the open pull requests: bad entry")
+            if head == sha:
                 numbers.append(number)
         return numbers
 
