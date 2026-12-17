@@ -66,7 +66,6 @@ from answerable.markers import (
 from answerable.noise import (
     DiffFacts,
     NoisePolicy,
-    git_name,
     normalize_category,
     normalize_confidence,
 )
@@ -105,6 +104,7 @@ from answerable.settings import Settings
 from answerable.shard import (
     _TRUNCATED_MARKER,
     ShardPlan,
+    git_name,
     plan_shards,
     shard_header,
     truncate_diff,

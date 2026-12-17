@@ -820,7 +820,10 @@ single session, so the option costs nothing on small PRs.
 ## Diff scope
 
 Every changed file is reviewed except those these rules leave out, checked in this order. A file's paths are its
-new path and, for a rename or copy, its old one.
+new path and, for a rename or copy, its old one. They are read from the file's header lines as git writes them: a
+name git quotes is decoded, and the tab git puts after a name with a space is dropped. A name may hold ` b/`, so
+two names on the `diff --git` line are read only when they are the same. A file whose names can't be read is never
+left out.
 
 1. `include_paths`: when set, a file none of whose paths match one of these globs is left out.
 2. `exclude_paths`: a file all of whose paths match one of these globs is left out.

@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from answerable.gitattributes import unquote_c
+
 # Lockfiles left out as noise, by exact file name: the package managers' own
 # lock files, whose changes the review can't judge line by line.
 NOISE_LOCKFILES: frozenset[str] = frozenset({
@@ -54,8 +56,8 @@ MINIFIED_LINE_CHARS = 300
 _FILE_BOUNDARY_RE = re.compile(r"(?=^diff --git )", re.MULTILINE)
 _HUNK_BOUNDARY_RE = re.compile(r"(?=^@@ )", re.MULTILINE)
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-_CHUNK_PATH_RE = re.compile(r" b/(.+)$")
-_OLD_PATH_RE = re.compile(r"^(?:--- a/|rename from |copy from )(.+)$")
+_GIT_LINE = "diff --git "
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _TRUNCATED_MARKER = "\n[truncated]\n"
 
@@ -68,21 +70,107 @@ def split_file_chunks(diff: str) -> list[str]:
     return [p for p in _FILE_BOUNDARY_RE.split(diff) if p.strip()]
 
 
+def git_name(text: str) -> str:
+    """A file name as git writes it in a diff header: C-quoted names
+    (``"b/caf\\303\\251.py"``) decoded, others as they are; ``""`` for a
+    quoted name that is not closed where *text* ends.
+
+    The tab git ends a ``---`` or ``+++`` line with, when the name it gives
+    holds a space, is not part of the name: git quotes a name with a tab.
+    """
+    text = text.removesuffix("\t")
+    if not text.startswith('"'):
+        return text
+    unquoted = unquote_c(text)
+    if unquoted is None or unquoted[1]:
+        return ""
+    return unquoted[0]
+
+
+def _git_line_names(line: str) -> tuple[str | None, str | None]:
+    """The old and new names of a ``diff --git a/<old> b/<new>`` line, when
+    they can be told apart.
+
+    Quoted names are decoded.  Two unquoted names are read only when they
+    are the same (the line splits into equal halves): a name may hold
+    ``" b/"``, so where the second one starts is otherwise unknown.
+    """
+    rest = line[len(_GIT_LINE):]
+    if '"' in rest:
+        # git quotes a name with a quote, so an unquoted one holds none.
+        if rest.startswith('"'):
+            first = unquote_c(rest)
+            if first is None:
+                return None, None
+            old, tail = first
+        else:
+            cut = rest.find(' "')
+            if cut == -1:
+                return None, None
+            old, tail = rest[:cut], rest[cut:]
+        new = git_name(tail[1:]) if tail.startswith(" ") else ""
+    else:
+        half = (len(rest) - 1) // 2
+        old, new = rest[:half], rest[half + 1:]
+        if len(rest) % 2 == 0 or rest[half] != " " or old[2:] != new[2:]:
+            return None, None
+    old_name = old[2:] if old.startswith("a/") else ""
+    new_name = new[2:] if new.startswith("b/") else ""
+    return old_name or None, new_name or None
+
+
+def file_paths(chunk: str) -> tuple[str | None, str | None]:
+    """``(new, old)``: the path of the file *chunk* changes after the change
+    and before it, read from the chunk's header lines.
+
+    *new* is ``None`` for a deleted file and *old* for a new one; both are
+    ``None`` when the chunk does not start with ``diff --git`` or no name in
+    it can be read.  Each comes from the ``+++ b/`` or ``--- a/`` line, else
+    the ``rename``/``copy`` line, else the ``diff --git`` line
+    (:func:`_git_line_names`), so a file with no hunks (an empty, binary or
+    mode-only change) has its paths too.  Names are read as git writes them
+    (:func:`git_name`), never from the text after the first ``" b/"``: a
+    name may hold that.
+    """
+    lines = chunk.split("\n@@", 1)[0].split("\n")
+    if not lines[0].startswith(_GIT_LINE):
+        return None, None
+    found: dict[str, str] = {}
+    gone: set[str] = set()
+    for line in lines[1:]:
+        if line.startswith(("+++ ", "--- ")):
+            side = "new" if line[0] == "+" else "old"
+            name = git_name(line[4:])
+            if name == "/dev/null":
+                gone.add(side)
+            elif name[:2] == ("b/" if side == "new" else "a/") and name[2:]:
+                found.setdefault(side, name[2:])
+        elif line.startswith(("rename to ", "copy to ")):
+            found.setdefault("moved-new", git_name(line.split(" ", 2)[2]))
+        elif line.startswith(("rename from ", "copy from ")):
+            found.setdefault("moved-old", git_name(line.split(" ", 2)[2]))
+        elif line.startswith("new file mode"):
+            gone.add("old")
+        elif line.startswith("deleted file mode"):
+            gone.add("new")
+    old_name, new_name = _git_line_names(lines[0])
+    new = None if "new" in gone else found.get("new") or found.get("moved-new") or new_name
+    old = None if "old" in gone else found.get("old") or found.get("moved-old") or old_name
+    return new or None, old or None
+
+
 def chunk_path(chunk: str) -> str | None:
-    """Return the ``b/`` path from a chunk's ``diff --git`` line, if any."""
-    match = _CHUNK_PATH_RE.search(chunk.split("\n", 1)[0])
-    return match.group(1) if match else None
+    """The path of the file *chunk* changes (:func:`file_paths`): its new
+    path, or for a deleted file its old one; ``None`` when it has none."""
+    new, old = file_paths(chunk)
+    return new or old
 
 
 def chunk_paths(chunk: str) -> tuple[str, ...]:
-    """Every path *chunk* names: its new path, then its old one when that differs."""
-    new = chunk_path(chunk)
-    paths = [new] if new else []
-    for line in chunk.split("\n@@", 1)[0].split("\n")[1:]:
-        match = _OLD_PATH_RE.match(line)
-        if match and match.group(1) not in paths:
-            paths.append(match.group(1))
-    return tuple(paths)
+    """Every path *chunk* names (:func:`file_paths`): its new path, then its
+    old one when that differs; ``()`` when it names none."""
+    new, old = file_paths(chunk)
+    return tuple(dict.fromkeys(path for path in (new, old) if path))
 
 
 def _hunk_lines(chunk: str) -> list[tuple[str, int]]:
@@ -358,13 +446,16 @@ def shard_header(plan: ShardPlan, index: int) -> str:
 
     Lists, in shard order, the files covered by the *other* shards (a file
     split across shards appears there too), capped at
-    :data:`_HEADER_FILE_CAP` names.
+    :data:`_HEADER_FILE_CAP` names.  A control character in a name (git
+    quotes and so allows one) is shown as U+FFFD, so the header stays one line.
     """
     others: list[str] = []
     for i, files in enumerate(plan.files):
         if i != index:
             others.extend(f for f in sorted(files) if f not in others)
-    shown = ", ".join(others[:_HEADER_FILE_CAP]) or "(none)"
+    shown = ", ".join(
+        _CONTROL_RE.sub("\ufffd", name) for name in others[:_HEADER_FILE_CAP]
+    ) or "(none)"
     if len(others) > _HEADER_FILE_CAP:
         shown += f", … (+{len(others) - _HEADER_FILE_CAP} more)"
     return (

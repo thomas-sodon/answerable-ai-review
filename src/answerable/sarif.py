@@ -26,9 +26,10 @@ from typing import Any
 from urllib.parse import quote
 
 from answerable.ledger import ExportMeta, FindingsLedger
-from answerable.noise import git_name, normalize_category, normalize_confidence
+from answerable.noise import normalize_category, normalize_confidence
 from answerable.sanitize import scrub_secrets
 from answerable.settings import CATEGORIES
+from answerable.shard import git_name
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 INFORMATION_URI = "https://github.com/thomas-sodon/answerable-ai-review"
@@ -71,7 +72,7 @@ def head_paths(diff: str) -> set[str]:
     and its first hunk: a line inside a hunk is the pull request's content,
     and an added line ``++ b/x`` shows as ``+++ b/x``.  A hunk line never
     starts with ``diff --git``.  Names are read as git writes them
-    (:func:`~answerable.noise.git_name`): C-quoted ones decoded, without the
+    (:func:`~answerable.shard.git_name`): C-quoted ones decoded, without the
     tab after a ``+++`` name with a space.  Only plain relative paths count.
     """
     paths: set[str] = set()

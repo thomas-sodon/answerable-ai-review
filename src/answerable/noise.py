@@ -32,9 +32,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from answerable.gitattributes import unquote_c
 from answerable.policy import gate_severity
 from answerable.settings import CATEGORIES, CONFIDENCES, PRE_EXISTING_POLICIES, SEVERITIES
+from answerable.shard import git_name
 
 if TYPE_CHECKING:
     from answerable.settings import Settings
@@ -275,23 +275,6 @@ def _file_blocks(diff: str) -> list[list[str]]:
             blocks.append([])
         blocks[-1].append(line)
     return blocks
-
-
-def git_name(text: str) -> str:
-    """A file name as git writes it in a diff header: C-quoted names
-    (``"b/caf\\303\\251.py"``) decoded, others as they are; ``""`` for a
-    quoted name that is not closed where *text* ends.
-
-    The tab git ends a ``---`` or ``+++`` line with, when the name it gives
-    holds a space, is not part of the name: git quotes a name with a tab.
-    """
-    text = text.removesuffix("\t")
-    if not text.startswith('"'):
-        return text
-    unquoted = unquote_c(text)
-    if unquoted is None or unquoted[1]:
-        return ""
-    return unquoted[0]
 
 
 def _git_line_path(line: str) -> str | None:
