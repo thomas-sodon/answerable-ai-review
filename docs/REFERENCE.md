@@ -742,10 +742,15 @@ different severity, folded into a broader comment, or already resolved.
   judges non-blocking** (not outdated, no issue link), while the finding
   itself fails the check, gets the same *defect persists* reply after the
   same re-check (see [De-duplication rules](#de-duplication-rules)).
-- **A bug that repeats a review summary or conversation comment** is still
-  posted: neither can be reopened or gates the merge, so dropping it would let
-  a verified, still-present bug pass the run. Nits and suggestions that repeat
-  one are dropped.
+- **A bug that repeats a review summary, a conversation comment, or an open
+  thread that is not one of the reviewer's own findings** is still posted:
+  none of them gates the merge, and its author can answer, edit or delete it,
+  so dropping the bug would let a verified, still-present bug pass the run.
+  The reviewer's own findings are threads whose root the reviewer wrote,
+  shaped like a finding (severity icon, bold title), and nobody else edited.
+  A thread an [issue link](#who-can-keep-a-finding-from-being-posted) tracks,
+  or one another finding of the run is reopening, still holds a bug back.
+  Nits and suggestions that repeat any of them are dropped.
 - A bug here, and when posting reopens a thread, is one by the severity the
   gate judges ([Gate policy](#gate-policy)): a finding the verifier revised
   down from a bug still counts as one.
@@ -1153,7 +1158,10 @@ Nor does it when either identity can't be read.
   whose reply names an issue.
 - **Dedupe.** Items by the pull request's author, or edited by someone else,
   are shown to the dedupe session as context only, and a finding is never a
-  duplicate of one (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
+  duplicate of one. A bug is dropped as a duplicate only of one of the
+  reviewer's own finding threads, or a thread an issue link tracks: a bug
+  that repeats anyone else's open thread, a review summary or a conversation
+  comment is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
 
 Every read that decides one of these, or what the reply-coverage gate counts,
 reads every page of reviews, review threads and their replies, and comments.
@@ -2044,7 +2052,8 @@ Before posting, the reviewer filters findings against the PR's current state:
   defect persists and unresolves the thread. A bug matching any resolved
   thread gets the same, and so does anyone's resolved thread that the
   [dedupe session](#dedupe-against-existing-feedback) matches a bug to. A
-  finding matching someone else's open thread is posted;
+  finding matching someone else's open thread is posted, and so is a bug the
+  dedupe session matches to one, unless an issue link tracks it;
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so. The thread then counts as

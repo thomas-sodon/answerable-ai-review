@@ -1272,7 +1272,10 @@ class ReviewResult:
     ``duplicates`` holds findings the dedupe session matched to feedback
     already on the PR, which are never posted either; ``persisting`` holds
     bugs it matched to a resolved thread, or to one of the reviewer's own
-    open, outdated threads, which posting reopens instead;
+    open, outdated threads, which posting reopens instead; ``reposted``
+    holds the bugs it matched to feedback that cannot gate the merge, which
+    stay in ``findings`` and are posted, and still keep the thread they
+    match open;
     ``fixed`` holds open threads the fix-check session found fixed, which
     posting resolves; ``unusable`` names the passes after the review whose
     answer was unusable twice, which fail the run once the findings are posted;
@@ -1293,6 +1296,7 @@ class ReviewResult:
     revised: list[RevisedFinding] = field(default_factory=list)
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[PersistingFinding] = field(default_factory=list)
+    reposted: list[DuplicateFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
@@ -2864,6 +2868,43 @@ class PRReviewer:
                 result[idx] = (existing, policy.clean(str(item.get("reason") or "").strip()))
         return result
 
+    @staticmethod
+    def _is_own_finding_thread(thread: ReviewThread | None, ctx: TrustContext) -> bool:
+        """Whether *thread* is one of the reviewer's own findings.
+
+        Its root is shaped like a finding (:data:`_AI_FINDING_RE`), the
+        reviewer wrote it and nobody else edited it, and the pull request's
+        author is someone else
+        (:meth:`~answerable.trust.TrustContext.reviewer_may_suppress`).
+        Anyone else's thread can stop gating whenever its author edits or
+        deletes it, so it never holds a verified bug back.
+        """
+        return (
+            thread is not None
+            and ctx.reviewer_may_suppress(thread.root_by)
+            and _AI_FINDING_RE.match(thread.body or "") is not None
+        )
+
+    def _holds_bug(
+        self, thread: ReviewThread | None, ctx: TrustContext, reopening: set[str],
+    ) -> bool:
+        """Whether a bug the dedupe session matched to *thread* may be dropped
+        as a duplicate of it.
+
+        Only when the thread still carries the defect: one of the reviewer's
+        own finding threads (:meth:`_is_own_finding_thread`), a thread an
+        issue link tracks (:meth:`_thread_has_issue_link`), or one another
+        finding of this run is reopening (in *reopening*).  Never a review
+        summary or conversation comment (*thread* ``None``).
+        """
+        if thread is None:
+            return False
+        return (
+            thread.thread_id in reopening
+            or self._is_own_finding_thread(thread, ctx)
+            or self._thread_has_issue_link(thread, ctx)
+        )
+
     async def _dedupe(self, pr_number: int, result: ReviewResult) -> None:
         """Drop findings that repeat feedback already on the PR.
 
@@ -2898,10 +2939,13 @@ class PRReviewer:
         match is a plain duplicate.
 
         A ``bug`` is dropped only when the item it repeats still carries the
-        defect: an open thread, an issue-linked one, or one being reopened.
-        A bug repeating a review summary or conversation comment — which can
-        neither be reopened nor gate the merge — stays in ``result.findings``
-        and is posted, so a verified, still-present bug always fails the run.
+        defect (:meth:`_holds_bug`): one of the reviewer's own finding
+        threads, an issue-linked thread, or one being reopened.  A bug
+        repeating a review summary, a conversation comment or anyone else's
+        open thread — none of which gates the merge — stays in
+        ``result.findings`` and is posted, so a verified, still-present bug
+        always fails the run; it is also recorded in ``result.reposted``, so
+        the thread it repeats is not resolved as fixed.
 
         Fails open: a failed fetch or query, an unusable answer, or a
         duplicate citing an unknown existing item keeps the finding.  An
@@ -2997,19 +3041,25 @@ class PRReviewer:
                     existing=labels[existing_id], reason=reason,
                 ))
                 continue
-            if thread is None and gate_severity(finding) == "bug":
-                # A review summary or conversation comment can't be reopened
-                # and nothing gates on it, so dropping a verified bug that
-                # repeats one would let a still-present defect pass the run.
+            if gate_severity(finding) == "bug" and not self._holds_bug(thread, ctx, reopening):
+                # Nothing gates on a review summary or conversation comment,
+                # nor on an open thread that is not one of the reviewer's own
+                # findings: its author can edit or delete it.  Dropping a
+                # verified bug that repeats one would let a still-present
+                # defect pass the run.
                 # Post it instead.  A bug the verifier revised down still
                 # blocks as one (gate_severity), so it is kept too.
                 logger.info(
-                    "Dedupe matched bug '%s' in %s:%d to %s, which cannot be "
-                    "reopened — posting it anyway: %s",
+                    "Dedupe matched bug '%s' in %s:%d to %s, which does not "
+                    "gate the merge — posting it anyway: %s",
                     finding.title, finding.file, finding.line,
                     labels[existing_id], reason or "(no reason given)",
                 )
                 kept.append(finding)
+                result.reposted.append(DuplicateFinding(
+                    finding=finding, existing=labels[existing_id], reason=reason,
+                    thread=thread,
+                ))
                 continue
             logger.info(
                 "Dedupe dropped %s '%s' in %s:%d — repeats %s: %s",
@@ -3202,7 +3252,7 @@ class PRReviewer:
             # A finding the noise settings hold back is still a defect found again.
             claimed = self._claimed_thread_ids(
                 [*result.findings, *(s.finding for s in result.suppressed)],
-                threads, result.duplicates, result.persisting,
+                threads, [*result.duplicates, *result.reposted], result.persisting,
             )
             ctx = self._trust_context(pr_number)
             candidates = [

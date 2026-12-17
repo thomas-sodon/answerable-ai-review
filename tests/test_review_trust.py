@@ -432,6 +432,63 @@ class TestDedupe:
         assert len(result.findings) == 1
         assert result.duplicates == []
 
+    async def _dedupe_against(
+        self, host: MagicMock, answer: QueryResult = REVIEW_ANSWER, **kw: Any,
+    ) -> tuple[PRReviewer, Any]:
+        dedupe = _answer({"duplicates": [{"id": 0, "existing": "T0", "reason": "already flagged"}]})
+        reviewer = _reviewer(host, dedupe_findings=True, **kw)
+        with patch("answerable.review.query", new_callable=AsyncMock, side_effect=[answer, dedupe]):
+            result = await reviewer.review(1)
+        return reviewer, result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("root", [
+        pytest.param(
+            comment_node("Note: x / 0 raises here.", by=OUTSIDER, databaseId=100, path="a.py", line=2),
+            id="outsiders-plain-thread",
+        ),
+        pytest.param(
+            comment_node("Note: x / 0 raises here.", by=MAINTAINER, databaseId=100, path="a.py", line=2),
+            id="maintainers-plain-thread",
+        ),
+        pytest.param(_root(by=OUTSIDER), id="outsiders-thread-shaped-like-a-finding"),
+        pytest.param(_root(edited_by=OUTSIDER), id="reviewer-thread-edited-by-outsider"),
+    ])
+    async def test_a_bug_repeating_a_thread_that_cannot_gate_is_posted(
+        self, root: dict[str, Any],
+    ) -> None:
+        """Only the reviewer's own finding threads gate the merge in a way
+        nobody else can undo; anyone else's can be answered, edited or
+        deleted by its author, so a verified bug that repeats one is posted."""
+        host = _host([_node(root)])
+        host.get_push_permission.side_effect = lambda login: login != OUTSIDER.login
+        settings = Settings().replace(answer_authors="write-access", resolvers="has-reply")
+        reviewer, result = await self._dedupe_against(host, settings=settings)
+        assert [f.title for f in result.findings] == ["Totally new title words"]
+        assert result.duplicates == []
+        posted = reviewer.post_review(
+            1, result.findings, result.summary, diff=result.diff, head_sha=SHA,
+            persisting=result.persisting,
+        )
+        assert [f.title for f in posted.posted] == ["Totally new title words"]
+
+    @pytest.mark.asyncio
+    async def test_a_bug_repeating_the_reviewers_own_open_thread_is_a_duplicate(self) -> None:
+        _, result = await self._dedupe_against(_host([_node(_root())]))
+        assert result.findings == []
+        assert [d.finding.title for d in result.duplicates] == ["Totally new title words"]
+
+    @pytest.mark.asyncio
+    async def test_a_nit_repeating_someone_elses_thread_is_still_a_duplicate(self) -> None:
+        nit = _answer({"summary": "s", "findings": [{
+            "file": "a.py", "line": 2, "severity": "nit", "title": "Totally new title words",
+            "description": "name it better", "fix_plan": "rename",
+        }]})
+        root = comment_node("Nit: rename this.", by=OUTSIDER, databaseId=100, path="a.py", line=2)
+        _, result = await self._dedupe_against(_host([_node(root)]), nit)
+        assert result.findings == []
+        assert len(result.duplicates) == 1
+
     @pytest.mark.asyncio
     async def test_only_pr_author_items_means_no_dedupe_session(self) -> None:
         host = _host()

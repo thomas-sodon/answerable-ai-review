@@ -99,10 +99,13 @@ REVIEWER_LOGIN = "github-actions"
 
 @pytest.mark.asyncio
 async def test_duplicate_of_human_thread_is_dropped() -> None:
+    suggestion = _result({"summary": "s", "findings": [
+        {**FINDINGS[0], "severity": "suggestion"}, FINDINGS[1],
+    ]})
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "T0", "reason": "alice already flagged the zero division"},
     ]})
-    result, mock_query = await _run(_host(threads=[HUMAN_THREAD]), _review(), dedupe)
+    result, mock_query = await _run(_host(threads=[HUMAN_THREAD]), suggestion, dedupe)
 
     assert mock_query.await_count == 2
     assert [f.title for f in result.findings] == ["Lock never acquired"]
@@ -112,6 +115,23 @@ async def test_duplicate_of_human_thread_is_dropped() -> None:
     assert dup.finding.title == "Division by zero"
     assert dup.existing == "T0 (review thread on app/a.py:2 by @alice (open))"
     assert dup.reason == "alice already flagged the zero division"
+
+
+@pytest.mark.asyncio
+async def test_a_bug_repeating_a_human_thread_is_posted_anyway() -> None:
+    """A person's open thread does not gate the merge, so a verified bug that
+    repeats it is posted rather than dropped."""
+    dedupe = _result({"duplicates": [
+        {"id": 0, "existing": "T0", "reason": "alice already flagged the zero division"},
+    ]})
+    result, _ = await _run(_host(threads=[HUMAN_THREAD]), _review(), dedupe)
+
+    assert [f.title for f in result.findings] == ["Division by zero", "Lock never acquired"]
+    assert result.duplicates == []
+    (reposted,) = result.reposted
+    assert reposted.finding.title == "Division by zero"
+    assert reposted.existing == "T0 (review thread on app/a.py:2 by @alice (open))"
+    assert reposted.reason == "alice already flagged the zero division"
 
 
 @pytest.mark.asyncio

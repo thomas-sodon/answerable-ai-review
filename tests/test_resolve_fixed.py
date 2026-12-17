@@ -407,6 +407,29 @@ async def test_thread_the_dedupe_matched_is_not_checked() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [True, False])
+async def test_thread_a_bug_posted_anyway_repeats_is_not_checked(duplicate: bool) -> None:
+    """A bug the dedupe session ties to someone else's thread the reviewer
+    reopened is posted, not dropped, and still keeps that thread open."""
+    reworded = {**BUG, "title": "Zero denominator in ratio"}
+    node = _node(body=HUMAN_ROOT, replies=(PERSISTS,))
+    node["comments"]["nodes"][0]["author"] = {"login": "alice"}
+    host = _host([node])
+    dedupe = _result({"duplicates": (
+        [{"id": 0, "existing": "T0", "reason": "same"}] if duplicate else []
+    )})
+    fix_check = _result({"verdicts": [_fixed()]})
+    result, mock_query = await _run(host, _review([reworded]), dedupe, fix_check, dedupe=True)
+
+    assert [f.title for f in result.findings] == ["Zero denominator in ratio"]
+    assert result.duplicates == []
+    # Without the match the thread is a candidate: the control asks about it.
+    assert mock_query.await_count == (2 if duplicate else 3)
+    if duplicate:
+        assert result.fixed == []
+
+
+@pytest.mark.asyncio
 async def test_disabled_runs_no_session() -> None:
     reviewer = PRReviewer(
         "owner/repo", code_host=_host([_node()]), verify_findings=False,

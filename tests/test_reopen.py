@@ -173,15 +173,34 @@ async def test_bug_repeating_resolved_human_thread_is_persisting() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("node", [
-    _node("PRRT_open", HUMAN, resolved=False),  # still open: just a repeat
     _node("PRRT_issue", HUMAN, replies=("Tracked in #12",)),  # issue tracks it
+    _node("PRRT_issue", HUMAN, resolved=False, replies=("See #12",)),  # a maintainer's link
 ])
-async def test_open_or_issue_linked_threads_are_plain_duplicates(node: dict[str, Any]) -> None:
+async def test_issue_linked_threads_are_plain_duplicates(node: dict[str, Any]) -> None:
     result = await _dedupe(
         [node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}],
     )
     assert result.persisting == []
     assert len(result.duplicates) == 1
+    assert result.findings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", [
+    _node("PRRT_open", HUMAN, resolved=False),
+    _node("PRRT_h", HUMAN, resolved=False, outdated=True),
+])
+async def test_a_bug_repeating_someone_elses_open_thread_is_posted(node: dict[str, Any]) -> None:
+    """Someone else's open thread never gates the merge, and its author can
+    edit or delete it: the verified bug is posted, not dropped."""
+    result = await _dedupe(
+        [node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}],
+    )
+    assert result.persisting == []
+    assert result.duplicates == []
+    assert [f.title for f in result.findings] == ["Division by zero"]
+    (reposted,) = result.reposted
+    assert reposted.thread is not None and reposted.thread.thread_id == node["id"]
 
 
 @pytest.mark.asyncio
@@ -224,7 +243,6 @@ async def test_bug_repeating_the_reviewers_own_outdated_thread_is_persisting() -
 @pytest.mark.asyncio
 @pytest.mark.parametrize("node", [
     _node("PRRT_own", OWN, resolved=False, author="github-actions"),  # open and current: it gates
-    _node("PRRT_h", HUMAN, resolved=False, outdated=True),  # someone else's thread
     _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
           replies=("Tracked in #12",)),  # an issue tracks it
     _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
