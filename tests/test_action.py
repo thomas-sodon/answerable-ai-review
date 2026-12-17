@@ -85,7 +85,7 @@ class TestDeclarations:
         "skip-drafts", "skip-authors", "skip-labels", "require-labels", "base-branches",
         "review-instructions", "instructions-file", "learnings-file", "exclusions",
         "agent-guidelines", "linked-issues", "language", "linters", "context-paths",
-        "context-paths-on-forks",
+        "context-paths-on-forks", "full-review", "review-check-name", "replies-check-name",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -190,6 +190,57 @@ class TestMapping:
         code, _, out = _run(tmp_path, pr="")
         assert code == 1
         assert "pr-number is empty" in out
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestCommandsAndMergeQueue:
+    def test_pr_number_defaults_to_the_pull_request_or_the_commented_issue(self) -> None:
+        assert (
+            "default: ${{ github.event.pull_request.number || github.event.issue.number }}"
+            in _input_block("pr-number")
+        )
+
+    def test_command_mode_needs_no_pr_and_no_credential(self, tmp_path: Path) -> None:
+        code, args, _ = _run(tmp_path, env={"ANTHROPIC_API_KEY": ""}, mode="command", pr="")
+        assert code == 0
+        assert args[:2] == ["--repo", "o/r"]
+        assert "--pr" not in args
+        assert args[2:4] == ["--mode", "command"]
+        assert "--missing-anthropic-credential" not in args
+        assert args[-1] == f"{tmp_path}/answerable-run-command.json"
+
+    def test_command_mode_passes_a_given_pr(self, tmp_path: Path) -> None:
+        code, args, _ = _run(tmp_path, mode="command")
+        assert code == 0
+        assert _flags(args)[:2] == ["--mode", "command"]
+
+    def test_merge_group_needs_no_pr_and_no_credential(self, tmp_path: Path) -> None:
+        env = {"ANTHROPIC_API_KEY": "", "GITHUB_EVENT_NAME": "merge_group"}
+        code, args, _ = _run(tmp_path, env=env, pr="")
+        assert code == 0
+        assert "--pr" not in args
+        assert "--missing-anthropic-credential" not in args
+        assert args[2:4] == ["--mode", "review"]
+
+    def test_an_empty_pr_still_fails_on_other_events(self, tmp_path: Path) -> None:
+        code, _, out = _run(tmp_path, env={"GITHUB_EVENT_NAME": "pull_request"}, pr="")
+        assert code == 1
+        assert "pr-number is empty" in out
+
+    def test_carry_forward_and_check_name_inputs(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, full_review="true", review_check_name="-ai review",
+            replies_check_name="gate",
+        )
+        assert code == 0
+        flags = _flags(args)
+        assert "--full-review" in flags
+        assert "--review-check-name=-ai review" in flags
+        assert "--replies-check-name=gate" in flags
+        code, args, _ = _run(tmp_path, full_review="false")
+        assert "--no-full-review" in _flags(args)
+        code, _, out = _run(tmp_path, full_review="yes")
+        assert code == 1 and "full-review must be true, false or empty" in out
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")

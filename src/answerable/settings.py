@@ -239,6 +239,13 @@ def validate_linters(value: str) -> str | None:
     return None
 
 
+def validate_check_name(value: str) -> str | None:
+    """Return why *value* is not the name of a check (one line, 1 to 255 characters)."""
+    if not value or len(value) > 255 or _has_control(value):
+        return "not a check name of 1 to 255 characters on one line"
+    return None
+
+
 def validate_base_url(value: str) -> str | None:
     """Return why *value* is not empty or an http(s) URL without credentials."""
     if not value:
@@ -570,6 +577,24 @@ SPECS: tuple[SettingSpec, ...] = (
             "What the replies check does when the reviewer's reviews or comments were "
             "edited by someone else or its findings deleted: 'warn' (once) or 'fail'"
         ),
+    ),
+    # -- Carry-forward and comment commands (answerable.carry, answerable.commands)
+    SettingSpec(
+        "full_review", "bool", False, input="full-review",
+        help=(
+            "Always review the diff afresh: never carry the verdict of the last "
+            "complete review of the same diff forward"
+        ),
+    ),
+    SettingSpec(
+        "review_check_name", "str", "review", input="review-check-name",
+        validate=validate_check_name, metavar="NAME",
+        help="Name of the review check that the /answerable review comment command re-runs",
+    ),
+    SettingSpec(
+        "replies_check_name", "str", "replies", input="replies-check-name",
+        validate=validate_check_name, metavar="NAME",
+        help="Name of the replies check that the /answerable recheck comment command re-runs",
     ),
     # -- Gate policy (answerable.policy) ----------------------------------------
     SettingSpec(

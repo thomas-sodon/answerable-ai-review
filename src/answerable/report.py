@@ -204,6 +204,13 @@ class RunReport:
     # Context directories given to the sessions, and linked issues read.
     context_dirs: int = 0
     linked_issues: int | None = None
+    # The event that started the run (GITHUB_EVENT_NAME, when it looks like one).
+    event: str | None = None
+    # The review whose verdict was carried forward (answerable.carry).
+    carried_forward_from: int | None = None
+    # A comment command and how it ended (answerable.commands.RESULTS).
+    command: str | None = None
+    command_result: str | None = None
     notes: list[str] = field(default_factory=list)  # Markdown lines, already safe
     _annotated: set[str] = field(default_factory=set)
 
@@ -295,6 +302,10 @@ class RunReport:
             "capped": self.capped,
             "context_dirs": self.context_dirs,
             "linked_issues": self.linked_issues,
+            "event": self.event,
+            "carried_forward_from": self.carried_forward_from,
+            "command": self.command,
+            "command_result": self.command_result,
             "sdk_version": versions.get("sdk"),
             "claude_code_version": versions.get("claude_code"),
         }
@@ -386,6 +397,16 @@ class RunReport:
             ]
         if result is Result.SKIPPED and self.skipped_reason:
             lines += ["", f"The review was skipped: {md_code(self.skipped_reason, 40)}."]
+        if result is Result.CARRIED_FORWARD and self.carried_forward_from is not None:
+            lines += [
+                "", f"Review {self.carried_forward_from} reviewed this diff in full; its "
+                "verdict was carried forward and no Claude session ran.",
+            ]
+        if self.command is not None:
+            lines += [
+                "", f"Command {md_code('/answerable ' + self.command, 40)}: "
+                f"{md_code(self.command_result or 'unknown', 20)}.",
+            ]
         rows: list[tuple[str, str]] = []
         for label, value, unit in (
             ("Findings after verification and dedupe", self.findings, ""),

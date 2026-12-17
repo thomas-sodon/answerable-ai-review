@@ -46,6 +46,7 @@ _NOT_IN_CONFIG_HASH = frozenset({
     "gh_timeout", "job_summary", "marker_key", "tamper_check", "config_source", "config_path",
     "github_host", "anthropic_base_url", "allow_credentials_in_checkout",
     "require_comment_replies", "max_turns", "max_cost_usd", "session_timeout_minutes",
+    "full_review", "review_check_name", "replies_check_name",
 })
 
 

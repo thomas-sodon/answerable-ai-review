@@ -78,11 +78,13 @@ _ALL_COMMENT_TERMINAL_MARKERS: tuple[str, ...] = (
 #
 #   <!-- answerable:finding v=1 sev=<s> cat=<c> pre=<0|1> [was=<s>] -->
 #   <!-- answerable:review v=1 sha=<head> patch=<diff hash> mb=<merge base or ->
-#        cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [pre=<handles>]
-#        [mac=<hex>] -->
+#        cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [end=1]
+#        [pre=<handles>] [mac=<hex>] -->
 #
 # (the review marker is one line).  ``was`` is the severity the review first
-# reported, written only when verification changed it; ``pre`` lists the
+# reported, written only when verification changed it; ``end=1`` marks the
+# last body a run posted (a review with continuations has it only on the last
+# continuation), so a run that stopped part-way leaves none; ``pre`` lists the
 # ``of-<hash>`` handles of the body's overflow lines whose findings are all
 # pre-existing, comma-separated, written only when there are any.  Markers record facts, never a decision:
 # a reader works out what blocks from its own settings.  Only the last marker
@@ -200,11 +202,13 @@ class ReviewStamp:
 
     def line(
         self, *, inline: int, overflow: int, body_above: str, pre: Iterable[str] = (),
+        end: bool = False,
     ) -> str:
         """The marker line for a body holding *inline* comments and *overflow* lines.
 
         *pre* are the handles of the body's overflow lines whose findings
-        are all pre-existing (:func:`pre_handles_value`).
+        are all pre-existing (:func:`pre_handles_value`).  *end* says the
+        body is the last one of its run (``end=1``).
         """
         def fact(value: str) -> str:
             return value if _FACT_RE.fullmatch(value or "") else UNKNOWN_VALUE
@@ -218,6 +222,8 @@ class ReviewStamp:
             ("inline", str(max(0, min(inline, _MAX_COUNT)))),
             ("overflow", str(max(0, min(overflow, _MAX_COUNT)))),
         ]
+        if end:
+            fields.append(("end", "1"))
         handles = pre_handles_value(pre)
         if handles:
             fields.append(("pre", handles))
@@ -351,5 +357,5 @@ MAX_REVIEW_MARKER_BYTES = len(ReviewStamp(
     sha="f" * 64, patch="f" * 64, merge_base="f" * 64, cfg="f" * 64, complete=True, key="k",
 ).line(
     inline=_MAX_COUNT, overflow=_MAX_COUNT, body_above="",
-    pre=[f"of-{n:08x}" for n in range(MAX_PRE_HANDLES)],
+    pre=[f"of-{n:08x}" for n in range(MAX_PRE_HANDLES)], end=True,
 ))

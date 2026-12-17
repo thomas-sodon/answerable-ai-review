@@ -197,6 +197,39 @@ class IssueText:
     body: str
 
 
+@dataclass(frozen=True)
+class CheckRun:
+    """One check run on a commit: its ID (for GitHub Actions, the job's ID),
+    ``status`` (``queued``, ``in_progress``, ``completed`` ...), ``conclusion``
+    (``""`` until it completes) and the slug of the app that created it."""
+
+    id: int
+    status: str
+    conclusion: str
+    app: str
+
+
+@dataclass(frozen=True)
+class JobInfo:
+    """A GitHub Actions job: the workflow run it belongs to, and its status."""
+
+    run_id: int
+    status: str
+
+
+@dataclass(frozen=True)
+class PRHead:
+    """A pull request's head commit, and whether it comes from another
+    repository (a fork)."""
+
+    sha: str
+    cross_repository: bool
+
+
+# The reactions Answerable adds to a comment command.
+REACTIONS = frozenset({"eyes", "+1", "confused"})
+
+
 # Most issues a pull request closes that are read (GitHub's own list).
 MAX_CLOSING_ISSUES = 25
 
@@ -263,6 +296,21 @@ _USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
 
 def _int_or_zero(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _positive(value: object) -> int:
+    """*value* when it is a positive integer, for a REST path; else :class:`GitHubError`."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise GitHubError("Not a positive ID")
+    return value
+
+
+def _branch_name_ok(name: object) -> bool:
+    """Whether *name* can be a branch name: text without control characters, up to 255."""
+    return (
+        isinstance(name, str) and 0 < len(name) <= 255
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    )
 
 
 def _rest_actor(user: object) -> Actor | None:
@@ -368,6 +416,8 @@ class CodeHost(Protocol):
     def get_issue(self, number: int) -> IssueText: ...
 
     def get_open_prs_for_commit(self, sha: str) -> list[int]: ...
+
+    def get_merge_base(self, base_branch: str, head_sha: str) -> str: ...
 
 
 # Largest file get_file_text returns by default.
@@ -684,6 +734,11 @@ class GitHubClient:
             ord(ch) < 32 or ord(ch) == 127 for ch in branch
         ):
             raise GitHubError(f"Could not read the default branch of {repo}")
+        return BranchHead(name=branch, sha=self._branch_sha(repo, branch))
+
+    def _branch_sha(self, repo: str, branch: str) -> str:
+        """The commit *branch* points at, resolved as ``heads/<name>``, never
+        as a bare name that a tag could shadow."""
         result = self._run([
             "gh", "api",
             "-H", "Accept: application/vnd.github.sha",
@@ -691,8 +746,131 @@ class GitHubClient:
         ])
         sha = result.stdout.strip()
         if not _COMMIT_SHA_RE.fullmatch(sha):
-            raise GitHubError(f"Could not read the head commit of {repo}'s default branch")
-        return BranchHead(name=branch, sha=sha)
+            raise GitHubError(f"Could not read the head commit of the branch {branch}")
+        return sha
+
+    def get_merge_base(self, base_branch: str, head_sha: str) -> str:
+        """The merge base of *base_branch*'s head commit and *head_sha*.
+
+        From ``compare/{base}...{head}`` with both sides as commit IDs.
+        Raises :class:`GitHubError` on a failed or malformed read.
+        """
+        repo = self._require_repo()
+        if not _COMMIT_SHA_RE.fullmatch(head_sha or ""):
+            raise GitHubError("Not a commit ID")
+        if not _branch_name_ok(base_branch):
+            raise GitHubError("Not a branch name")
+        base = self._branch_sha(repo, base_branch)
+        result = self._run([
+            "gh", "api", f"repos/{repo}/compare/{base}...{head_sha}?per_page=1",
+            "--jq", ".merge_base_commit.sha",
+        ])
+        sha = result.stdout.strip()
+        if not _COMMIT_SHA_RE.fullmatch(sha):
+            raise GitHubError("Could not read the merge base")
+        return sha
+
+    # -- Comment commands (answerable.commands) -----------------------------
+
+    def get_pr_head(self, pr_number: int) -> PRHead:
+        """*pr_number*'s head commit and whether it is from a fork.
+
+        Unlike :meth:`get_pr_meta`, an answer without both raises
+        :class:`GitHubError` rather than reading as "not a fork".
+        """
+        data = self._view_pr(_positive(pr_number), "headRefOid,isCrossRepository")
+        sha = data.get("headRefOid")
+        cross = data.get("isCrossRepository")
+        if not isinstance(sha, str) or not _COMMIT_SHA_RE.fullmatch(sha) or not isinstance(cross, bool):
+            raise GitHubError(f"Could not read the head commit of PR #{pr_number}")
+        return PRHead(sha=sha, cross_repository=cross)
+
+    def list_check_runs(self, sha: str, name: str) -> list[CheckRun]:
+        """Every check run named *name* on commit *sha*, from any app.
+
+        At most one page of 100 is read; more raises :class:`GitHubError`,
+        as does a failed or malformed read.
+        """
+        repo = self._require_repo()
+        if not _COMMIT_SHA_RE.fullmatch(sha or ""):
+            raise GitHubError("Not a commit ID")
+        data = self._api_json(
+            f"repos/{repo}/commits/{sha}/check-runs?check_name={quote(name, safe='')}"
+            f"&filter=all&per_page={_REST_PAGE}",
+        )
+        runs = data.get("check_runs") if isinstance(data, dict) else None
+        total = data.get("total_count") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            raise GitHubError("Could not read the commit's check runs: no list")
+        if isinstance(total, int) and total > len(runs):
+            raise GitHubError(f"{total} check runs named {name}, more than are read")
+        found: list[CheckRun] = []
+        for item in runs:
+            ident = item.get("id") if isinstance(item, dict) else None
+            status = item.get("status") if isinstance(item, dict) else None
+            if not isinstance(ident, int) or isinstance(ident, bool) or not isinstance(status, str):
+                raise GitHubError("Could not read the commit's check runs: bad entry")
+            conclusion = item.get("conclusion")
+            app = item.get("app")
+            slug = app.get("slug") if isinstance(app, dict) else None
+            found.append(CheckRun(
+                id=ident, status=status,
+                conclusion=conclusion if isinstance(conclusion, str) else "",
+                app=slug if isinstance(slug, str) else "",
+            ))
+        return found
+
+    def get_job(self, job_id: int) -> JobInfo:
+        """The workflow run and status of GitHub Actions job *job_id*."""
+        repo = self._require_repo()
+        data = self._api_json(f"repos/{repo}/actions/jobs/{_positive(job_id)}")
+        run_id = data.get("run_id") if isinstance(data, dict) else None
+        status = data.get("status") if isinstance(data, dict) else None
+        if not isinstance(run_id, int) or isinstance(run_id, bool) or not isinstance(status, str):
+            raise GitHubError(f"Could not read job {job_id}")
+        return JobInfo(run_id=run_id, status=status)
+
+    def get_run_status(self, run_id: int) -> str:
+        """The status of workflow run *run_id* (``completed`` once every job is done)."""
+        repo = self._require_repo()
+        data = self._api_json(f"repos/{repo}/actions/runs/{_positive(run_id)}")
+        status = data.get("status") if isinstance(data, dict) else None
+        if not isinstance(status, str):
+            raise GitHubError(f"Could not read workflow run {run_id}")
+        return status
+
+    def rerun_job(self, job_id: int) -> None:
+        """Re-run GitHub Actions job *job_id* (and the jobs that need it)."""
+        repo = self._require_repo()
+        self._run([
+            "gh", "api", "--method", "POST",
+            f"repos/{repo}/actions/jobs/{_positive(job_id)}/rerun", "--silent",
+        ])
+
+    def add_reaction(self, comment_id: int, content: str) -> None:
+        """React with *content* (one of :data:`REACTIONS`) to conversation comment *comment_id*."""
+        repo = self._require_repo()
+        if content not in REACTIONS:
+            raise GitHubError("Not a reaction Answerable adds")
+        self._run([
+            "gh", "api", "--method", "POST",
+            f"repos/{repo}/issues/comments/{_positive(comment_id)}/reactions",
+            "-f", f"content={content}", "--silent",
+        ])
+
+    def create_issue_comment(self, number: int, body: str) -> None:
+        """Post *body* as a conversation comment on issue or pull request *number*.
+
+        Unlike :meth:`comment_on_issue`, a failure raises :class:`GitHubError`.
+        """
+        repo = self._require_repo()
+        self._run(
+            [
+                "gh", "api", "--method", "POST",
+                f"repos/{repo}/issues/{_positive(number)}/comments", "--input", "-", "--silent",
+            ],
+            input_data=json.dumps({"body": body}),
+        )
 
     def get_file_text(
         self, path: str, sha: str, *, max_bytes: int = DEFAULT_MAX_FILE_BYTES,

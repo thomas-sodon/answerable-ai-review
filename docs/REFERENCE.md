@@ -9,6 +9,9 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Providers and gateways](#providers-and-gateways)
 - [GitHub Enterprise Server](#github-enterprise-server)
 - [CLI usage](#cli-usage)
+- [Local review](#local-review)
+- [Comment commands](#comment-commands)
+- [Merge queue](#merge-queue)
 - [Team instructions and context](#team-instructions-and-context)
 - [Findings and noise](#findings-and-noise)
 - [Output safety](#output-safety)
@@ -255,13 +258,22 @@ answerable --repo owner/repo --pr 42 --config-source default-branch  # read answ
 answerable --repo owner/repo --pr 42 --exclude-paths "docs/**"   # leave docs out of the review
 answerable --repo owner/repo --pr 42 --skip-drafts               # don't review draft pull requests
 answerable --repo owner/repo --pr 42 --profile quiet             # post fewer, surer findings
+answerable --local                                       # review this branch's commits, post nothing
+answerable --local --uncommitted --json                  # review the working tree, print JSON
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--repo` | (required) | GitHub repository, `owner/repo` |
-| `--pr` | (required) | Pull request number |
-| `--mode` | `review` | `review` reviews the diff and posts findings. `replies` skips the review and audits reply coverage. When `--mode` is given, `require_comment_replies` from the settings file and the environment is ignored |
+| `--pr` | (required) | Pull request number. Not needed with `--mode command`, which reads it from the event, or on a `merge_group` event, which reads it from the merge queue branch (given, it must agree) |
+| `--mode` | `review` | `review` reviews the diff and posts findings. `replies` skips the review and audits reply coverage. `command` runs a [comment command](#comment-commands). When `--mode` is given, `require_comment_replies` from the settings file and the environment is ignored. On a `merge_group` event every mode runs the replies audit ([Merge queue](#merge-queue)) |
+| `--local` | off | Review the diff of the local git repository instead of a pull request; nothing is read from or posted to GitHub. See [Local review](#local-review). Takes no `--repo`, `--pr`, `--mode` or `--dry-run` |
+| `--base REF` | `origin/HEAD`, `origin/main`, `origin/master`, `main` or `master` | With `--local`: review the changes since the merge base of `REF` and `HEAD` |
+| `--uncommitted` | off | With `--local`: review the working tree, untracked files included, against `HEAD` (with `--base`, against the merge base) |
+| `--json` | off | With `--local`: print the result as JSON on stdout |
+| `--full-review`, `--no-full-review` | off | Always review afresh: never [carry a verdict forward](#carrying-a-verdict-forward) |
+| `--review-check-name NAME` | `review` | The check `/answerable review` re-runs. See [Comment commands](#comment-commands) |
+| `--replies-check-name NAME` | `replies` | The check `/answerable recheck` re-runs |
 | `--dry-run` | off | Print the summary and findings to stdout instead of posting |
 | `--max-diff-chars N` | `80000` | Diff characters sent to the model before truncation |
 | `--max-files N` | `50` | Files included from the diff |
@@ -329,6 +341,147 @@ A flag wins over the environment and the settings file, which win over the defau
 [Configuration](#configuration).
 
 In `replies` mode `--dry-run` has no effect and no diff review is run.
+
+## Local review
+
+`answerable --local` reviews the git repository the command runs in (from its
+top), before there is a pull request. Only the review and
+[verification](#adversarial-verification) sessions run: there is no dedupe, no
+fix check, no posting, and nothing is read from or written to GitHub. It needs
+a Claude credential like any review.
+
+| Command | Reviews |
+|---|---|
+| `answerable --local` | The commits since the merge base of the first of `origin/HEAD`, `origin/main`, `origin/master`, `main` and `master` that exists, and `HEAD` |
+| `answerable --local --base REF` | The commits since the merge base of `REF` and `HEAD` |
+| `answerable --local --uncommitted` | The working tree and index against `HEAD`, with untracked files that are not ignored (at most 1,000, each at most 1 MB) |
+| `answerable --local --base REF --uncommitted` | The working tree against the merge base of `REF` and `HEAD` |
+
+Settings come from the flags, the `ANSWERABLE_*` environment and the local
+settings file (`ANSWERABLE_CONFIG`, else `answerable.toml` at the top of the
+repository); a setting a file may not set stays out of a file here too, and
+`--config-source default-branch` is ignored. `dedupe_findings`,
+`resolve_fixed_threads` and `linked_issues` are off. The instructions,
+learnings and agent guideline files, and the root `.gitattributes`, are read
+from the commit `HEAD` points at, with the default file names. Credentials
+readable in the repository stop the run as in the action
+([Claude sessions](#claude-sessions)), and `context_paths` are checked the same
+way (there is no fork to refuse them for). `git` runs with no external diff
+driver, text conversion, pager or file system monitor.
+
+The output is the summary and the findings, after the noise settings and
+`max_findings`, each marked when it blocks; with `--json` it is one object:
+
+```json
+{"version": 1, "base": "origin/main", "merge_base": "<sha>", "head": "<sha>",
+ "uncommitted": false, "summary": "...", "findings": [{"file": "app.py", "line": 12,
+ "severity": "bug", "category": "logic", "confidence": "high", "pre_existing": false,
+ "blocking": true, "title": "...", "description": "...", "fix_plan": "...",
+ "suggested_code": ""}], "not_shown": 0, "refuted": 1, "complete": true,
+ "result": "failed-findings", "exit_code": 1}
+```
+
+The exit code follows [`fail_on`](#gate-policy), `fail_on_new_findings`,
+`observe` and `fail_on_incomplete` as a review's would, with the findings shown
+counting as posted: 1 when one blocks. `--run-record` works; the record's
+`mode` is `local`.
+
+## Comment commands
+
+A person with push access can write one of these as the first line of a
+conversation comment on a pull request:
+
+| Command | What it does |
+|---|---|
+| `/answerable review` | Re-runs the pull request's latest review check (`review_check_name`, default `review`). The re-run reviews the diff afresh: a re-run never [carries a verdict forward](#carrying-a-verdict-forward) |
+| `/answerable recheck` | Re-runs its latest replies check (`replies_check_name`, default `replies`), so the gate reads the answers as they are now, such as after a thread was resolved, which raises no event |
+| `/answerable help` | Posts one comment listing the commands. `/answerable` alone, or with a word it does not know, does the same |
+
+They run in a workflow on `issue_comment` with `mode: command`. No Claude
+session starts, so no Claude credential and no checkout are needed:
+
+```yaml
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  answerable-command:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/answerable')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write        # re-run the check's job
+      checks: read
+      contents: read
+      pull-requests: write  # reactions and the help comment
+    # The wait for a running check is bounded at 40 minutes, inside this limit.
+    timeout-minutes: 45
+    steps:
+      - uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          mode: command
+```
+
+What happens, in order:
+
+1. The comment is read from the event payload (`GITHUB_EVENT_PATH`). An edit, a
+   comment on an issue, or a comment whose first line is not a command, does
+   nothing (exit 0).
+2. Before anything is written, the commenter must be a person (not a bot), not
+   the account the token belongs to, and have push access
+   (`collaborators/{login}/permission`). Otherwise the comment gets a
+   `confused` reaction and nothing else, and the run passes. If that cannot be
+   read, the run fails (exit 1) with a `confused` reaction.
+3. The comment gets an `eyes` reaction.
+4. A pull request from a fork is refused (exit 0, a notice, `confused`):
+   re-running its jobs would run the fork's code on a maintainer's comment.
+5. `help` posts its comment. `review` and `recheck` take the newest check of
+   that name from GitHub Actions on the pull request's head commit, and wait
+   until it and its whole workflow run have finished (a job can only be re-run
+   then), looking every 15 seconds for at most 40 minutes (then exit 1). A
+   skipped check is not re-run. If the pull request's head moved during the
+   wait, nothing is re-run: the new head has its own checks. Otherwise the
+   check's job is re-run through the jobs API (`actions/jobs/{id}/rerun`).
+   With no such check, nothing is re-run.
+6. The comment gets `+1` when the help was posted or the job re-run, and
+   `confused` otherwise. A reaction that fails is only a warning.
+
+The run record's `command` and `command_result` say what was asked and how it
+ended: `ignored`, `unauthorized`, `fork`, `help-posted`, `rerun`, `no-check`,
+`skipped`, `head-moved`, `timeout` or `error`.
+
+## Merge queue
+
+On a `merge_group` event the action, in any mode, runs the
+replies audit (`mode: replies`, [Gate policy](#gate-policy)) for the pull request the merge queue
+branch names: no Claude session, no Claude credential and no `pr-number` are
+needed. The pull request is read from the payload's `merge_group.head_ref` and
+from `GITHUB_REF`, each of which must match
+`^(?:refs/heads/)?gh-readonly-queue/.+/pr-(\d+)-[0-9a-f]{40}$` and name the
+same pull request (and agree with `pr-number`, when one is given); otherwise
+the run fails (exit 1). `observe` applies as in `replies` mode, and `on-error:
+warn` never does.
+
+```yaml
+on:
+  merge_group:
+  pull_request:
+
+jobs:
+  replies:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: thomas-sodon/answerable-ai-review@v0
+        with:
+          mode: replies
+```
+
+The job's name must be the required check's name, so the merge queue waits for
+it. The audit reads the pull request as it is when the queue runs, so answers
+given while the pull request waits in the queue count.
 
 ## Team instructions and context
 
@@ -933,17 +1086,18 @@ higher of `sev` and `was`.
 Each review body has one just above its footer:
 
 ```text
-<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> inline=<n> overflow=<m> pre=<handles> mac=<hex> -->
+<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> inline=<n> overflow=<m> end=1 pre=<handles> mac=<hex> -->
 ```
 
 | Key | Meaning |
 |---|---|
 | `sha` | The head commit reviewed |
 | `patch` | SHA-256 of the pull request's diff with its `index` lines removed |
-| `mb` | The merge base; `-` for now |
+| `mb` | The merge base of the base branch's head and the reviewed commit, read through the API; `-` when it could not be read |
 | `cfg` | SHA-256 of the settings that shape a review |
 | `complete` | `1` when the review covered the whole diff and every pass finished |
 | `inline`, `overflow` | The inline comments and *Additional findings* lines the review was posted with. A continuation review has `inline=0` |
+| `end` | `1` on the last body a run posted: the review itself, or its last continuation. A run that stopped part-way leaves none, so its verdict is never [carried forward](#carrying-a-verdict-forward) |
 | `pre` | The `of-<hash>` handles, comma-separated, of the review's *Additional findings* lines whose findings are all pre-existing; at most 42 (past that, the gate takes them as new), and written only when there is one |
 | `mac` | Only with `marker-key`: HMAC-SHA256 with that key over the repository, pull request, the other keys and the body above the line |
 
@@ -957,6 +1111,35 @@ never contain `<!--`.
 To sign them, store a random value of at least 16 characters as a repository
 secret and pass it as `marker-key: ${{ secrets.ANSWERABLE_MARKER_KEY }}` in
 both the review and the replies jobs.
+
+### Carrying a verdict forward
+
+A review run whose diff Answerable already reviewed in full starts no Claude
+session and posts nothing: the findings that review posted are still on the
+pull request, and the replies check still needs an answer to each. The run
+passes with result `carried-forward`, and the run record's
+`carried_forward_from` names the review. This happens only when all of these
+hold, and otherwise the diff is reviewed as usual:
+
+- The run is a review (never a dry run) on a `pull_request` or
+  `pull_request_target` event, at its first attempt (`GITHUB_RUN_ATTEMPT` is
+  `1`: a re-run, such as [`/answerable review`](#comment-commands) makes,
+  always reviews afresh), `full-review` is off, and `marker-key` is set.
+- The reviewer identity is known, and nothing was done to its reviews and
+  comments ([Tampering](#tampering)), which could be checked.
+- The latest review the reviewer posted with a review marker is trusted:
+  written by the reviewer, edited by nobody else, its `mac` right for the key.
+- Its marker has `end=1` and `complete=1`, the same `cfg` as this run, the same
+  `patch` as the pull request's whole diff now, and, when its `mb` is not `-`,
+  the same merge base as now.
+- No review thread the reviewer took part in (or whose author is unknown) was
+  resolved, unless its last reply is the reviewer's own *resolved
+  automatically* reply and GitHub names the reviewer, or nobody, as who
+  resolved it.
+
+A run that posts no finding leaves no review, so no marker: after a clean
+review the next run on the same diff reviews it again. Any read that fails
+means a full review.
 
 ### Tampering
 
@@ -1058,11 +1241,17 @@ check too (`failed-error`). This is always on.
 | Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open (or was resolved with an issue link). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on its resolved thread, which was unresolved, or on the reviewer's own outdated thread; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when the pull request's head moved after it was read ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
 | `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
 | `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding. With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
+| `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
+| `--mode command` | The command ran, was refused (not a person with push access, the reviewer itself, a fork), or had nothing to do (not a command, no such check, a skipped check, the head moved) | The event is not `issue_comment` or its payload cannot be read; a GitHub read or write failed; or the check's workflow run did not finish within 40 minutes ([Comment commands](#comment-commands)) |
+| `--local` | Nothing blocking was found, by the same gate policy as a review | At least one blocking finding; **or** the diff cannot be read (not a git repository, an unknown `--base`); **or** the review failed, as above ([Local review](#local-review)) |
 
 In every mode, a settings file that can't be read from the default branch also exits `1` (see
 [Configuration](#configuration)).
 
-In review mode and dry runs, these also exit `1` before any session starts: model or provider settings that cannot
+A review whose verdict was [carried forward](#carrying-a-verdict-forward)
+exits `0` (result `carried-forward`).
+
+In review mode, dry runs and `--local`, these also exit `1` before any session starts: model or provider settings that cannot
 work, or a provider variable that is missing (see [Providers and gateways](#providers-and-gateways)), no Anthropic
 credential given to the action, and credentials readable in the working directory (see
 [Claude sessions](#claude-sessions)). A [skip rule](#skipping-a-review) that holds is checked first and exits `0`. So does a review session, or a part of a
@@ -1184,10 +1373,10 @@ review:
 |---|---|
 | `time` | Start, UTC |
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
-| `mode` | `review`, `dry-run` or `replies` |
+| `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings, blocking or not, in `replies` mode; `null` if the run failed first |
@@ -1217,6 +1406,9 @@ review:
 | `capped` | New findings left out past `max_findings` |
 | `context_dirs` | Context directories given to the sessions |
 | `linked_issues` | Linked issues the sessions saw; `null` if no review ran |
+| `event` | `GITHUB_EVENT_NAME`, such as `pull_request` or `merge_group`; `null` outside GitHub Actions and with `--local` |
+| `carried_forward_from` | The database ID of the review whose verdict was [carried forward](#carrying-a-verdict-forward); `null` when none was |
+| `command`, `command_result` | The [comment command](#comment-commands) (`review`, `recheck` or `help`) and how it ended; `null` outside `--mode command` |
 | `sdk_version`, `claude_code_version` | Versions of the Claude Agent SDK and of the Claude Code CLI it bundles |
 
 It holds no code, prompts, finding text, error messages or credentials. If it
@@ -1313,6 +1505,9 @@ Each setting takes its value from the first of these that has one:
 | `github_host` | host | empty (`GH_HOST`, else `github.com`) | `--github-host` | `github-host` |
 | `marker_key` | secret text, 16 characters or more | empty (markers unsigned) | `--marker-key` | `marker-key` |
 | `tamper_check` | `warn` or `fail` | `warn` | `--tamper-check` | `tamper-check` |
+| `full_review` | boolean | `false` | `--full-review` | `full-review` |
+| `review_check_name` | check name | `review` | `--review-check-name` | `review-check-name` |
+| `replies_check_name` | check name | `replies` | `--replies-check-name` | `replies-check-name` |
 | `fail_on` | `nit`, `suggestion` or `bug` | `nit` | `--fail-on` | `fail-on` |
 | `fail_on_new_findings` | boolean | `true` | `--fail-on-new-findings` | `fail-on-new-findings` |
 | `observe` | boolean | `false` | `--observe` | `observe` |
@@ -1456,8 +1651,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `claude-code-oauth-token` | — | Claude Code OAuth token (alternative to the key) |
 | `github-token` | `github.token` | Token used by `gh` |
 | `repo` | current repository | `owner/repo` |
-| `pr-number` | triggering PR | Pull request number |
-| `mode` | `review` | `review` or `replies` (`--mode replies`; needs no Claude credential). Without a Claude credential, `review` fails before any session unless a [skip rule](#skipping-a-review) holds |
+| `pr-number` | triggering PR, or the one commented on | Pull request number. Not needed with `mode: command` or on a `merge_group` event |
+| `mode` | `review` | `review`, `replies` (`--mode replies`; needs no Claude credential) or `command` ([Comment commands](#comment-commands); needs `actions: write`, no Claude credential and no checkout). Without a Claude credential, `review` fails before any session unless a [skip rule](#skipping-a-review) holds. On a `merge_group` event every mode runs the replies audit ([Merge queue](#merge-queue)) |
 | `dry-run` | empty (`false`) | `true` prints findings instead of posting |
 | `verify-findings` | empty | `false` skips the [adversarial verification](#adversarial-verification) pass |
 | `dedupe-findings` | empty | `false` skips the [dedupe against existing feedback](#dedupe-against-existing-feedback) pass |
@@ -1473,6 +1668,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `marker-key` | empty | A secret that signs the review markers, such as `${{ secrets.ANSWERABLE_MARKER_KEY }}`. Passed in the environment, never on the command line. See [Trust and markers](#trust-and-markers) |
 | `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited or deleted Answerable's comments. See [Tampering](#tampering) |
+| `full-review` | empty (`false`) | `true` always reviews afresh. Otherwise a review can [carry a verdict forward](#carrying-a-verdict-forward) |
+| `review-check-name`, `replies-check-name` | empty (`review`, `replies`) | The checks `/answerable review` and `/answerable recheck` re-run. See [Comment commands](#comment-commands) |
 | `fail-on`, `fail-on-new-findings`, `observe`, `on-error`, `fail-on-incomplete`, `resolvers`, `answer-authors` | empty | What fails the check. See [Gate policy](#gate-policy) |
 | `bot-login` | empty | The one bot, such as `my-app[bot]`, whose replies count under `answer-authors: write-access`. Never read from the settings file. See [Gate policy](#gate-policy) |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |

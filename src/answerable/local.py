@@ -1,0 +1,225 @@
+"""Reviewing a local diff: ``answerable --local`` (no GitHub at all).
+
+The diff is read with ``git`` in the repository the command runs in: the
+commits since the merge base of ``--base`` (default: the remote's default
+branch) and ``HEAD``, or with ``--uncommitted`` the working tree, untracked
+files included, against ``HEAD`` (or against that merge base when ``--base``
+is given too).  Only the review and verification sessions run; there is no
+dedupe, fix check or posting, and nothing is read from or written to GitHub.
+
+Instructions, learnings and the root ``.gitattributes`` are read from the
+commit ``HEAD`` points at (:class:`GitFiles`), not from the working tree.
+
+Every ``git`` call runs without external diff drivers, text conversion, a
+pager or a file system monitor, so the repository's configuration cannot
+make it run another program.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from answerable.github import BranchHead
+
+logger = logging.getLogger(__name__)
+
+# Bases tried, in order, when --base is not given.
+DEFAULT_BASES = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+# Untracked files added to an --uncommitted diff, and the largest one read.
+MAX_UNTRACKED_FILES = 1000
+MAX_UNTRACKED_BYTES = 1024 * 1024
+# Commit subjects shown to the review as the change's description.
+MAX_SUBJECTS = 50
+GIT_TIMEOUT = 120
+
+# Options that keep git from running anything the repository configures.
+_GIT = ("git", "-c", "core.quotePath=false", "-c", "core.pager=cat", "-c", "core.fsmonitor=false")
+_DIFF_OPTIONS = (
+    "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+    "-M", "--no-relative",
+)
+_REF_RE = re.compile(r"[A-Za-z0-9._/@{}^~:+-]{1,255}")
+_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+class LocalError(Exception):
+    """The local diff cannot be read: not a git repository, an unknown base, or git failed."""
+
+
+def _git(args: Sequence[str], cwd: Path, *, ok: tuple[int, ...] = (0,)) -> str:
+    """Run git with *args* in *cwd* and return its output (UTF-8, errors replaced)."""
+    env = {
+        name: value for name, value in os.environ.items() if name != "GIT_EXTERNAL_DIFF"
+    } | {"GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            [*_GIT, *args], cwd=str(cwd), capture_output=True, timeout=GIT_TIMEOUT,
+            env=env, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LocalError(f"git could not run ({type(exc).__name__})") from exc
+    if proc.returncode not in ok:
+        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise LocalError(f"git {args[0]} failed: {detail[-1] if detail else proc.returncode}")
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def repo_root(cwd: Path) -> Path:
+    """The top of the git working tree *cwd* is in."""
+    top = _git(["rev-parse", "--show-toplevel"], cwd).strip()
+    if not top:
+        raise LocalError("not inside a git working tree")
+    return Path(top)
+
+
+def _commit(root: Path, ref: str) -> str | None:
+    """The commit *ref* names, or ``None``."""
+    if not _REF_RE.fullmatch(ref) or ref.startswith("-"):
+        return None
+    try:
+        sha = _git(
+            ["rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"], root,
+        ).strip()
+    except LocalError:
+        return None
+    return sha if _SHA_RE.fullmatch(sha) else None
+
+
+@dataclass(frozen=True)
+class LocalDiff:
+    """A local diff: its text, what it compares (for the log and the JSON
+    output), the commit ``HEAD`` points at, and the commit subjects since
+    the merge base."""
+
+    text: str
+    base: str
+    merge_base: str | None
+    head: str
+    uncommitted: bool
+    subjects: tuple[str, ...] = ()
+
+    @property
+    def title(self) -> str:
+        return "Uncommitted local changes" if self.uncommitted else f"Local changes since {self.base}"
+
+
+def _merge_base(root: Path, base: str | None) -> tuple[str, str]:
+    """``(base name, merge base)`` of *base* (or the first of :data:`DEFAULT_BASES`) and HEAD."""
+    names = [base] if base is not None else list(DEFAULT_BASES)
+    for name in names:
+        sha = _commit(root, name)
+        if sha is None:
+            continue
+        found = _git(["merge-base", sha, "HEAD"], root).strip()
+        if not _SHA_RE.fullmatch(found):
+            raise LocalError(f"{name} and HEAD have no merge base")
+        return name, found
+    if base is not None:
+        raise LocalError(f"{base} is not a commit in this repository")
+    raise LocalError(
+        "no base branch found (tried " + ", ".join(DEFAULT_BASES) + "); pass --base",
+    )
+
+
+def _untracked(root: Path) -> str:
+    """Diffs that add each untracked, not ignored file (at most
+    :data:`MAX_UNTRACKED_FILES`, each at most :data:`MAX_UNTRACKED_BYTES`)."""
+    names = [n for n in _git(["ls-files", "--others", "--exclude-standard", "-z"], root).split("\0") if n]
+    if len(names) > MAX_UNTRACKED_FILES:
+        logger.warning(
+            "%d untracked files; only the first %d are reviewed", len(names), MAX_UNTRACKED_FILES,
+        )
+    parts: list[str] = []
+    for name in sorted(names)[:MAX_UNTRACKED_FILES]:
+        path = root / name
+        try:
+            if not path.is_symlink() and path.stat().st_size > MAX_UNTRACKED_BYTES:
+                logger.warning("Untracked file %s is larger than 1 MB; not reviewed", name)
+                continue
+        except OSError:
+            continue
+        parts.append(_git(
+            ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root, ok=(0, 1),
+        ))
+    return "".join(parts)
+
+
+def local_diff(root: Path, *, base: str | None = None, uncommitted: bool = False) -> LocalDiff:
+    """The diff to review in the repository at *root* (see the module docstring)."""
+    head = _commit(root, "HEAD")
+    if head is None:
+        raise LocalError("HEAD names no commit yet")
+    if uncommitted and base is None:
+        text = _git(["diff", *_DIFF_OPTIONS, "HEAD", "--"], root) + _untracked(root)
+        return LocalDiff(text=text, base="HEAD", merge_base=None, head=head, uncommitted=True)
+    name, merge_base = _merge_base(root, base)
+    if uncommitted:
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, "--"], root) + _untracked(root)
+    else:
+        text = _git(["diff", *_DIFF_OPTIONS, merge_base, head, "--"], root)
+    subjects = _git(
+        ["log", f"--max-count={MAX_SUBJECTS}", "--format=%s", f"{merge_base}..{head}", "--"], root,
+    ).splitlines()
+    return LocalDiff(
+        text=text, base=name, merge_base=merge_base, head=head, uncommitted=uncommitted,
+        subjects=tuple(s for s in subjects if s.strip()),
+    )
+
+
+class GitFiles:
+    """Files at a commit of the local repository, for the trusted files
+    (:func:`answerable.instructions.fetch_context_files`) and ``.gitattributes``.
+
+    *head* stands in for the default branch's commit.
+    """
+
+    def __init__(self, root: Path, head: str) -> None:
+        self._root = root
+        self._head = head
+
+    def get_default_branch_sha(self) -> BranchHead:
+        return BranchHead(name="HEAD", sha=self._head)
+
+    def get_file_text(self, path: str, sha: str, *, max_bytes: int = 64 * 1024) -> str | None:
+        """*path* at commit *sha*; ``None`` when it is not there.  Larger than
+        *max_bytes*, or not text, raises :class:`LocalError`."""
+        if not _SHA_RE.fullmatch(sha) or path.startswith(("-", "/")) or "\0" in path:
+            raise LocalError("not a commit and path")
+        spec = f"{sha}:{path}"
+        try:
+            kind = _git(["cat-file", "-t", spec], self._root).strip()
+        except LocalError:
+            return None
+        if kind != "blob":
+            return None
+        size = _git(["cat-file", "-s", spec], self._root).strip()
+        if not size.isdigit() or int(size) > max_bytes:
+            raise LocalError(f"{path} is larger than {max_bytes} bytes")
+        text = _git(["cat-file", "blob", spec], self._root)
+        if "\ufffd" in text or "\0" in text:
+            raise LocalError(f"{path} is not UTF-8 text")
+        return text
+
+
+class LocalHost:
+    """The only host a local review has: the change's title and description.
+
+    Any other host call is a bug (a local review reads nothing from GitHub)
+    and raises :class:`LocalError`.
+    """
+
+    def __init__(self, title: str, body: str = "") -> None:
+        self._info = {"title": title, "body": body}
+
+    def get_pr_info(self, pr_number: int) -> dict[str, str]:
+        return dict(self._info)
+
+    def __getattr__(self, name: str) -> Any:
+        raise LocalError(f"a local review does not call GitHub ({name})")

@@ -8,6 +8,8 @@ Usage:
     answerable --repo owner/repo --pr 42 --no-dedupe-findings
     answerable --repo owner/repo --pr 42 --no-resolve-fixed-threads
     answerable --repo owner/repo --pr 42 --config-source default-branch
+    answerable --repo owner/repo --mode command      # an issue_comment command
+    answerable --local [--base REF] [--uncommitted] [--json]
 
 Every setting is listed in :mod:`answerable.settings`.  Values come from, in
 order of precedence: the command line, ``ANSWERABLE_<NAME>`` environment
@@ -60,17 +62,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import html
+import json
 import logging
 import os
 import sys
 import tomllib
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
-from answerable import __version__
+from answerable import __version__, commands, events, local
 from answerable import settings as settings_mod
 from answerable.caps import SessionCapError
+from answerable.carry import CARRY_EVENTS, CarriedForward
 from answerable.config import (
     ConfigLoad,
     changed_trusted_files,
@@ -82,7 +86,7 @@ from answerable.contextdirs import ContextPathError, resolve_context_dirs
 from answerable.credentials import find_exposed_credentials
 from answerable.gate import ExitDecision, ExitInputs, Mode, Result, decide_exit
 from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
-from answerable.github import CommitRecord, GitHubClient, GitHubError, PRMeta
+from answerable.github import CodeHost, CommitRecord, GitHubClient, GitHubError, PRMeta
 from answerable.instructions import (
     ReviewContext,
     TrustedFileError,
@@ -335,14 +339,46 @@ _INCOMPLETE_EFFECTS = {
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AI code review for PRs")
     parser.add_argument("--repo", help="GitHub repo (owner/repo); required")
-    parser.add_argument("--pr", type=int, help="PR number; required")
     parser.add_argument(
-        "--mode", choices=("review", "replies"),
+        "--pr", type=int,
+        help=(
+            "PR number; required, except with --mode command (read from the event) "
+            "and on a merge_group event (read from the merge queue branch)"
+        ),
+    )
+    parser.add_argument(
+        "--mode", choices=("review", "replies", "command"),
         help=(
             "'review' reviews the diff and posts findings; 'replies' only checks "
-            "that every reviewer finding has a reply. Given, it wins over "
-            "require_comment_replies from files and the environment"
+            "that every reviewer finding has a reply; 'command' runs the "
+            "/answerable comment command in the issue_comment event. Given, it "
+            "wins over require_comment_replies from files and the environment"
         ),
+    )
+    parser.add_argument(
+        "--local", action="store_true",
+        help=(
+            "Review the local git repository's diff instead of a pull request: "
+            "nothing is read from or posted to GitHub"
+        ),
+    )
+    parser.add_argument(
+        "--base", metavar="REF",
+        help=(
+            "With --local: review the changes since the merge base of REF and HEAD "
+            "(default: origin/HEAD, origin/main, origin/master, main or master)"
+        ),
+    )
+    parser.add_argument(
+        "--uncommitted", action="store_true",
+        help=(
+            "With --local: review the working tree, untracked files included, "
+            "against HEAD (or against the merge base, with --base)"
+        ),
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="With --local: print the findings as JSON on stdout instead of text",
     )
     parser.add_argument(
         "--dry-run",
@@ -368,8 +404,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _record_mode(mode: str, dry_run: bool) -> Mode:
     """The run's mode as the run record and :func:`decide_exit` name it."""
-    if mode == "replies":
-        return "replies"
+    if mode in ("replies", "command", "local"):
+        return _as_mode(mode)
     return "dry-run" if dry_run else "review"
 
 
@@ -429,8 +465,13 @@ def _allow_error(
     return True
 
 
+_MODES: dict[str, Mode] = {
+    "replies": "replies", "dry-run": "dry-run", "command": "command", "local": "local",
+}
+
+
 def _as_mode(mode: str) -> Mode:
-    return "replies" if mode == "replies" else "dry-run" if mode == "dry-run" else "review"
+    return _MODES.get(mode, "review")
 
 
 def _resolve_settings(
@@ -518,9 +559,17 @@ def _resolve_settings(
 def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
+    for flag, given in (("--base", args.base is not None), ("--uncommitted", args.uncommitted),
+                        ("--json", args.json)):
+        if given and not args.local:
+            parser.error(f"{flag} needs --local")
+    if args.local:
+        _main_local(parser, args)
+        return
     if not args.repo:
         parser.error("--repo is required")
-    if args.pr is None:
+    event = events.event_name()
+    if args.pr is None and args.mode != "command" and event != "merge_group":
         parser.error("--pr is required")
     cli_values, problems = settings_mod.values_from_args(args)
     if problems:
@@ -530,6 +579,8 @@ def main() -> None:
         parser.error("--require-comment-replies conflicts with --mode review")
     if args.mode == "replies" and wants_replies is False:
         parser.error("--no-require-comment-replies conflicts with --mode replies")
+    if args.mode == "command" and (wants_replies is not None or args.dry_run):
+        parser.error("--mode command takes neither --dry-run nor --require-comment-replies")
 
     _configure_logging()
     log = logging.getLogger("answerable.cli")
@@ -538,15 +589,28 @@ def main() -> None:
         mode=_record_mode(args.mode or ("replies" if wants_replies else "review"), args.dry_run),
         run_record_path=args.run_record,
     )
+    report.event = event
+    if event == "merge_group":
+        report.mode = "replies"
 
     code: object = None
     try:
+        if event == "merge_group":
+            args.pr = _merge_group_pr(args, log, report)
         settings = _resolve_settings(args, cli_values, log, report)
         _forget_secrets()
         mode = args.mode or ("replies" if settings.get_bool("require_comment_replies") else "review")
+        if event == "merge_group" and mode != "replies":
+            # A merge queue run reads the replies gate whatever the mode: it
+            # starts no session and needs no Claude credential.
+            log.info("merge_group event: checking the replies of PR #%d", args.pr)
+            mode = "replies"
         report.mode = _record_mode(mode, args.dry_run)
         report.job_summary = settings.get_bool("job_summary")
         report.provider = settings.get_str("provider")
+        if mode == "command":
+            _run_command(args, settings, log, report)
+            return
         _log_ignored_files(log, report)
         gitattributes: GitAttributes | None = None
         context: ReviewContext | None = None
@@ -966,6 +1030,7 @@ def _run(
         _run_replies(args, reviewer, log, report, settings)
         return
 
+    reviewer.carry_forward = _may_carry_forward(settings, report)
     try:
         result = asyncio.run(reviewer.review(args.pr))
     except SessionCapError as exc:
@@ -982,6 +1047,10 @@ def _run(
     head_sha = getattr(result, "head_sha", None)
     if is_commit_sha(head_sha):
         report.reviewed_sha = head_sha
+    carried = getattr(result, "carried_forward", None)
+    if isinstance(carried, CarriedForward):
+        _finish_carried_forward(result, carried, log, report, settings)
+        return
     _note_checkout(result, report)
     report.findings = len(result.findings) + len(result.persisting)
     for label, count in (
@@ -1140,6 +1209,46 @@ def _run(
             len(blocking), args.pr, _why_not_failing(settings),
         )
     _exit(report, decision, always=False)
+
+
+def _may_carry_forward(settings: Settings, report: RunReport) -> bool:
+    """Whether this run may carry the last review's verdict forward
+    (:mod:`answerable.carry`): a review (never a dry run) on a pull request
+    event, at its first attempt, without ``full-review``, with a marker key.
+
+    A re-run (``GITHUB_RUN_ATTEMPT`` above 1, as ``/answerable review`` makes)
+    always reviews afresh.
+    """
+    return (
+        report.mode == "review"
+        and os.environ.get("GITHUB_EVENT_NAME") in CARRY_EVENTS
+        and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+        and settings.get_bool("full_review") is not True
+        and bool(settings.get_str("marker_key"))
+    )
+
+
+def _finish_carried_forward(
+    result: Any, carried: CarriedForward, log: logging.Logger, report: RunReport,
+    settings: Settings,
+) -> None:
+    """End a review whose verdict was carried forward: nothing posted, and
+    the run passes (``carried-forward``)."""
+    report.findings = 0
+    report.posted = 0
+    report.blocking = 0
+    report.carried_forward_from = carried.review_id
+    _note_trusted_file_edits(result.diff, log, report)
+    _note_sensitive_paths(result.diff, settings, log, report)
+    message = (
+        f"No Claude session ran: review {carried.review_id} reviewed this same diff in full, "
+        "with the same settings and merge base, so its verdict was carried forward and "
+        "nothing was posted. Its findings stay on the pull request, and the replies check "
+        "still needs an answer to each. Re-run the job, or set full-review, to review afresh."
+    )
+    log.info("%s", message)
+    report.annotate("notice", "carried-forward", message)
+    _exit(report, decide_exit(ExitInputs(mode="review", carried_forward=True)), always=False)
 
 
 def _note_failure(report: RunReport, decision: ExitDecision, blocking: int) -> None:
@@ -1615,6 +1724,341 @@ def _note_non_blocking(unreplied_report: Any, log: logging.Logger, report: RunRe
             title=f"{finding.fingerprint} {finding.title}",
         ))
     return len(threads) + len(overflow)
+
+
+
+# ---------------------------------------------------------------------------
+# merge_group runs (answerable.events)
+# ---------------------------------------------------------------------------
+
+
+def _merge_group_pr(args: argparse.Namespace, log: logging.Logger, report: RunReport) -> int:
+    """The pull request a ``merge_group`` run is for, from its merge queue branch.
+
+    Read from the payload's ``merge_group.head_ref`` and ``GITHUB_REF``; both
+    that are there must name it, and ``--pr``, when given, must agree.
+    Anything else ends the run (exit 1): which pull request to gate on
+    cannot be told.
+    """
+    try:
+        number = events.merge_queue_pr(events.merge_group_refs())
+    except events.EventError as exc:
+        log.error("merge_group event: %s", safe_log(str(exc)))
+        number = None
+    if number is None or (args.pr is not None and args.pr != number):
+        message = (
+            "merge_group event: could not tell which pull request the merge queue "
+            "branch is for (gh-readonly-queue/<base>/pr-<number>-<sha>), or it is not "
+            "the pr-number given, so the run stops."
+        )
+        log.error("%s", message)
+        report.annotate("error", "merge-group", message)
+        _fail(report, "MergeGroupError")
+    report.pr = number
+    return number
+
+
+# ---------------------------------------------------------------------------
+# Comment commands (answerable.commands)
+# ---------------------------------------------------------------------------
+
+
+def _command_host(repo: str, timeout: int, host: str | None = None) -> GitHubClient:
+    """The client a comment command reads and writes through."""
+    return GitHubClient(repo, timeout=timeout, host=host)
+
+
+def _run_command(
+    args: argparse.Namespace, settings: Settings, log: logging.Logger, report: RunReport,
+) -> None:
+    """Run the comment command of an ``issue_comment`` event (exit 0 unless it failed)."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "issue_comment":
+        message = "mode command runs on issue_comment events only, so the run stops."
+        log.error("%s", message)
+        report.annotate("error", "command", message)
+        _fail(report, "CommandError")
+    try:
+        event = commands.load_event(os.environ.get("GITHUB_EVENT_PATH"))
+    except commands.CommandError as exc:
+        log.error("Could not read the comment: %s", safe_log(str(exc)))
+        report.annotate("error", "command", "Could not read the comment from the event payload.")
+        _fail(report, "CommandError")
+    if (event.repo and event.repo.lower() != args.repo.lower()) or (
+        args.pr is not None and args.pr != event.number
+    ):
+        message = "The comment is not on the repository or pull request given, so the run stops."
+        log.error("%s", message)
+        report.annotate("error", "command", message)
+        _fail(report, "CommandError")
+    report.pr = event.number
+    command = (
+        commands.parse_command(event.body)
+        if event.action == "created" and event.is_pull_request else None
+    )
+    if command is None:
+        report.command_result = "ignored"
+        log.info("The comment is not a new /answerable command on a pull request; nothing to do")
+        _exit(report, decide_exit(ExitInputs(mode="command")), always=False)
+        return
+    report.command = command
+    host = _command_host(
+        args.repo, settings.get_int("gh_timeout"), settings.get_str("github_host") or None,
+    )
+    outcome = commands.run_command(
+        host, event, command, {
+            "review": settings.get_str("review_check_name"),
+            "recheck": settings.get_str("replies_check_name"),
+        },
+    )
+    report.command_result = outcome.result
+    note = _COMMAND_NOTES.get(outcome.result)
+    if note is not None:
+        kind, text = note
+        report.annotate(kind, "command", text.format(command=command, pr=event.number))
+    if outcome.error is not None:
+        report.failure_reason = outcome.error
+    _exit(report, decide_exit(ExitInputs(mode="command", error=outcome.error)), always=False)
+
+
+# What a command run says about how it ended (kind, message).
+_COMMAND_NOTES: dict[str, tuple[Any, str]] = {
+    "fork": ("notice", "PR #{pr} is from a fork; comment commands do not run on it."),
+    "no-check": (
+        "notice",
+        "/answerable {command}: the head commit has no check of that name from GitHub "
+        "Actions, so nothing was re-run. See review-check-name and replies-check-name.",
+    ),
+    "skipped": ("notice", "/answerable {command}: the check was skipped, so it was not re-run."),
+    "head-moved": (
+        "notice", "/answerable {command}: PR #{pr} moved while waiting; its new head has its own checks.",
+    ),
+    "timeout": (
+        "error",
+        "/answerable {command}: the check's workflow run did not finish in time; re-run it by hand.",
+    ),
+    "error": ("error", "/answerable {command} failed; see the log."),
+}
+
+
+# ---------------------------------------------------------------------------
+# Local review (answerable.local)
+# ---------------------------------------------------------------------------
+
+
+def _main_local(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """``answerable --local``: review the local repository's diff, post nothing."""
+    for flag, given in (("--repo", bool(args.repo)), ("--pr", args.pr is not None),
+                        ("--mode", args.mode is not None), ("--dry-run", args.dry_run)):
+        if given:
+            parser.error(f"--local reviews the local repository; {flag} does not apply")
+    cli_values, problems = settings_mod.values_from_args(args)
+    if problems:
+        parser.error("; ".join(problems))
+    _configure_logging()
+    log = logging.getLogger("answerable.cli")
+    report = RunReport(
+        repo="", pr=None, version=__version__, mode="local", run_record_path=args.run_record,
+    )
+    report.job_summary = False
+    code: object = None
+    try:
+        try:
+            root = local.repo_root(Path.cwd())
+        except local.LocalError as exc:
+            log.error("--local needs a git repository: %s", safe_log(str(exc)))
+            _fail(report, "LocalError")
+        # The sessions read the repository from its top.
+        os.chdir(root)
+        settings = _resolve_local_settings(cli_values, log, report)
+        _forget_secrets()
+        report.provider = settings.get_str("provider")
+        _check_session_setup(settings, log, report)
+        dirs = _resolve_local_context_dirs(settings, log, report)
+        _check_credentials(settings, log, report, dirs)
+        try:
+            diff = local.local_diff(root, base=args.base, uncommitted=args.uncommitted)
+        except local.LocalError as exc:
+            log.error("Could not read the local diff: %s", safe_log(str(exc)))
+            _fail(report, "LocalError")
+        report.reviewed_sha = diff.head
+        files = local.GitFiles(root, diff.head)
+        gitattributes = _local_gitattributes(files, diff.head, settings, log)
+        context = _local_context(files, diff.head, settings, log, report, dirs)
+        body = "\n".join(f"- {subject}" for subject in diff.subjects)
+        reviewer = PRReviewer(
+            github_repo="local/repository",
+            settings=settings,
+            code_host=cast(CodeHost, local.LocalHost(diff.title, body)),
+            gitattributes=gitattributes,
+            context=context,
+        )
+        report.stats = reviewer.stats
+        log.info("Reviewing %s", safe_log(diff.title))
+        try:
+            result = asyncio.run(reviewer.review_local(diff.text))
+        except SessionCapError as exc:
+            _fail_cap(exc, log, report)
+        except Exception as exc:
+            log.exception("Review failed")
+            _fail(report, type(exc).__name__)
+        _finish_local(args, diff, result, log, report, settings)
+    except SystemExit as exc:
+        code = exc.code
+        raise
+    except BaseException as exc:
+        code = 1
+        report.failure_reason = type(exc).__name__
+        raise
+    finally:
+        report.finish(code)
+        if args.run_record:
+            report.write_run_record(args.run_record, log)
+
+
+def _resolve_local_settings(
+    cli_values: Mapping[str, Any], log: logging.Logger, report: RunReport,
+) -> Settings:
+    """Settings for a local review: the local settings file, the environment
+    and the flags (a setting a file may not set stays out, as always).
+
+    Dedupe, the fix check and linked issues read the pull request, so they
+    are off.
+    """
+    load = report.config
+    settings = settings_mod.resolve([("config", _load_review_defaults(load)), ("cli", cli_values)])
+    if settings.get_str("config_source") == "default-branch":
+        log.warning("config-source default-branch is ignored with --local; the local file is read")
+    if load.ignored:
+        log.warning("Some settings were ignored: %s", ", ".join(load.ignored))
+    return settings.replace(
+        dedupe_findings=False, resolve_fixed_threads=False, linked_issues="off",
+    )
+
+
+def _resolve_local_context_dirs(
+    settings: Settings, log: logging.Logger, report: RunReport,
+) -> list[Path]:
+    """The checked ``context_paths`` for a local review; one that may not be
+    read ends the run (exit 1), as in the action."""
+    values = settings.get_list("context_paths")
+    if not values:
+        return []
+    try:
+        dirs = resolve_context_dirs(values, cwd=_session_root())
+    except ContextPathError as exc:
+        log.error("%s", safe_log(f"context-paths cannot be used: {exc}. The run stops."))
+        _fail(report, "context_paths")
+    report.context_dirs = len(dirs)
+    return dirs
+
+
+def _local_gitattributes(
+    files: local.GitFiles, head: str, settings: Settings, log: logging.Logger,
+) -> GitAttributes | None:
+    """``HEAD``'s root ``.gitattributes``, for ``gitattributes_filter = "generated"``."""
+    if settings.get_str("gitattributes_filter") != "generated":
+        return None
+    try:
+        text = files.get_file_text(".gitattributes", head, max_bytes=MAX_GITATTRIBUTES_BYTES)
+    except local.LocalError as exc:
+        log.warning("Could not read .gitattributes at HEAD, so no file is left out: %s",
+                    safe_log(str(exc)))
+        return None
+    return GitAttributes.parse(text) if text is not None else None
+
+
+def _local_context(
+    files: local.GitFiles, head: str, settings: Settings, log: logging.Logger,
+    report: RunReport, dirs: list[Path],
+) -> ReviewContext:
+    """The trusted instructions of a local review, read from ``HEAD`` with the
+    default file names; one that cannot be read ends the run (exit 1)."""
+    context_files = None
+    if files_wanted(settings, default_branch=True):
+        try:
+            context_files = fetch_context_files(files, head, settings, default_branch=True)
+        except TrustedFileError as exc:
+            log.error("Could not read %s at HEAD: %s", safe_log(exc.path), safe_log(str(exc.cause)))
+            _fail(report, "trusted_files")
+    context = ReviewContext.from_settings(settings, context_files, [str(d) for d in dirs])
+    report.instructions = context.sources()
+    return context
+
+
+def _finish_local(
+    args: argparse.Namespace, diff: local.LocalDiff, result: Any, log: logging.Logger,
+    report: RunReport, settings: Settings,
+) -> None:
+    """Print a local review (text, or JSON with ``--json``) and exit as
+    ``fail-on`` and the noise settings say."""
+    noise = NoisePolicy.from_settings(settings)
+    findings, capped = noise.cap(list(result.findings))
+    blocking = _blocking(settings, findings, [])
+    blocking_ids = {id(f) for f in blocking}
+    report.findings = len(result.findings)
+    report.posted = 0
+    report.blocking = len(blocking)
+    _note_coverage(result, log, report)
+    _note_incomplete(result, log, report)
+    _note_capped(capped, log, report)
+    decision = decide_exit(_exit_inputs(
+        "local", settings, report, result, unusable=bool(result.unusable),
+        blocking_posted=len(blocking),
+    ))
+    _note_failure(report, decision, len(blocking))
+    if args.json:
+        print(json.dumps(_local_json(diff, result, findings, blocking_ids, capped, decision), indent=2))
+    else:
+        _say(f"Summary: {result.summary}")
+        _say_coverage(getattr(result, "coverage", None))
+        _say(f"Findings: {len(findings)} ({len(blocking)} blocking)")
+        for f in findings:
+            mark = " [blocking]" if id(f) in blocking_ids else ""
+            _say(f"  [{f.severity}]{mark} {f.file}:{f.line} — {f.title}")
+            for line in (f.description, f.fix_plan):
+                if line:
+                    _say(f"      {line}")
+        held = [*_suppressed(result), *((f, CAPPED_REASON) for f in capped)]
+        if held:
+            _say(f"Not shown by the noise settings: {len(held)}")
+        if result.refuted:
+            _say(f"Refuted by verification: {len(result.refuted)}")
+    _exit(report, decision, always=True)
+
+
+def _local_json(
+    diff: local.LocalDiff, result: Any, findings: list[Any], blocking_ids: set[int],
+    capped: list[Any], decision: ExitDecision,
+) -> dict[str, Any]:
+    """The ``--json`` output of a local review: version 1."""
+    def text(value: object) -> str:
+        return scrub_secrets(html.unescape(value)) if isinstance(value, str) else ""
+
+    return {
+        "version": 1,
+        "base": diff.base,
+        "merge_base": diff.merge_base,
+        "head": diff.head,
+        "uncommitted": diff.uncommitted,
+        "summary": text(result.summary),
+        "findings": [
+            {
+                "file": text(f.file), "line": f.line, "severity": f.severity,
+                "category": text(getattr(f, "category", "")),
+                "confidence": getattr(f, "confidence", None),
+                "pre_existing": getattr(f, "pre_existing", False) is True,
+                "blocking": id(f) in blocking_ids,
+                "title": text(f.title), "description": text(f.description),
+                "fix_plan": text(f.fix_plan), "suggested_code": text(f.suggested_code),
+            }
+            for f in findings
+        ],
+        "not_shown": len(_suppressed(result)) + len(capped),
+        "refuted": len(result.refuted),
+        "complete": getattr(result, "complete", False) is True,
+        "result": str(decision.result),
+        "exit_code": decision.code,
+    }
 
 
 if __name__ == "__main__":

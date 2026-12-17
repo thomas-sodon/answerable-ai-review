@@ -23,11 +23,11 @@ inputs:
     required: false
     default: ${{ github.repository }}
   pr-number:
-    description: Pull request number. Defaults to the PR that triggered the workflow.
+    description: Pull request number. Defaults to the PR that triggered the workflow (or the one a comment is on). Not needed with mode command or on a merge_group event, which name their PR themselves.
     required: false
-    default: ${{ github.event.pull_request.number }}
+    default: ${{ github.event.pull_request.number || github.event.issue.number }}
   mode:
-    description: "'review' (review the diff and post findings) or 'replies' (read-only check that every reviewer finding has a reply; needs no Claude credential)."
+    description: "'review' (review the diff and post findings), 'replies' (read-only check that every reviewer finding has a reply; needs no Claude credential) or 'command' (run the /answerable comment command of an issue_comment event; needs actions: write, no Claude credential and no checkout). On a merge_group event every mode runs the replies check."
     required: false
     default: review
   dry-run:
@@ -270,6 +270,18 @@ inputs:
     description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
     required: false
     default: ""
+  full-review:
+    description: "'true' always reviews the diff afresh. 'false' lets a review on a pull_request event, at its first attempt and with marker-key set, carry forward the verdict of the last complete review of the same diff and start no Claude session. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  review-check-name:
+    description: The name of the review check (its job's name) that the /answerable review comment command re-runs. Empty means the settings file decides, else review.
+    required: false
+    default: ""
+  replies-check-name:
+    description: The name of the replies check (its job's name) that the /answerable recheck comment command re-runs. Empty means the settings file decides, else replies.
+    required: false
+    default: ""
   working-directory:
     description: Directory to run in, relative to the workspace, such as the subdirectory the pull request is checked out into. The model can read every file under it (empty = the workspace).
     required: false
@@ -284,7 +296,7 @@ outputs:
     description: "'passed' (the step exited 0) or 'failed'."
     value: ${{ steps.answerable.outputs.outcome }}
   result:
-    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error, failed-incomplete, observe-would-fail, error-allowed, withheld or skipped."
+    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error, failed-incomplete, observe-would-fail, error-allowed, carried-forward, withheld or skipped."
     value: ${{ steps.answerable.outputs.result }}
   findings-count:
     description: Findings left after verification and dedupe (review), or unanswered findings (replies). Empty if the run ended first.
@@ -399,12 +411,21 @@ runs:
         INPUT_CONTEXT_PATHS: ${{ inputs.context-paths }}
         INPUT_CONTEXT_PATHS_ON_FORKS: ${{ inputs.context-paths-on-forks }}
         INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
+        INPUT_FULL_REVIEW: ${{ inputs.full-review }}
+        INPUT_REVIEW_CHECK_NAME: ${{ inputs.review-check-name }}
+        INPUT_REPLIES_CHECK_NAME: ${{ inputs.replies-check-name }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         # The PR could otherwise switch its own review off in answerable.toml.
         ANSWERABLE_IGNORE_REPO_CONFIG: "1"
       run: |
         set -euo pipefail
-        if [ -z "$INPUT_PR" ]; then
+        # A merge queue run and a comment command name their pull request
+        # themselves (the merge queue branch, the event payload).
+        own_pr=false
+        if [ "${GITHUB_EVENT_NAME:-}" = merge_group ] || [ "$INPUT_MODE" = command ]; then
+          own_pr=true
+        fi
+        if [ -z "$INPUT_PR" ] && [ "$own_pr" != true ]; then
           echo "::error::pr-number is empty; run on a pull_request event or pass pr-number explicitly"
           exit 1
         fi
@@ -424,7 +445,8 @@ runs:
           github.com | *.ghe.com) ;;
           *) export GH_ENTERPRISE_TOKEN="${GH_ENTERPRISE_TOKEN:-${GH_TOKEN:-}}" ;;
         esac
-        args=(--repo "$INPUT_REPO" --pr "$INPUT_PR")
+        args=(--repo "$INPUT_REPO")
+        [ -n "$INPUT_PR" ] && args+=(--pr "$INPUT_PR")
         # A true/false input: true -> --NAME, false -> --no-NAME, empty -> no
         # flag, so the settings file or the built-in default decides.
         bool_arg() {
@@ -442,8 +464,10 @@ runs:
             case "$provider" in
               anthropic)
                 # answerable fails the run without a credential, after the
-                # skip rules, so a skipped pull request needs none.
-                if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] \
+                # skip rules, so a skipped pull request needs none. A merge
+                # queue run checks the replies and needs none either.
+                if [ "$own_pr" != true ] \
+                  && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] \
                   && { [ -z "$base_url" ] || [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; }; then
                   args+=(--missing-anthropic-credential)
                 fi
@@ -455,7 +479,8 @@ runs:
             args+=(--mode review)
             ;;
           replies) args+=(--mode replies) ;;
-          *) echo "::error::unknown mode '$INPUT_MODE' (expected 'review' or 'replies')"; exit 1 ;;
+          command) args+=(--mode command) ;;
+          *) echo "::error::unknown mode '$INPUT_MODE' (expected 'review', 'replies' or 'command')"; exit 1 ;;
         esac
         case "$INPUT_CONFIG" in
           "" | default-branch) args+=(--config-source default-branch) ;;
@@ -527,6 +552,9 @@ runs:
         [ -n "$INPUT_CONTEXT_PATHS" ] && args+=(--context-paths="$INPUT_CONTEXT_PATHS")
         bool_arg context-paths-on-forks "$INPUT_CONTEXT_PATHS_ON_FORKS"
         bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
+        bool_arg full-review "$INPUT_FULL_REVIEW"
+        [ -n "$INPUT_REVIEW_CHECK_NAME" ] && args+=(--review-check-name="$INPUT_REVIEW_CHECK_NAME")
+        [ -n "$INPUT_REPLIES_CHECK_NAME" ] && args+=(--replies-check-name="$INPUT_REPLIES_CHECK_NAME")
         args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
         # Sessions can read every file under the directory they run in.
         if [ -n "$INPUT_WORKING_DIRECTORY" ]; then

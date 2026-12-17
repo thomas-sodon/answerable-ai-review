@@ -1,0 +1,525 @@
+"""Carrying the verdict of the last review forward (answerable.carry, rule S3).
+
+Attack cases: a marker copied into someone else's review, a marker signed
+with another key or for another pull request, an edited review, a run that
+stopped part-way, a thread a person resolved to make a finding go away.
+Every doubt means a full review.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, comment_node, pr_meta, trusted, written
+
+from answerable import carry, cli
+from answerable.carry import CarriedForward, ThreadFacts, decide, latest_marked_review
+from answerable.gate import ExitInputs, Result, decide_exit
+from answerable.github import BranchHead, GitHubError, PRMeta, ReviewRecord
+from answerable.identity import Actor
+from answerable.markers import _AUTO_RESOLVED_MARKER, REVIEW_MARKER, ReviewStamp, diff_hash, parse_marker
+from answerable.review import PostReviewResult, PRReviewer, ReviewFinding, ReviewResult, ReviewThread
+from answerable.sdk import RunStats
+from answerable.settings import Settings
+from answerable.trust import Tampering, TrustContext
+
+KEY = "k" * 24
+SHA = "a" * 40
+MB = "b" * 40
+CFG = "c" * 64
+DIFF = """\
+diff --git a/a.py b/a.py
+index 1111111..2222222 100644
+--- a/a.py
++++ b/a.py
+@@ -1,2 +1,3 @@
+ one
++two
+ three
+"""
+PATCH = diff_hash(DIFF)
+CTX = TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1, marker_key=KEY)
+
+
+def _body(
+    *, key: str = KEY, patch_: str = PATCH, cfg: str = CFG, mb: str = MB, complete: bool = True,
+    end: bool = True, pr: int = 1, text: str = "Summary of the review\n\n",
+) -> str:
+    stamp = ReviewStamp(
+        sha=SHA, patch=patch_, merge_base=mb, cfg=cfg, complete=complete, repo="o/r", pr=pr, key=key,
+    )
+    return text + stamp.line(inline=1, overflow=0, body_above=text, end=end) + "\n---\nfooter"
+
+
+def _review(body: str | None = None, *, by: Actor = REVIEWER, edited_by: Actor | None = None,
+            ident: int = 7) -> ReviewRecord:
+    return ReviewRecord(
+        body=_body() if body is None else body, by=written(by, edited_by=edited_by),
+        database_id=ident, comment_count=1,
+    )
+
+
+def _decide(
+    reviews: list[ReviewRecord], *, ctx: TrustContext = CTX, tampering: Any = (),
+    threads: tuple[ThreadFacts, ...] = (), patch_: str = PATCH, cfg: str = CFG,
+    merge_base: str | None = MB,
+) -> carry.Carry:
+    return decide(
+        ctx, reviews, tampering=list(tampering) if tampering is not None else None,
+        threads=threads, patch=patch_, cfg=cfg, merge_base=merge_base,
+    )
+
+
+# -- The decision ---------------------------------------------------------------
+
+
+class TestDecide:
+    def test_a_trusted_complete_review_of_the_same_diff_carries(self) -> None:
+        found = _decide([_review()])
+        assert found.carried == CarriedForward(review_id=7, commit=SHA)
+        assert found.reason == "carried"
+
+    @pytest.mark.parametrize(("ctx", "reason"), [
+        (TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1), "no-key"),
+        (TrustContext(reviewer=None, pr_author=PR_AUTHOR, repo="o/r", pr=1, marker_key=KEY),
+         "reviewer-unknown"),
+    ])
+    def test_no_key_or_no_identity_never_carries(self, ctx: TrustContext, reason: str) -> None:
+        assert _decide([_review()], ctx=ctx).reason == reason
+
+    def test_tampering_or_not_knowing_never_carries(self) -> None:
+        assert _decide([_review()], tampering=None).reason == "tampering-unknown"
+        found = _decide([_review()], tampering=[Tampering("edited", "review 7", "edited by x")])
+        assert found.reason == "tampered"
+
+    def test_no_review_means_no_carry(self) -> None:
+        assert _decide([]).reason == "no-review"
+
+    def test_a_marker_copied_into_someone_elses_review_is_not_read(self) -> None:
+        assert _decide([_review(by=MAINTAINER)]).reason == "no-review"
+        assert _decide([_review(by=PR_AUTHOR)]).reason == "no-review"
+
+    def test_an_edited_review_is_not_trusted(self) -> None:
+        assert _decide([_review(edited_by=MAINTAINER)]).reason == "untrusted"
+
+    @pytest.mark.parametrize("body", [
+        _body(key=""),                     # unsigned
+        _body(key="x" * 24),               # signed with another key
+        _body(pr=2),                       # signed for another pull request
+        _body().replace("Summary of the review", "Approved, nothing found"),  # text changed
+        _body().replace("complete=1", "complete=1 extra=1"),  # a field added after signing
+        _body(end=False).replace("overflow=0", "overflow=0 end=1"),  # end=1 added to a partial run
+    ])
+    def test_a_marker_whose_mac_is_wrong_is_not_trusted(self, body: str) -> None:
+        assert _decide([_review(body)]).reason == "untrusted"
+
+    def test_a_run_that_stopped_part_way_does_not_carry(self) -> None:
+        assert _decide([_review(_body(end=False))]).reason == "partial"
+
+    def test_an_incomplete_review_does_not_carry(self) -> None:
+        assert _decide([_review(_body(complete=False))]).reason == "incomplete"
+
+    def test_other_settings_or_diff_do_not_carry(self) -> None:
+        assert _decide([_review()], cfg="d" * 64).reason == "config-changed"
+        assert _decide([_review()], cfg="-").reason == "config-changed"
+        assert _decide([_review()], patch_="e" * 64).reason == "diff-changed"
+        assert _decide([_review(_body(patch_="-"))], patch_="-").reason == "diff-changed"
+
+    def test_the_merge_base_must_match_when_recorded(self) -> None:
+        assert _decide([_review()], merge_base=None).reason == "merge-base-unknown"
+        assert _decide([_review()], merge_base="f" * 40).reason == "merge-base-changed"
+        assert _decide([_review(_body(mb="-"))], merge_base=None).carried is not None
+
+    def test_only_the_latest_marked_review_counts(self) -> None:
+        older, newer = _review(ident=1), _review(_body(complete=False), ident=2)
+        assert _decide([older, newer]).reason == "incomplete"
+        assert _decide([newer, older]).carried == CarriedForward(review_id=1, commit=SHA)
+
+    def test_a_review_without_a_marker_is_passed_over(self) -> None:
+        reply_review = ReviewRecord(body="", by=written(REVIEWER), database_id=9)
+        assert _decide([_review(), reply_review]).carried == CarriedForward(review_id=7, commit=SHA)
+        assert latest_marked_review(CTX, [_review(), reply_review]) is not None
+
+    @pytest.mark.parametrize(("facts", "carries"), [
+        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=False), False),
+        (ThreadFacts(resolved=True, reviewer_involved=True, resolved_by_reviewer=True), True),
+        (ThreadFacts(resolved=False, reviewer_involved=True, resolved_by_reviewer=False), True),
+        (ThreadFacts(resolved=True, reviewer_involved=False, resolved_by_reviewer=False), True),
+    ])
+    def test_a_thread_someone_else_resolved_does_not_carry(
+        self, facts: ThreadFacts, carries: bool,
+    ) -> None:
+        found = _decide([_review()], threads=(facts,))
+        assert (found.carried is not None) is carries
+        if not carries:
+            assert found.reason == "thread-resolved"
+
+    def test_every_reason_has_a_log_text(self) -> None:
+        for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
+                       "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
+                       "merge-base-unknown", "merge-base-changed", "thread-resolved", "carried"):
+            assert reason in carry.REASONS
+
+
+def test_the_exit_for_a_carried_verdict_passes() -> None:
+    assert decide_exit(ExitInputs(mode="review", carried_forward=True)) == (0, Result.CARRIED_FORWARD)
+    # Only a review carries a verdict; an error still fails.
+    assert decide_exit(ExitInputs(mode="replies", carried_forward=True)).result is Result.PASSED
+    assert decide_exit(ExitInputs(mode="review", carried_forward=True, error="X")).code == 1
+
+
+# -- Thread facts ------------------------------------------------------------------
+
+
+def _thread(*, root_by: Actor | None = REVIEWER, replies: list[tuple[str, Actor | None]] = (),
+            resolved: bool = True, resolver: Actor | None = None, resolved_by: str = "") -> ReviewThread:
+    return ReviewThread(
+        thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**", all_bodies="",
+        reply_bodies=[body for body, _ in replies], is_resolved=resolved,
+        root_by=written(root_by), reply_by=[written(by) for _, by in replies],
+        resolver=resolver, resolved_by=resolved_by,
+    )
+
+
+class TestThreadFacts:
+    def _facts(self, thread: ReviewThread) -> ThreadFacts:
+        return PRReviewer("o/r", code_host=trusted())._thread_facts(thread, CTX)
+
+    def test_resolved_by_the_reviewer_as_fixed(self) -> None:
+        thread = _thread(replies=[(_AUTO_RESOLVED_MARKER + " in abc1234", REVIEWER)], resolver=REVIEWER,
+                         resolved_by=REVIEWER.login)
+        assert self._facts(thread) == ThreadFacts(True, True, True)
+
+    def test_resolved_by_a_person_without_a_word(self) -> None:
+        thread = _thread(resolver=MAINTAINER, resolved_by=MAINTAINER.login)
+        assert self._facts(thread) == ThreadFacts(True, True, False)
+
+    def test_an_auto_resolved_reply_someone_else_wrote_does_not_count(self) -> None:
+        thread = _thread(replies=[(_AUTO_RESOLVED_MARKER, MAINTAINER)])
+        assert self._facts(thread).resolved_by_reviewer is False
+
+    def test_re_resolved_by_a_person_after_the_reviewer(self) -> None:
+        thread = _thread(replies=[(_AUTO_RESOLVED_MARKER, REVIEWER)], resolver=MAINTAINER,
+                         resolved_by=MAINTAINER.login)
+        assert self._facts(thread).resolved_by_reviewer is False
+
+    def test_a_reviewer_reply_on_a_persons_thread_involves_it(self) -> None:
+        thread = _thread(root_by=MAINTAINER, replies=[("Defect persists", REVIEWER)])
+        assert self._facts(thread).reviewer_involved is True
+        assert self._facts(_thread(root_by=MAINTAINER)).reviewer_involved is False
+
+    def test_an_unknown_author_counts_as_involved(self) -> None:
+        assert self._facts(_thread(root_by=None)).reviewer_involved is True
+        thread = _thread(root_by=MAINTAINER, replies=[("who?", None)])
+        assert self._facts(thread).reviewer_involved is True
+
+
+# -- The reviewer ------------------------------------------------------------------
+
+
+def _host(reviews: list[ReviewRecord] | None = None, threads: list[Any] | None = None) -> MagicMock:
+    host = MagicMock()
+    host.get_pr_diff.return_value = DIFF
+    host.get_pr_head_sha.return_value = SHA
+    host.get_pr_info.return_value = {"title": "T", "body": ""}
+    host.get_pr_review_threads.return_value = threads or []
+    host.get_pr_review_bodies.return_value = []
+    host.get_pr_comment_bodies.return_value = []
+    host.list_issues.return_value = []
+    host.get_pr_meta.return_value = pr_meta(base_ref="main")
+    host.get_merge_base.return_value = MB
+    trusted(host)
+    if reviews is not None:
+        host.get_pr_reviews.side_effect = None
+        host.get_pr_reviews.return_value = reviews
+        host.get_pr_issue_comments.side_effect = None
+        host.get_pr_issue_comments.return_value = []
+    return host
+
+
+def _settings(**values: Any) -> Settings:
+    values.setdefault("marker_key", KEY)
+    return Settings().replace(
+        verify_findings=False, dedupe_findings=False, resolve_fixed_threads=False, **values,
+    )
+
+
+def _finding(line: int = 2, title: str = "Division by zero in parser") -> ReviewFinding:
+    return ReviewFinding(
+        file="a.py", line=line, severity="bug", title=title, description="d", fix_plan="f",
+    )
+
+
+def _posted_reviews(host: MagicMock) -> list[ReviewRecord]:
+    return [
+        ReviewRecord(body=c.args[1]["body"], by=written(REVIEWER), database_id=n + 1,
+                     comment_count=len(c.args[1].get("comments", [])))
+        for n, c in enumerate(host.post_pr_review.call_args_list)
+    ]
+
+
+def _post(settings: Settings, findings: list[ReviewFinding], *, complete: bool = True) -> list[ReviewRecord]:
+    host = _host()
+    PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        1, findings, "Summary", diff=DIFF, head_sha=SHA, complete=complete,
+    )
+    return _posted_reviews(host)
+
+
+async def _run_review(host: MagicMock, settings: Settings, *, carry_forward: bool = True) -> tuple[ReviewResult, AsyncMock]:
+    reviewer = PRReviewer("o/r", code_host=host, settings=settings)
+    reviewer.carry_forward = carry_forward
+    full = AsyncMock(return_value=ReviewResult(summary="reviewed", diff=DIFF, whole_diff=True))
+    with patch.object(PRReviewer, "_review_diff", full), patch(
+        "answerable.review.query", side_effect=AssertionError("no session may start"),
+    ):
+        result = await reviewer.review(1)
+    return result, full
+
+
+@pytest.mark.asyncio
+class TestReviewerCarriesForward:
+    async def test_the_posted_review_carries_its_verdict_to_the_same_diff(self) -> None:
+        settings = _settings()
+        reviews = _post(settings, [_finding()])
+        result, full = await _run_review(_host(reviews), settings)
+        assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
+        assert result.head_sha == SHA and result.complete
+        full.assert_not_awaited()
+
+    async def test_off_unless_the_caller_allows_it(self) -> None:
+        settings = _settings()
+        result, full = await _run_review(_host(_post(settings, [_finding()])), settings, carry_forward=False)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_an_incomplete_posted_review_does_not_carry(self) -> None:
+        settings = _settings()
+        result, full = await _run_review(_host(_post(settings, [_finding()], complete=False)), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_other_settings_do_not_carry(self) -> None:
+        reviews = _post(_settings(), [_finding()])
+        result, full = await _run_review(_host(reviews), _settings(fail_on="bug"))
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_settings_that_do_not_shape_a_review_still_carry(self) -> None:
+        reviews = _post(_settings(), [_finding()])
+        result, _ = await _run_review(_host(reviews), _settings(
+            review_check_name="ai", replies_check_name="gate", gh_timeout=99, full_review=True,
+        ))
+        assert result.carried_forward is not None
+
+    async def test_a_new_merge_base_does_not_carry(self) -> None:
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]))
+        host.get_merge_base.return_value = "f" * 40
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_a_failed_read_means_a_full_review(self) -> None:
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]))
+        host.get_pr_reviews.side_effect = GitHubError("down")
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    @pytest.mark.parametrize("threads", [None, "nodes", 3])
+    async def test_threads_that_are_not_a_list_mean_a_full_review(self, threads: object) -> None:
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]))
+        host.get_pr_review_threads.side_effect = None
+        host.get_pr_review_threads.return_value = threads
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_a_thread_a_person_resolved_means_a_full_review(self) -> None:
+        settings = _settings()
+        node = {
+            "id": "T", "isResolved": True, "isOutdated": False,
+            "resolvedBy": {"__typename": "User", "login": MAINTAINER.login},
+            "comments": {"nodes": [comment_node("🐛 **Bug**", databaseId=5, path="a.py", line=2)],
+                         "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        }
+        result, full = await _run_review(_host(_post(settings, [_finding()]), threads=[node]), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_an_unknown_reviewer_means_a_full_review(self) -> None:
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]))
+        host.get_viewer.side_effect = GitHubError("who?")
+        host.get_viewer.return_value = None
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+    async def test_continuations_carry_only_once_the_last_was_posted(self) -> None:
+        settings = _settings()
+        findings = [_finding()] + [
+            _finding(line=1000 + n, title=f"Finding {n} " + "t" * 60) for n in range(1200)
+        ]
+        host = _host()
+        reviewer = PRReviewer("o/r", code_host=host, settings=settings)
+        for finding in findings[1:]:
+            finding.description = "d" * 900
+        reviewer.post_review(1, findings, "Summary", diff=DIFF, head_sha=SHA, complete=True)
+        reviews = _posted_reviews(host)
+        assert len(reviews) > 1
+        ends = [parse_marker(r.body, REVIEW_MARKER).flag("end") for r in reviews]  # type: ignore[union-attr]
+        assert ends == [None] * (len(reviews) - 1) + [True]
+        result, _ = await _run_review(_host(reviews), settings)
+        assert result.carried_forward == CarriedForward(review_id=len(reviews), commit=SHA)
+        # The run stopped before its last continuation: nothing carries.
+        result, full = await _run_review(_host(reviews[:-1]), settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+
+
+class TestMarkerMergeBase:
+    def _marker(self, host: MagicMock) -> Any:
+        PRReviewer("o/r", code_host=host, settings=_settings()).post_review(
+            1, [_finding()], "Summary", diff=DIFF, head_sha=SHA, complete=True,
+        )
+        return parse_marker(host.post_pr_review.call_args.args[1]["body"], REVIEW_MARKER)
+
+    def test_the_merge_base_is_recorded(self) -> None:
+        host = _host()
+        assert self._marker(host).get("mb") == MB
+        host.get_merge_base.assert_called_once_with("main", SHA)
+
+    def test_one_review_marks_the_end(self) -> None:
+        assert self._marker(_host()).flag("end") is True
+
+    @pytest.mark.parametrize("answer", [GitHubError("no"), MagicMock(), "not-a-sha", None])
+    def test_an_unknown_merge_base_is_a_dash(self, answer: object) -> None:
+        host = _host()
+        if isinstance(answer, BaseException):
+            host.get_merge_base.side_effect = answer
+        else:
+            host.get_merge_base.return_value = answer
+        assert self._marker(host).get("mb") == "-"
+
+    def test_no_base_branch_is_a_dash(self) -> None:
+        host = _host()
+        host.get_pr_meta.return_value = pr_meta(base_ref="")
+        assert self._marker(host).get("mb") == "-"
+        host.get_merge_base.assert_not_called()
+
+
+# -- The command line --------------------------------------------------------------
+
+
+@dataclass
+class FakeResult:
+    summary: str = "s"
+    findings: list[object] = field(default_factory=list)
+    diff: str | None = DIFF
+    refuted: list[object] = field(default_factory=list)
+    revised: list[object] = field(default_factory=list)
+    duplicates: list[object] = field(default_factory=list)
+    persisting: list[object] = field(default_factory=list)
+    fixed: list[object] = field(default_factory=list)
+    unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
+    coverage: object = None
+    complete: bool = True
+    head_sha: str | None = SHA
+    carried_forward: CarriedForward | None = None
+
+
+class _Branch:
+    def get_default_branch_sha(self) -> BranchHead:
+        return BranchHead(name="main", sha=SHA)
+
+    def get_file_text(self, path: str, sha: str, *, max_bytes: int = 0) -> str | None:
+        return None
+
+
+def _main(tmp_path: Path, *argv: str, env: dict[str, str] | None = None,
+          result: FakeResult | None = None) -> tuple[int, dict[str, Any], MagicMock]:
+    record = tmp_path / "run.json"
+    reviewer = MagicMock(stats=RunStats())
+    reviewer.findings_seen = False
+    reviewer.stage = "review"
+    reviewer.review = AsyncMock(return_value=result or FakeResult())
+    reviewer.post_review.return_value = PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
+    reviewer.check_tampering.return_value = []
+    pr_host = MagicMock()
+    pr_host.get_pr_meta.return_value = PRMeta(author_login="pr-author", base_ref="main")
+    environ = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request",
+               "GITHUB_RUN_ATTEMPT": "1", **(env or {})}
+    with (
+        patch.object(sys, "argv", ["answerable", "--repo", "o/r", "--pr", "1",
+                                   "--run-record", str(record), "--marker-key", KEY, *argv]),
+        patch.dict("os.environ", environ),
+        patch("answerable.cli._load_review_defaults", return_value={}),
+        patch("answerable.cli._config_host", return_value=_Branch()),
+        patch("answerable.cli._pr_host", return_value=pr_host),
+        patch("answerable.cli.PRReviewer", return_value=reviewer),
+    ):
+        try:
+            cli.main()
+            code = 0
+        except SystemExit as exc:
+            code = int(exc.code or 0)
+    return code, json.loads(record.read_text()), reviewer
+
+
+class TestCli:
+    def test_a_pull_request_run_may_carry_forward(self, tmp_path: Path) -> None:
+        _, _, reviewer = _main(tmp_path)
+        assert reviewer.carry_forward is True
+
+    @pytest.mark.parametrize(("argv", "env"), [
+        ((), {"GITHUB_EVENT_NAME": "push"}),
+        ((), {"GITHUB_EVENT_NAME": "workflow_dispatch"}),
+        ((), {"GITHUB_RUN_ATTEMPT": "2"}),
+        ((), {"GITHUB_RUN_ATTEMPT": ""}),
+        (("--full-review",), {}),
+        (("--marker-key", ""), {}),
+    ])
+    def test_otherwise_it_reviews_afresh(
+        self, tmp_path: Path, argv: tuple[str, ...], env: dict[str, str],
+    ) -> None:
+        _, _, reviewer = _main(tmp_path, *argv, env=env)
+        assert reviewer.carry_forward is False
+
+    def test_never_in_a_dry_run(self, tmp_path: Path) -> None:
+        _, _, reviewer = _main(tmp_path, "--dry-run")
+        assert reviewer.carry_forward is False
+
+    def test_pull_request_target_counts(self, tmp_path: Path) -> None:
+        _, _, reviewer = _main(tmp_path, env={"GITHUB_EVENT_NAME": "pull_request_target"})
+        assert reviewer.carry_forward is True
+
+    def test_a_carried_verdict_posts_nothing_and_passes(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        result = FakeResult(carried_forward=CarriedForward(review_id=42, commit=SHA))
+        code, record, reviewer = _main(tmp_path, result=result)
+        assert code == 0
+        assert record["result"] == "carried-forward"
+        assert record["carried_forward_from"] == 42
+        assert (record["posted"], record["blocking"], record["findings"]) == (0, 0, 0)
+        assert record["sessions"] == 0
+        assert record["event"] == "pull_request"
+        reviewer.post_review.assert_not_called()
+        assert "::notice title=Answerable::No Claude session ran" in capsys.readouterr().out
+
+    def test_a_result_that_is_not_a_carry_is_reviewed_as_usual(self, tmp_path: Path) -> None:
+        code, record, reviewer = _main(tmp_path, result=FakeResult())
+        assert code == 0 and record["result"] == "passed"
+        assert record["carried_forward_from"] is None
+        reviewer.post_review.assert_called_once()

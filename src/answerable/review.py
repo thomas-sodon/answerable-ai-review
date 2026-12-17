@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from answerable import carry
 from answerable.answers import AnswerAuthors, is_tracked_reply
 from answerable.bodies import (
     MAX_BODY_BYTES,
@@ -26,6 +27,7 @@ from answerable.bodies import (
     utf8_len,
 )
 from answerable.caps import RunBudget, SessionCapError
+from answerable.carry import CarriedForward
 from answerable.diffsource import DiffReader
 from answerable.fences import Fence
 from answerable.gitattributes import GitAttributes
@@ -994,15 +996,16 @@ def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any
 
 def _stamped(
     body: str, stamp: ReviewStamp, *, inline: int, footer: str = _REVIEW_FOOTER,
-    pre: Iterable[str] = (),
+    pre: Iterable[str] = (), end: bool = False,
 ) -> str:
     """*body* with its review marker line just before *footer*.
 
     The marker counts *inline* comments and the overflow lines *body*
     holds, lists those of the *pre* handles among them (overflow findings
-    that are all pre-existing), and is signed over everything above it when
-    *stamp* has a key.  A body that does not end with *footer* is a bug: it
-    raises :class:`UnsafeOutputError`.
+    that are all pre-existing), says whether *body* is the run's last
+    (*end*), and is signed over everything above it when *stamp* has a key.
+    A body that does not end with *footer* is a bug: it raises
+    :class:`UnsafeOutputError`.
     """
     if body.endswith(footer):
         above = body[: -len(footer)] + "\n\n"
@@ -1014,7 +1017,7 @@ def _stamped(
     wanted = set(pre)
     line = stamp.line(
         inline=inline, overflow=len(lines), body_above=above,
-        pre=[f.fingerprint for f in lines if f.fingerprint in wanted],
+        pre=[f.fingerprint for f in lines if f.fingerprint in wanted], end=end,
     )
     return above + line + footer
 
@@ -1180,6 +1183,9 @@ class ReviewResult:
     # in other repositories, which were not read.
     linked_issues: int = 0
     linked_issues_elsewhere: int = 0
+    # The review whose verdict this run carried forward instead of reviewing
+    # (answerable.carry); no session ran.
+    carried_forward: CarriedForward | None = None
 
     @property
     def complete(self) -> bool:
@@ -1439,6 +1445,10 @@ class PRReviewer:
         self._trust: dict[int, TrustContext] = {}
         self._authors: AnswerAuthors | None = None
         self._said_unsigned = False
+        # Whether review() may carry the last review's verdict forward
+        # (answerable.carry); the caller decides from the event and settings.
+        self.carry_forward = False
+        self._merge_bases: dict[tuple[int, str], str | None] = {}
 
     @property
     def sessions(self) -> SessionPlan:
@@ -2087,13 +2097,26 @@ class PRReviewer:
         refuses the diff as too large, it is built from the list of changed
         files (:class:`~answerable.diffsource.DiffReader`); ``result.coverage``
         records the files that left out, and those the scope rules left out.
+
+        With :attr:`carry_forward` set, a diff the last trusted, complete
+        review covered is not reviewed again (:meth:`_carry`):
+        ``result.carried_forward`` names that review, and no session starts.
         """
         self.stage = "fetch"
         reader = DiffReader(self._host)
         diff, head_sha = fetch_pinned_diff(self._host, pr_number, read=reader.read)
         checkout = self._check_checkout(head_sha)
         fix_check = self._resolve_fixed and checkout in _FIX_CHECK_CHECKOUTS
-        if diff.strip():
+        carried = (
+            self._carry(pr_number, diff, head_sha)
+            if self.carry_forward and diff.strip() and reader.listed.complete else None
+        )
+        if carried is not None:
+            result = ReviewResult(
+                summary="The verdict of the last review was carried forward.",
+                diff=diff, whole_diff=True, carried_forward=carried,
+            )
+        elif diff.strip():
             result = await self._review_diff(
                 pr_number, diff, fix_check=fix_check, listed=reader.listed,
             )
@@ -2107,6 +2130,22 @@ class PRReviewer:
         self.stage = "done"
         result.head_sha = head_sha
         result.checkout = checkout
+        return result
+
+    async def review_local(self, diff: str) -> ReviewResult:
+        """Review a local *diff* (:mod:`answerable.local`): the review and
+        verification sessions only.
+
+        No dedupe, fix check or posting follows, and the host is asked for
+        nothing but the change's title and description
+        (:class:`~answerable.local.LocalHost`).
+        """
+        self.stage = "fetch"
+        if diff.strip():
+            result = await self._review_diff(0, diff, fix_check=False)
+        else:
+            result = ReviewResult(summary="No changes to review.", whole_diff=True)
+        self.stage = "done"
         return result
 
     def _check_checkout(self, head_sha: str | None) -> str:
@@ -3616,7 +3655,7 @@ class PRReviewer:
         )
         body = _stamped(
             fitted.main, stamp or ReviewStamp(), inline=len(comments), footer=parts.footer,
-            pre=self._pre_existing_handles(findings, valid_lines),
+            pre=self._pre_existing_handles(findings, valid_lines), end=not fitted.continuations,
         )
         payload = _with_commit({"event": "COMMENT", "body": body, "comments": comments}, head_sha)
         return payload, parts, fitted
@@ -3706,10 +3745,13 @@ class PRReviewer:
             )
             self._send_review(pr_number, payload)
         pre = self._pre_existing_handles(findings, valid_lines)
-        for lines in fitted.continuations:
+        # Only the run's last body says end=1, so a run that stopped part-way
+        # leaves no verdict to carry forward (answerable.carry).
+        last = len(fitted.continuations) - 1
+        for index, lines in enumerate(fitted.continuations):
             body = _stamped(
                 continuation_body(parts, list(lines)), stamp, inline=0, footer=parts.footer,
-                pre=pre,
+                pre=pre, end=index == last,
             )
             try:
                 self._send_review(pr_number, _with_commit({"event": "COMMENT", "body": body}, head_sha))
@@ -3717,12 +3759,16 @@ class PRReviewer:
                 if not refused_too_long(exc):
                     raise
                 logger.warning("GitHub refused a continuation review as too long; splitting it")
-                for piece in continuation_bodies(
+                pieces = continuation_bodies(
                     parts, list(lines), max_bytes=limit // 2 - _MARKER_ROOM,
-                ):
+                )
+                for number, piece in enumerate(pieces):
                     self._send_review(pr_number, _with_commit({
                         "event": "COMMENT",
-                        "body": _stamped(piece, stamp, inline=0, footer=parts.footer, pre=pre),
+                        "body": _stamped(
+                            piece, stamp, inline=0, footer=parts.footer, pre=pre,
+                            end=index == last and number == len(pieces) - 1,
+                        ),
                     }, head_sha))
 
     # ------------------------------------------------------------------
@@ -4106,20 +4152,107 @@ class PRReviewer:
                 "marker-key is not set, so review markers are not signed and no "
                 "later run relies on them",
             )
-        extra = (
-            [("gitattributes", self.gitattributes.digest)]
-            if self.scope.generated is not None and self.gitattributes is not None else []
-        )
-        # The trusted files' texts shape the prompts as the settings do.
-        extra.extend(self.context.digest_items())
+        sha = head_sha if is_commit_sha(head_sha) and isinstance(head_sha, str) else None
         return ReviewStamp(
-            sha=head_sha if is_commit_sha(head_sha) and isinstance(head_sha, str) else "-",
+            sha=sha or "-",
             patch=diff_hash(diff) if isinstance(diff, str) and diff else "-",
-            cfg=config_digest(self.settings, extra),
+            merge_base=(self._merge_base(pr_number, sha) if sha else None) or "-",
+            cfg=self._config_hash(),
             complete=complete,
             repo=self._repo,
             pr=pr_number,
             key=key,
+        )
+
+    def _config_hash(self) -> str:
+        """The configuration hash a review marker records (:func:`~answerable.trust.config_digest`).
+
+        The settings, the default branch's ``.gitattributes`` when the
+        generated-files filter reads it, and the trusted files' texts, which
+        shape the prompts as the settings do.
+        """
+        extra = (
+            [("gitattributes", self.gitattributes.digest)]
+            if self.scope.generated is not None and self.gitattributes is not None else []
+        )
+        extra.extend(self.context.digest_items())
+        return config_digest(self.settings, extra)
+
+    def _merge_base(self, pr_number: int, head_sha: str) -> str | None:
+        """The merge base of *pr_number*'s base branch and *head_sha*; ``None``
+        when it cannot be read (read once per head commit)."""
+        key = (pr_number, head_sha)
+        if key in self._merge_bases:
+            return self._merge_bases[key]
+        found: str | None = None
+        try:
+            base = self._host.get_pr_meta(pr_number).base_ref
+            if isinstance(base, str) and base:
+                value = self._host.get_merge_base(base, head_sha)
+                if isinstance(value, str) and is_commit_sha(value):
+                    found = value
+        except Exception:
+            logger.info("Could not read the merge base; the review marker says mb=-", exc_info=True)
+        self._merge_bases[key] = found
+        return found
+
+    def _carry(self, pr_number: int, diff: str, head_sha: str | None) -> CarriedForward | None:
+        """The review whose verdict this run may carry forward, or ``None``
+        (:func:`answerable.carry.decide`).
+
+        Any read that fails, or answers with something unexpected, means a
+        full review; so does a head commit that is not known.
+        """
+        if not is_commit_sha(head_sha) or not isinstance(head_sha, str):
+            logger.info("Reviewing the diff: the head commit is not known")
+            return None
+        try:
+            ctx = self._trust_context(pr_number)
+            raw_threads = self._host.get_pr_review_threads(pr_number)
+            if not isinstance(raw_threads, list):
+                raise GitHubError("Could not read the pull request's review threads")
+            reviews = self._gate_reviews(pr_number)
+            comments = self._gate_comments(pr_number)
+            tampering = self._tampering(pr_number, reviews, raw_threads, comments)
+            threads = self._parse_review_threads(raw_threads)
+            facts = [self._thread_facts(thread, ctx) for thread in threads]
+            decision = carry.decide(
+                ctx, reviews, tampering=tampering, threads=facts,
+                patch=diff_hash(diff), cfg=self._config_hash(),
+                merge_base=self._merge_base(pr_number, head_sha),
+            )
+        except Exception:
+            logger.warning(
+                "Could not tell whether the last review's verdict carries forward; "
+                "reviewing the diff", exc_info=True,
+            )
+            return None
+        if decision.carried is None:
+            logger.info(
+                "Reviewing the diff: the last review's verdict does not carry forward (%s)",
+                carry.REASONS.get(decision.reason, decision.reason),
+            )
+        else:
+            logger.info(
+                "The diff, settings and merge base are those of review %d, which "
+                "reviewed all of it; carrying its verdict forward",
+                decision.carried.review_id,
+            )
+        return decision.carried
+
+    def _thread_facts(self, thread: ReviewThread, ctx: TrustContext) -> carry.ThreadFacts:
+        """What :func:`answerable.carry.decide` needs of *thread*: whether it is
+        resolved, whether the reviewer took part (or who wrote the root or a
+        reply is unknown), and whether the reviewer resolved it as fixed."""
+        replies = thread.replies()
+        involved = (
+            thread.root_by.author is None or ctx.is_reviewer(thread.root_by.author)
+            or any(by.author is None or ctx.is_reviewer(by.author) for _, by in replies)
+        )
+        return carry.ThreadFacts(
+            resolved=thread.is_resolved is True,
+            reviewer_involved=involved,
+            resolved_by_reviewer=self._resolved_by_reviewer(thread, replies, ctx),
         )
 
     def _recheck_persisting(

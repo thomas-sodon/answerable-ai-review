@@ -123,6 +123,18 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
 - **Report:** writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs) such as `result` and
   `blocking-count`.
+- **Skip what was already reviewed:** with `marker-key` set, a review run on a
+  diff that the last complete, signed review already covered (same settings,
+  same merge base, no thread someone else resolved) starts no Claude session
+  and passes as `carried-forward`; `full-review: true` turns that off. See
+  [Carrying a verdict forward](docs/REFERENCE.md#carrying-a-verdict-forward).
+- **Comment commands:** in a `mode: command` workflow on `issue_comment`,
+  people with push access can write `/answerable review` (re-run the review
+  check), `/answerable recheck` (re-run the replies check) or
+  `/answerable help`. See [Comment commands](docs/REFERENCE.md#comment-commands).
+- **Merge queue:** on a `merge_group` event the action runs the replies check
+  for the queued pull request, with no Claude credential. See
+  [Merge queue](docs/REFERENCE.md#merge-queue).
 
 ## Security model
 
@@ -228,7 +240,13 @@ Requires Python 3.11+ and an authenticated [GitHub CLI](https://cli.github.com/)
 pip install "git+https://github.com/thomas-sodon/answerable-ai-review.git"
 answerable --repo owner/repo --pr 42 --dry-run   # print findings, post nothing
 answerable --repo owner/repo --pr 42             # review and post
+answerable --local                               # review this branch before opening a PR
+answerable --local --uncommitted --json          # review the working tree, print JSON
 ```
+
+`--local` reviews the git repository you run it in and needs only a Claude
+credential: nothing is read from or posted to GitHub. See
+[Local review](docs/REFERENCE.md#local-review).
 
 Options, exit codes, the reply-coverage rules (markers and verdict phrases)
 and configuration via `answerable.toml` or environment variables are

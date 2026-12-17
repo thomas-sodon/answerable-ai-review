@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, NamedTuple
 
-Mode = Literal["review", "dry-run", "replies"]
+# "command" is a comment command (answerable.commands), "local" a review of a
+# local diff (answerable.local).
+Mode = Literal["review", "dry-run", "replies", "command", "local"]
 
 
 class Result(StrEnum):
@@ -50,7 +52,9 @@ class ExitInputs:
     and someone else changed the reviewer's own reviews or comments (or that
     could not be checked).  ``skipped`` is set when a skip rule
     (:mod:`answerable.skip`) held and no review ran; it is ignored in
-    replies mode, which is never skipped.  ``incomplete`` says the review
+    replies mode, which is never skipped.  ``carried_forward`` is set in
+    review mode when the verdict of the last review was carried forward
+    (:mod:`answerable.carry`) and no session ran.  ``incomplete`` says the review
     did not read the whole diff or a pass stopped at a cap; it fails only
     with ``fail_on_incomplete``.  With ``observe`` neither findings nor an
     incomplete review fail the run; with ``fail_on_new_findings`` off,
@@ -64,6 +68,7 @@ class ExitInputs:
     blocking_unanswered: int = 0
     tampered: bool = False
     skipped: bool = False
+    carried_forward: bool = False
     error_allowed: bool = False
     withheld: int = 0
     incomplete: bool = False
@@ -88,7 +93,8 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
        the run passes (``error-allowed``).
     2. In replies mode, tampering that ``tamper-check: fail`` fails on
        fails (``failed-error``).
-    3. A skipped review passes (``skipped``).
+    3. A skipped review passes (``skipped``), and so does a review whose
+       verdict was carried forward (``carried-forward``).
     4. A blocking finding posted, reopened or (dry run) about to be fails
        (``failed-findings``) unless ``fail_on_new_findings`` is off; in
        replies mode a blocking unanswered finding fails
@@ -112,6 +118,8 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
         return ExitDecision(1, Result.FAILED_ERROR)
     if inputs.skipped and inputs.mode != "replies":
         return ExitDecision(0, Result.SKIPPED)
+    if inputs.carried_forward and inputs.mode == "review":
+        return ExitDecision(0, Result.CARRIED_FORWARD)
     failure: Result | None = None
     if inputs.mode == "replies":
         if inputs.blocking_unanswered > 0:
