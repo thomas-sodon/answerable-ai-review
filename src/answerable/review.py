@@ -1357,9 +1357,10 @@ class PersistingFinding:
     *thread* that the defect persists, and unresolves it if resolved.  If
     *thread* no longer needs that and no longer holds the bug back (it is
     gone, or neither one of the reviewer's own finding threads nor linked to
-    an issue), the bug is posted as a new finding instead, and so is each
-    finding in *held*: the findings of this run the dedupe dropped as
-    duplicates of *thread* only because it was being reopened.
+    an issue by a link that holds the finding, :meth:`PRReviewer._link_holds`),
+    the bug is posted as a new finding instead, and so is each finding in
+    *held* the thread does not hold back: the findings of this run the dedupe
+    dropped as duplicates of *thread* only because it was being reopened.
     """
 
     finding: ReviewFinding
@@ -2309,10 +2310,12 @@ class PRReviewer:
         """Return ``True`` when *finding* re-raises *thread* and should reopen it.
 
         The thread must be one of the reviewer's own (:meth:`_is_own_thread`)
-        and resolved without an issue link (a linked issue already tracks
-        it), and the finding must be a ``bug`` by the severity the gate
-        judges it by (:func:`~answerable.policy.gate_severity`) — nits and
-        suggestions on a resolved thread are left alone.
+        and resolved with no link that holds the finding (:meth:`_link_holds`:
+        for a bug, only the reviewer's own "Tracked in #N" reply; a person's
+        link holds none, so the bug reopens this thread rather than being
+        posted beside it), and the finding must be a ``bug`` by the severity
+        the gate judges it by (:func:`~answerable.policy.gate_severity`) —
+        nits and suggestions on a resolved thread are left alone.
 
         Anyone else's thread is never reopened: a finding that lived only as
         a reply there would be gone once that thread's author deleted its
@@ -2321,7 +2324,7 @@ class PRReviewer:
         return (
             self._is_own_thread(thread, ctx)
             and thread.is_resolved
-            and not self._thread_has_issue_link(thread, ctx)
+            and not self._link_holds(finding, thread, ctx)
             and gate_severity(finding) == "bug"
         )
 
@@ -2333,8 +2336,9 @@ class PRReviewer:
         The code the thread was on changed, so a remediation run no longer
         acts on it.  A ``bug`` (by :func:`~answerable.policy.gate_severity`)
         found again there gets the "defect persists" reply, as on a resolved
-        thread — unless an issue link tracks it, or the reviewer's last reply
-        already says so.
+        thread — unless a link that holds it tracks the thread
+        (:meth:`_link_holds`: the reviewer's own "Tracked in #N" reply), or
+        the reviewer's last reply already says so.
 
         A thread whose last reply disputes the finding
         (:meth:`_dispute_counts`) escalates it to an issue first
@@ -2347,7 +2351,7 @@ class PRReviewer:
             not thread.is_resolved
             and thread.is_outdated
             and gate_severity(finding) == "bug"
-            and not self._thread_has_issue_link(thread, ctx)
+            and not self._link_holds(finding, thread, ctx)
             and self._last_reviewer_marker(thread, ctx) != _DEFECT_PERSISTS_MARKER
         )
 
@@ -2373,8 +2377,9 @@ class PRReviewer:
         severity, or no longer pre-existing — would otherwise pass both
         checks, so it gets the "defect persists" reply, which the replies
         check reads as a bug.  Not on an outdated thread
-        (:meth:`_should_raise_again` covers those), nor when an issue link
-        tracks the thread, nor when the reviewer's own last reply there
+        (:meth:`_should_raise_again` covers those), nor when a link that
+        holds the finding tracks the thread (:meth:`_link_holds`), nor when
+        the reviewer's own last reply there
         already says the defect persists (:meth:`_last_reviewer_marker`).
 
         Only those trusted facts make the thread block already.  A reply by
@@ -2393,7 +2398,7 @@ class PRReviewer:
         severity, pre = self._root_gate_facts(thread, ctx)
         if self.gate.blocks(severity, pre_existing=pre):
             return False
-        return not self._thread_has_issue_link(thread, ctx)
+        return not self._link_holds(finding, thread, ctx)
 
     def _reopen_thread(
         self,
@@ -2440,9 +2445,10 @@ class PRReviewer:
         * **new** — no matching thread of the reviewer's own
           (:meth:`_own_threads`); post as new inline comment.
         * **skip** — the matching thread is the reviewer's own and is open,
-          or resolved with an issue link, or the finding is not a bug.
+          or resolved with a link that holds the finding (:meth:`_link_holds`),
+          or the finding is not a bug.
         * **reopen** — the finding is a bug and the reviewer's own matching
-          thread is resolved without an issue link, or is open and outdated
+          thread is resolved without such a link, or is open and outdated
           (:meth:`_should_raise_again`); or the finding blocks where the
           reviewer's own open thread does not (:meth:`_now_blocks`);
           posting replies on it that the defect persists, and unresolves it
@@ -2508,12 +2514,13 @@ class PRReviewer:
             elif self._should_reopen(finding, thread, ctx):
                 reopen.append((finding, thread))
             else:
-                # Resolved with an issue link, or a nit/suggestion: only
-                # bug-severity findings reopen a resolved thread.
+                # Resolved with a link that holds the finding, or a
+                # nit/suggestion: only bug-severity findings reopen a
+                # resolved thread.
                 logger.info(
                     "Skipping %s '%s' in %s — resolved thread (%s)",
                     finding.severity, finding.title, finding.file,
-                    "issue link" if self._thread_has_issue_link(thread, ctx) else "not a bug",
+                    "issue link" if self._link_holds(finding, thread, ctx) else "not a bug",
                 )
                 skip.append(finding)
 
@@ -3214,8 +3221,9 @@ class PRReviewer:
 
         A thread holds it while the thread still carries the defect: one of
         the reviewer's own finding threads (:meth:`_is_own_finding_thread`),
-        a thread an issue link tracks (:meth:`_thread_has_issue_link`), or
-        one another finding of this run is reopening (in *reopening*).
+        a thread a link that holds the finding tracks (:meth:`_link_holds`:
+        for a bug, only the reviewer's own "Tracked in #N" reply), or one
+        another finding of this run is reopening (in *reopening*).
         Nothing else holds a bug: not a review summary, a conversation
         comment, nor anyone else's open thread.
 
@@ -3232,7 +3240,7 @@ class PRReviewer:
         if thread is not None and (
             thread.thread_id in reopening
             or self._is_own_finding_thread(thread, ctx)
-            or self._thread_has_issue_link(thread, ctx)
+            or self._link_holds(finding, thread, ctx)
         ):
             return True
         if gate_severity(finding) == "bug":
@@ -5011,8 +5019,9 @@ class PRReviewer:
 
         *thread* is one of the reviewer's own (:meth:`_is_own_thread`) and
         open, its last reply disputes the finding and counts
-        (:meth:`_dispute_counts`), and no reply that may link it names an
-        issue (:meth:`_thread_has_issue_link`).  On an outdated thread only a
+        (:meth:`_dispute_counts`), and no link that holds the finding tracks
+        it (:meth:`_link_holds`: for a bug, only the reviewer's own "Tracked
+        in #N" reply, as after an escalation).  On an outdated thread only a
         ``bug`` (by :func:`~answerable.policy.gate_severity`) is escalated:
         it is the only finding raised again there
         (:meth:`_should_raise_again`).
@@ -5022,7 +5031,7 @@ class PRReviewer:
             and not thread.is_resolved
             and not (thread.is_outdated and gate_severity(finding) != "bug")
             and self._dispute_counts(thread)
-            and not self._thread_has_issue_link(thread, ctx)
+            and not self._link_holds(finding, thread, ctx)
         )
 
     def _create_issue_for_disputed_finding(
@@ -5258,7 +5267,7 @@ class PRReviewer:
             return True
         # Mirror the just-posted reply into the in-memory thread state so
         # that any subsequent finding matching the same thread short-circuits
-        # via `_thread_has_issue_link` instead of creating a duplicate
+        # via `_link_holds` instead of creating a duplicate
         # issue and reply (#stale-issue-link guard).
         thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
         return True
@@ -5717,10 +5726,11 @@ class PRReviewer:
         An entry whose thread no longer needs reopening is skipped only while
         the thread still holds its bug back, as the dedupe judges it
         (:meth:`_holds_finding`): one of the reviewer's own finding threads,
-        or one an issue link tracks.  Gone, or anyone else's, it gates
-        nothing, so the finding is returned in *repost*, to be
-        posted as new.  So is each finding the entry *held*, whenever the
-        thread is not reopened and does not hold it back.
+        or one a link that holds the finding tracks (:meth:`_link_holds`).
+        Gone, or anyone else's, it gates nothing, so the finding is returned
+        in *repost*, to be posted as new.  So is each finding the entry
+        *held*, whenever the thread is not reopened and does not hold it
+        back.
         """
         if not persisting:
             return [], [], [], []
@@ -5751,8 +5761,9 @@ class PRReviewer:
             if thread is not None and reopens and issue is None:
                 reopen.append((finding, thread))
                 continue
+            own_record = thread is not None and self._is_own_finding_thread(thread, ctx)
             holds_thread = thread is not None and (
-                self._is_own_finding_thread(thread, ctx) or self._thread_has_issue_link(thread, ctx)
+                own_record or self._link_holds(finding, thread, ctx)
             )
             if issue is not None:
                 logger.info(
@@ -5782,8 +5793,10 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 repost.append(finding)
-            if not holds_thread:
-                repost.extend(entry.held)
+            repost.extend(
+                held for held in entry.held
+                if thread is None or not (own_record or self._link_holds(held, thread, ctx))
+            )
         return reopen, skip, filtered, repost
 
     def _recheck_disputed(

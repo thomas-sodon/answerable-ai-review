@@ -196,17 +196,31 @@ async def test_bug_repeating_the_reviewers_own_resolved_thread_is_persisting() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("node", [
-    _node("PRRT_issue", HUMAN, replies=("Tracked in #12",)),  # issue tracks it
-    _node("PRRT_issue", HUMAN, resolved=False, replies=("See #12",)),  # a maintainer's link
-])
-async def test_issue_linked_threads_are_plain_duplicates(node: dict[str, Any]) -> None:
+async def test_issue_linked_threads_are_plain_duplicates() -> None:
+    # The reviewer's own "Tracked in #N" reply: an issue tracks it.
+    node = _node("PRRT_issue", HUMAN, replies=("Tracked in #12",))
     result = await _dedupe(
         [node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}],
     )
     assert result.persisting == []
     assert len(result.duplicates) == 1
     assert result.findings == []
+
+
+@pytest.mark.asyncio
+async def test_a_maintainers_link_holds_only_a_nit() -> None:
+    # A person's link holds a nit or suggestion back, never a bug: the issue
+    # it names may be about anything (the hold audit's part (b)).
+    node = _node("PRRT_issue", HUMAN, resolved=False, replies=("See #12",))
+    result = await _dedupe(
+        [node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}],
+    )
+    assert result.persisting == [] and result.duplicates == []
+    assert [f.title for f in result.findings] == ["Division by zero"]
+    nit = await _dedupe(
+        [node], [_bug(severity="nit")], [{"id": 0, "existing": "T0", "reason": "r"}],
+    )
+    assert nit.persisting == [] and len(nit.duplicates) == 1 and nit.findings == []
 
 
 @pytest.mark.asyncio

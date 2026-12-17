@@ -231,9 +231,14 @@ class TestIssueLinks:
     def _resolved(self, *replies: dict[str, Any]) -> MagicMock:
         return _host([_node(_root(), *replies, resolved=True)])
 
-    def test_a_maintainers_explicit_link_keeps_the_thread_closed(self) -> None:
+    def test_a_maintainers_explicit_link_keeps_the_thread_closed_for_a_nit_only(self) -> None:
+        # A person's link holds a nit or suggestion back, never a bug (the hold
+        # audit's part (b)): the bug reopens the thread, as without the link,
+        # rather than being posted again beside it.
         host = self._resolved(comment_node("Tracked in #12", by=MAINTAINER))
         new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
+        new, skip, reopen = _categorize(host, _finding(severity="nit"))
         assert (new, len(skip), reopen) == ([], 1, [])
 
     @pytest.mark.parametrize("reply", [

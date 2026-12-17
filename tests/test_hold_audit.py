@@ -301,15 +301,94 @@ class TestIssueLinkHold:
         assert result.posted == [bug] and _reasons(result) == ["not-gating"]
 
     def test_a_maintainers_link_on_the_reviewers_resolved_thread_holds_no_bug(self) -> None:
-        # The thread-state step skips a bug found again on a resolved thread
-        # with a link; a resolved thread never holds a bug, and a person's
-        # link holds none either.
+        # A resolved thread never holds a bug, and a person's link holds none
+        # either: the bug found again there reopens that very thread, as
+        # without the link, rather than being posted beside it.
         node = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
         host = _host([node])
         bug = _bug()
         result = _post(host, [bug])
-        assert result.posted == [bug] and _reasons(result) == ["not-gating"]
-        assert result.audited[0].step == "existing-thread" and result.skipped == []
+        assert result.reopened == [bug] and result.posted == [] and result.audited == []
+        host.reply_to_review_comment.assert_called_once()
+        assert host.reply_to_review_comment.call_args.args[1:2] == (100,)
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_called_once_with("PRRT_0")
+
+    def test_a_bug_a_maintainer_keeps_linking_is_reopened_not_posted_again(self) -> None:
+        # Each run used to post the bug as a new thread beside the linked
+        # one; once that one was resolved too, the next run posted a third.
+        # The title matcher keeps choosing the oldest thread, which is now
+        # reopened every time, so no thread is added.
+        linked = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
+        posted_beside = _node("PRRT_1", comment_id=101, resolved=True, resolved_by=PR_AUTHOR)
+        host = _host([linked, posted_beside])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.reopened == [bug] and result.posted == [] and result.audited == []
+        assert host.reply_to_review_comment.call_args.args[1:2] == (100,)
+        host.unresolve_review_thread.assert_called_once_with("PRRT_0")
+
+    def test_a_maintainers_link_on_the_reviewers_outdated_thread_holds_no_bug(self) -> None:
+        node = _node(outdated=True, replies=(("see #12", MAINTAINER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [] and result.audited == []
+        host.reply_to_review_comment.assert_called_once()
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_not_called()
+
+    def test_a_maintainers_link_on_the_reviewers_resolved_thread_still_holds_a_nit(self) -> None:
+        node = _node(body=OWN_NIT, resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
+        host = _host([node])
+        nit = _nit()
+        result = _post(host, [nit])
+        assert result.posted == [] and result.reopened == [] and result.skipped == [nit]
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_a_maintainers_link_on_a_disputed_thread_does_not_stop_the_escalation(self) -> None:
+        # The dispute answers the thread for the replies check; only the issue
+        # the escalation files keeps the bug tracked, and a person's link holds
+        # no bug in its place.
+        node = _node(replies=(("see #12", MAINTAINER), ("Could not prove this defect: x is never 0.", MAINTAINER)))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        host.create_issue.assert_called_once()
+        assert result.disputed == [bug] and result.posted == [] and result.audited == []
+        assert host.reply_to_review_comment.call_args.args[2].startswith("Tracked in #99")
+
+    def test_a_persisting_bug_on_a_thread_only_a_maintainer_links_is_reopened(self) -> None:
+        # The dedupe's persisting entry, re-checked at posting time.
+        node = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
+        host = _host([node])
+        bug = _bug("Divide by zero when x is 0")
+        persisting = PersistingFinding(finding=bug, thread=_thread(node), existing="T0", reason="same")
+        result = _post(host, persisting=[persisting])
+        assert result.reopened == [bug] and result.posted == [] and result.audited == []
+        host.unresolve_review_thread.assert_called_once_with("PRRT_0")
+
+    def test_a_persisting_bug_on_someone_elses_thread_a_maintainer_links_is_posted(self) -> None:
+        # Not the reviewer's thread to reopen, and a person's link holds no
+        # bug: posted as new by the re-check itself, and so is each finding
+        # the entry held only because that thread was being reopened.
+        node = _node(by=OUTSIDER, body="Careful: x / 0 raises.", replies=(("see #12", MAINTAINER),))
+        host = _host([node])
+        bug, other = _bug(), _bug("Unchecked divide when computing z", line=4)
+        persisting = PersistingFinding(
+            finding=bug, thread=_thread(node), existing="T0", reason="same", held=[other],
+        )
+        result = _post(host, persisting=[persisting], duplicates=[_dup(other, by=OUTSIDER, node=node)])
+        assert result.posted == [bug, other] and result.reopened == [] and result.audited == []
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_reviewers_own_tracked_reply_still_holds_the_bug(self) -> None:
+        node = _node(resolved=True, resolved_by=PR_AUTHOR, replies=(("Tracked in #12", REVIEWER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.posted == [] and result.reopened == [] and result.skipped == [bug]
+        host.reply_to_review_comment.assert_not_called()
 
 
 class TestReviewBodyHold:

@@ -767,9 +767,10 @@ different severity, folded into a broader comment, or already resolved.
 - Duplicates are not posted. They are logged with the existing item they
   repeat, and `--dry-run` prints them under *Already raised on the PR*.
 - **A bug that repeats one of the reviewer's own resolved threads** (no
-  issue link) is not dropped: the finding was verified against the current
+  *Tracked in #N* reply of the reviewer's own: an issue link by a person
+  holds no bug) is not dropped: the finding was verified against the current
   code, so that thread's defect was never fixed. At posting time the thread
-  is re-checked — still there, still resolved, still no issue link, and no
+  is re-checked — still there, still resolved, still no such reply, and no
   open issue tracking the finding — and then gets a reply that the defect
   persists and is unresolved. One reply per thread. `--dry-run` prints these
   under *Still broken on resolved threads (would reopen)*; they fail the run
@@ -791,7 +792,7 @@ different severity, folded into a broader comment, or already resolved.
   check, the dedupe dropped only because that thread was being reopened. Both
   go through the usual posting rules (issue filter, thread skip).
 - **A bug that repeats one of the reviewer's own open, outdated threads**
-  (no issue link, the reviewer's last reply on it is not already the
+  (no *Tracked in #N* reply of the reviewer's own, the reviewer's last reply on it is not already the
   *defect persists* one, and its last reply does not dispute the finding)
   is not dropped either: an outdated thread no longer gates, so the thread
   gets the *defect persists* reply at posting time, after the same
@@ -803,7 +804,8 @@ different severity, folded into a broader comment, or already resolved.
   filed.
 - **A finding that repeats one of the reviewer's own open finding threads
   whose last reply disputes it** (*Could not prove this defect*, from
-  someone [`answer-authors`](#gate-policy) counts, and no issue link) is
+  someone [`answer-authors`](#gate-policy) counts, and no issue link that
+  holds it: for a bug, only the reviewer's own *Tracked in #N* reply) is
   escalated to an issue at posting time, as when the title matcher ties it
   to the thread (see [De-duplication rules](#de-duplication-rules)): on an
   outdated thread only a bug, and a nit or suggestion there is dropped as a
@@ -822,7 +824,8 @@ different severity, folded into a broader comment, or already resolved.
   skipped. `--dry-run` prints these under *Disputed on its thread (a real
   run escalates it to an issue)*.
 - **A finding that repeats one of the reviewer's own open threads the gate
-  judges non-blocking** (not outdated, no issue link, and the reviewer's last
+  judges non-blocking** (not outdated, no issue link that holds the finding
+  (for a bug, only the reviewer's own *Tracked in #N* reply), and the reviewer's last
   reply on it is not already the *defect persists* one), while the finding
   itself fails the check, gets the same *defect persists* reply after the
   same re-check (see [De-duplication rules](#de-duplication-rules)).
@@ -1391,8 +1394,10 @@ honest:
   not a bot, not the reviewer and not the pull request's author, edited by
   nobody else; a thread of theirs, or a reply on one, must be at the
   finding's place. Or a thread at its place that such a person's reply
-  links to an issue: a bug found again there is posted, even on the
-  reviewer's own resolved thread, which a step skipped for its link.
+  links to an issue. The steps hold a bug back by the same rule: a bug
+  found again on such a thread of the reviewer's own is raised again on
+  that thread, as without the link (a resolved one gets the *defect
+  persists* reply and is unresolved), rather than posted beside it.
 - **An issue.** An open issue that tracks the finding (as above; the audit
   reads them for a finding nothing else holds, as the issue filter would
   have had the finding reached it), or one this run filed for it when it
@@ -2335,8 +2340,8 @@ Before posting, the reviewer filters findings against the PR's current state:
   dropped (see [Trust and markers](#trust-and-markers));
 - findings matching one of the reviewer's own review threads (by title, and
   within 5 lines of a thread that is not outdated; see
-  [Trust and markers](#trust-and-markers)) are skipped — except a bug-severity finding whose thread was resolved without an issue
-  link while the problem is still there: the reviewer replies on it that the
+  [Trust and markers](#trust-and-markers)) are skipped — except a bug-severity finding whose thread was resolved without the
+  reviewer's own *Tracked in #N* reply while the problem is still there (an issue link by a person holds no bug): the reviewer replies on it that the
   defect persists and unresolves the thread, and so does one of its own
   resolved threads that the
   [dedupe session](#dedupe-against-existing-feedback) matches a bug to. A
@@ -2357,8 +2362,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   and matches the reviewer's own open thread that is not outdated, but that
   the replies check judges non-blocking (its root recorded a lower severity,
   or pre-existing under `pre-existing: non-blocking`), gets the same reply,
-  unless an issue link tracks the thread or the reviewer's last reply there
-  already says the defect persists. A reply by anyone else that starts like
+  unless an issue link that holds the finding tracks the thread (for a bug,
+  only the reviewer's own *Tracked in #N* reply) or the reviewer's last reply
+  there already says the defect persists. A reply by anyone else that starts like
   that one does not count here. The replies check reads the reviewer's reply
   as a bug, so the thread blocks and counts as unanswered until someone
   replies, and the review fails as for a newly posted finding;

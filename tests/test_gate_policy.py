@@ -1509,16 +1509,23 @@ class TestFoundAgainOnANonBlockingThread:
         host.reply_to_review_comment.assert_not_called()
 
     def test_a_maintainers_link_does_not_hold_the_bug_back(self) -> None:
-        # Not raised again on the linked thread; but a person's link holds no
-        # bug (the hold audit's part (b)), and the thread's root passes the
-        # check, so the bug is posted.
-        host, result = self._post(
-            _root("suggestion"), _finding(), _reply("Tracked in #12", by=MAINTAINER), fail_on="bug",
-        )
-        assert result.reopened == [] and result.skipped == []
-        host.reply_to_review_comment.assert_not_called()
-        assert [(a.step, a.reason) for a in result.audited] == [("existing-thread", "not-gating")]
+        # A person's link holds no bug (the hold audit's part (b)), so the bug
+        # is raised again on that thread, as without the link, rather than
+        # posted beside it as a second thread.
+        root = _root("suggestion")
+        link = _reply("Tracked in #12", by=MAINTAINER)
+        host, result = self._post(root, _finding(), link, fail_on="bug")
+        assert result.reopened and result.posted == [] and result.audited == []
+        assert _posted_bodies(host) == []
+        pr, comment_id, body = host.reply_to_review_comment.call_args.args
+        assert (pr, comment_id) == (1, 100) and body.startswith(_DEFECT_PERSISTS_MARKER)
         assert cli._blocking(Settings().replace(fail_on="bug"), result.posted, result.reopened)
+
+    def test_the_reviewers_own_tracked_reply_holds_the_bug_back(self) -> None:
+        tracked = _reply("Tracked in #12 \u2014 this finding was disputed on the thread.", by=REVIEWER)
+        host, result = self._post(_root("suggestion"), _finding(), tracked, fail_on="bug")
+        assert result.reopened == [] and result.posted == [] and result.skipped
+        host.reply_to_review_comment.assert_not_called()
 
     def test_once_raised_again_it_is_not_raised_again(self) -> None:
         root = _root("suggestion")
