@@ -572,6 +572,13 @@ last entry's checks pass, so an earlier pull request whose own replies check
 failed in the queue (an answer was deleted or edited while it waited) merges
 too.
 
+Mergify's in-place checks re-run the pull request's own checks and need
+nothing more. Mergify's draft-PR queues are not handled: there the queue runs
+your `pull_request` workflows on a draft pull request from a
+`mergify/merge-queue/` branch, so the review job would review Mergify's draft
+pull request. Skip that job when `github.head_ref` starts with
+`mergify/merge-queue/`, or use in-place checks.
+
 ## Team instructions and context
 
 The review and verification prompts can carry the team's instructions. They
