@@ -3372,8 +3372,15 @@ class PRReviewer:
             # A reply set apart from its thread holds nothing back as that
             # thread, nor reopens it; the thread is only kept open (claimed).
             on_thread = thread or feedback.replies.get(existing_id)
+            # Only a thread in the finding's file escalates or reopens it: the
+            # dedupe session's choice of one in another file would put the
+            # finding's "Tracked in #N" link, or its "defect persists" reply
+            # (which names no file), on another file's thread, and the link
+            # would then count as tracking that thread's own finding.
+            in_file = thread is not None and thread.path == finding.file
             if (
                 thread is not None
+                and in_file
                 and self._is_own_finding_thread(thread, ctx)
                 and self._escalates(finding, thread, ctx)
             ):
@@ -3397,6 +3404,7 @@ class PRReviewer:
                 continue
             if (
                 thread is not None
+                and in_file
                 and thread.thread_id not in reopening
                 and (
                     self._should_reopen(finding, thread, ctx)
@@ -4760,7 +4768,8 @@ class PRReviewer:
         ctx = self._trust_context(pr_number)
         tracker: IssueTracker | None = None
         for finding, thread in matched:
-            if self._escalates(finding, thread, ctx):
+            # Only a thread in the finding's file escalates it (_dedupe).
+            if self._escalates(finding, thread, ctx) and thread.path == finding.file:
                 if tracker is None:
                     tracker = self._issue_tracker(pr_number)
                 if self._escalate(pr_number, finding, thread, ctx, tracker):
@@ -5270,7 +5279,12 @@ class PRReviewer:
         for entry in persisting:
             finding = entry.finding
             thread = by_id.get(entry.thread.thread_id)
-            reopens = thread is not None and (
+            # The dedupe session chose the thread: one in another file is not
+            # the finding's (the "defect persists" reply names no file), so it
+            # is neither reopened nor holds the finding back; the finding is
+            # posted as new.
+            covers = thread is not None and thread.path == finding.file
+            reopens = thread is not None and covers and (
                 self._should_reopen(finding, thread, ctx)
                 or self._raises_own_again(finding, thread, ctx)
                 or self._now_blocks(finding, thread, ctx)
@@ -5278,9 +5292,10 @@ class PRReviewer:
             if thread is not None and reopens and self._tracking_issue(finding, tracker) is None:
                 reopen.append((finding, thread))
                 continue
-            holds = thread is not None and (
+            holds_thread = thread is not None and (
                 self._is_own_finding_thread(thread, ctx) or self._thread_has_issue_link(thread, ctx)
             )
+            holds = covers and holds_thread
             if reopens:
                 logger.info(
                     "Not reopening thread for '%s' in %s — tracked by open issue",
@@ -5294,6 +5309,13 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 skip.append(finding)
+            elif thread is not None and not covers:
+                logger.info(
+                    "Not reopening thread for '%s' in %s — the thread the dedupe "
+                    "matched it to is in another file; posting it as new",
+                    finding.title, finding.file,
+                )
+                repost.append(finding)
             else:
                 logger.info(
                     "Not reopening thread for '%s' in %s — it is gone or open now, and "
@@ -5301,7 +5323,7 @@ class PRReviewer:
                     finding.title, finding.file,
                 )
                 repost.append(finding)
-            if not holds:
+            if not holds_thread:
                 repost.extend(entry.held)
         return reopen, skip, filtered, repost
 
@@ -5347,12 +5369,14 @@ class PRReviewer:
                 thread is not None
                 and self._is_own_finding_thread(thread, ctx)
                 and self._escalates(entry.finding, thread, ctx)
+                and thread.path == entry.finding.file
             ):
                 escalate.append((entry.finding, thread))
                 continue
             logger.info(
-                "Not escalating '%s' in %s — its thread is gone or no longer ends "
-                "with a dispute; rechecking it as a persisting finding",
+                "Not escalating '%s' in %s — its thread is gone, no longer ends "
+                "with a dispute, or is in another file; rechecking it as a "
+                "persisting finding",
                 entry.finding.title, entry.finding.file,
             )
             persisting.append(PersistingFinding(
