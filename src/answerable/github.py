@@ -179,6 +179,28 @@ class IssueRecord:
     title_by: Actor | None
 
 
+@dataclass(frozen=True)
+class IssueRef:
+    """An issue a pull request says it closes: its number and its repository
+    (``owner/name`` as GitHub gives it)."""
+
+    number: int
+    repo: str
+
+
+@dataclass(frozen=True)
+class IssueText:
+    """An issue's title and body, as its author wrote them (``""`` when absent)."""
+
+    number: int
+    title: str
+    body: str
+
+
+# Most issues a pull request closes that are read (GitHub's own list).
+MAX_CLOSING_ISSUES = 25
+
+
 # Most pages (of up to 100 items) one paginated read follows.  A read that
 # would need more fails closed (GitHubError) rather than act on part of the data.
 MAX_PAGES = 50
@@ -228,6 +250,12 @@ _OPEN_ISSUES_QUERY = (
     f"{_PAGE_INFO} nodes{{number title body {_EDIT_FIELDS} labels(first:50){{nodes{{name}}}} "
     f"timelineItems(itemTypes:[RENAMED_TITLE_EVENT],last:1){{nodes{{... on RenamedTitleEvent{{actor{_ACTOR}}}}}}}"
     "}}}}"
+)
+_CLOSING_ISSUES_QUERY = (
+    "query($owner:String!,$repo:String!,$pr:Int!){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
+    f"closingIssuesReferences(first:{MAX_CLOSING_ISSUES}){{nodes{{number repository{{nameWithOwner}}}}}}"
+    "}}}"
 )
 # A person's login, as the permission endpoint takes it.
 _USER_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")
@@ -334,6 +362,10 @@ class CodeHost(Protocol):
     def get_pr_files(self, pr_number: int) -> PRFileList: ...
 
     def get_pr_commits(self, pr_number: int) -> list[CommitRecord]: ...
+
+    def get_closing_issue_refs(self, pr_number: int) -> list[IssueRef]: ...
+
+    def get_issue(self, number: int) -> IssueText: ...
 
 
 # Largest file get_file_text returns by default.
@@ -991,6 +1023,55 @@ class GitHubClient:
         allowed = isinstance(perms, dict) and perms.get("push") is True
         self._push[name] = allowed
         return allowed
+
+    def get_closing_issue_refs(self, pr_number: int) -> list[IssueRef]:
+        """The issues the PR says it closes (``closingIssuesReferences``), at most
+        :data:`MAX_CLOSING_ISSUES`, with the repository of each.
+
+        Raises :class:`GitHubError` on a failed read.
+        """
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError("No valid owner/repo configured")
+        owner, repo = parts
+        data = self._graphql(
+            _CLOSING_ISSUES_QUERY, {"owner": owner, "repo": repo, "pr": pr_number},
+            f"the issues PR #{pr_number} closes",
+        )
+        repository = data.get("repository")
+        pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+        refs = pull.get("closingIssuesReferences") if isinstance(pull, dict) else None
+        nodes = refs.get("nodes") if isinstance(refs, dict) else None
+        if not isinstance(nodes, list):
+            raise GitHubError(f"Could not read the issues PR #{pr_number} closes")
+        found: list[IssueRef] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            number = node.get("number")
+            repository = node.get("repository")
+            name = repository.get("nameWithOwner") if isinstance(repository, dict) else None
+            if isinstance(number, int) and not isinstance(number, bool) and isinstance(name, str):
+                found.append(IssueRef(number=number, repo=name))
+        return found
+
+    def get_issue(self, number: int) -> IssueText:
+        """Issue *number* of this repository: its title and body (REST ``issues/{n}``).
+
+        Raises :class:`GitHubError` on a failed read.
+        """
+        repo = self._require_repo()
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise GitHubError("Not an issue number")
+        data = self._api_json(f"repos/{repo}/issues/{number}")
+        if not isinstance(data, dict):
+            raise GitHubError(f"Could not read issue #{number}")
+        title, body = data.get("title"), data.get("body")
+        return IssueText(
+            number=number,
+            title=title if isinstance(title, str) else "",
+            body=body if isinstance(body, str) else "",
+        )
 
     def get_pr_review_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's submitted reviews, oldest first.

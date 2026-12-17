@@ -18,7 +18,7 @@ from answerable.sanitize import (
     clean_model_text,
     has_token,
 )
-from answerable.settings import Settings
+from answerable.settings import FILE_OFF, Settings
 
 # Characters that make code read differently from how it runs (Trojan Source).
 _BIDI_AND_INVISIBLE = frozenset(
@@ -40,11 +40,17 @@ class OutputPolicy:
     @classmethod
     def from_settings(cls, settings: Settings) -> OutputPolicy:
         """The GitHub host and ``allowed_link_domains`` for links;
-        ``sensitive_paths`` and ``config_path`` added to the built-in sensitive paths."""
+        ``sensitive_paths``, ``config_path`` and the instructions and learnings
+        files added to the built-in sensitive paths."""
         host = github_host(settings).split(":", 1)[0]
         hosts = frozenset({host, *(h.lower() for h in settings.get_list("allowed_link_domains"))})
+        files = [
+            "/" + path.lstrip("/")
+            for path in (settings.get_str("instructions_file"), settings.get_str("learnings_file"))
+            if path and path != FILE_OFF
+        ]
         sensitive = sensitive_matcher(
-            settings.get_list("sensitive_paths"), settings.get_str("config_path"),
+            [*settings.get_list("sensitive_paths"), *files], settings.get_str("config_path"),
         )
         return cls(hosts=hosts, sensitive=sensitive)
 

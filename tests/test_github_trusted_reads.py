@@ -188,3 +188,76 @@ class TestPrMeta:
         client = GitHubClient(repo="o/r")
         with patch.object(client, "_run", return_value=_out("[]")), pytest.raises(GitHubError):
             client.get_pr_meta(7)
+
+
+def _closing(nodes: object) -> str:
+    return json.dumps({"data": {"repository": {"pullRequest": {
+        "closingIssuesReferences": {"nodes": nodes},
+    }}}})
+
+
+class TestClosingIssueRefs:
+    def test_reads_numbers_and_repositories(self) -> None:
+        from answerable.github import IssueRef
+
+        client = GitHubClient(repo="o/r")
+        nodes = [
+            {"number": 3, "repository": {"nameWithOwner": "o/r"}},
+            {"number": 9, "repository": {"nameWithOwner": "other/lib"}},
+            {"number": True, "repository": {"nameWithOwner": "o/r"}},  # not a number
+            {"number": 4},  # no repository
+            "junk",
+        ]
+        with patch.object(client, "_run", return_value=_out(_closing(nodes))) as run:
+            refs = client.get_closing_issue_refs(12)
+        assert refs == [IssueRef(3, "o/r"), IssueRef(9, "other/lib")]
+        cmd = run.call_args.args[0]
+        assert cmd[:3] == ["gh", "api", "graphql"]
+        assert "closingIssuesReferences(first:25)" in cmd[4]
+        assert cmd[cmd.index("-F"):cmd.index("-F") + 2] == ["-F", "pr=12"]
+
+    @pytest.mark.parametrize("stdout", [
+        json.dumps({"data": {"repository": None}}),
+        json.dumps({"data": {"repository": []}}),
+        json.dumps({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {}}}}}),
+        json.dumps({"errors": [{"message": "no"}], "data": {}}),
+        "not json",
+    ])
+    def test_a_malformed_reply_raises(self, stdout: str) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_out(stdout)), pytest.raises(GitHubError):
+            client.get_closing_issue_refs(12)
+
+    def test_needs_a_valid_repository(self) -> None:
+        with pytest.raises(GitHubError):
+            GitHubClient(repo="not a repo").get_closing_issue_refs(1)
+
+
+class TestGetIssue:
+    def test_reads_the_title_and_body(self) -> None:
+        from answerable.github import IssueText
+
+        client = GitHubClient(repo="o/r")
+        reply = json.dumps({"title": "Crash on empty input", "body": "Steps: ..."})
+        with patch.object(client, "_run", return_value=_out(reply)) as run:
+            issue = client.get_issue(7)
+        assert issue == IssueText(7, "Crash on empty input", "Steps: ...")
+        assert run.call_args.args[0] == ["gh", "api", "repos/o/r/issues/7"]
+
+    def test_a_missing_body_is_empty(self) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_out(json.dumps({"title": None, "body": None}))):
+            issue = client.get_issue(7)
+        assert (issue.title, issue.body) == ("", "")
+
+    @pytest.mark.parametrize("number", [0, -1, True, "7"])
+    def test_refuses_what_is_not_an_issue_number(self, number: object) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run") as run, pytest.raises(GitHubError):
+            client.get_issue(number)  # type: ignore[arg-type]
+        run.assert_not_called()
+
+    def test_a_reply_that_is_not_an_object_raises(self) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_out("[]")), pytest.raises(GitHubError):
+            client.get_issue(7)

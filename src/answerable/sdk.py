@@ -64,6 +64,10 @@ _STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
 # path on the machine. Without it the CLI allows reads inside the working
 # directory by itself and asks about any other path, symlinks resolved, and
 # "dontAsk" turns that question into a refusal.
+# Makes Claude Code load the CLAUDE.md files of added directories, whatever
+# setting_sources says; set to "0" for every session that has added directories.
+_ADD_DIR_CLAUDE_MD_VAR = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"
+
 _SESSION_LIMITS: Final[dict[str, Any]] = {
     "tools": list(READ_ONLY_TOOLS),
     "permission_mode": "dontAsk",
@@ -264,6 +268,8 @@ class QueryOptions:
     # The run's cost cap; each attempt reserves its share before it starts.
     budget: RunBudget | None = None
     budget_share: int = 1  # Sessions starting together that split the budget
+    # Directories outside cwd the session may read (checked context_paths only).
+    add_dirs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -456,6 +462,13 @@ async def query(
         expected_tools.add(_STRUCTURED_OUTPUT_TOOL)
     if opts.env:
         sdk_opts["env"] = dict(opts.env)
+    if opts.add_dirs:
+        # Readable without asking; _SESSION_LIMITS still applies (no settings
+        # or skills are loaded from them).  Claude Code would load their
+        # CLAUDE.md files when the job's environment sets this variable, so
+        # the session's copy says no.
+        sdk_opts["add_dirs"] = [str(d) for d in opts.add_dirs]
+        sdk_opts["env"] = {**sdk_opts.get("env", {}), _ADD_DIR_CLAUDE_MD_VAR: "0"}
 
     stderr_lines: list[str] = []
 

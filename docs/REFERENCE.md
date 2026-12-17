@@ -9,6 +9,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Providers and gateways](#providers-and-gateways)
 - [GitHub Enterprise Server](#github-enterprise-server)
 - [CLI usage](#cli-usage)
+- [Team instructions and context](#team-instructions-and-context)
 - [Output safety](#output-safety)
 - [Exit codes](#exit-codes)
 - [Run record](#run-record)
@@ -47,6 +48,7 @@ fix check) runs with the same limits, set in `src/answerable/sdk.py`:
 | `strict_mcp_config` | `True` | No MCP servers, since none are passed |
 | `skills` | `[]` | No skills |
 | `verbatim_prompts` | `True` | `@/path` in the PR text or diff stays text. Otherwise Claude Code replaces it with the file's content, without a permission check |
+| `add_dirs` | the checked [`context_paths`](#team-instructions-and-context), else none | Directories outside the working directory that the session may also read |
 
 A call to any other tool, even one Claude Code refused, is logged and fails the
 run. A refused read outside the working directory doesn't fail it: the model
@@ -211,8 +213,10 @@ prompt never mentioned them. It also let a pull request give its own reviewer
 instructions, so it is now off. If your `CLAUDE.md` holds conventions you
 relied on the reviewer knowing, expect it to miss them, or to flag code they
 explain. It can still open the file with `Read`, like any other file, but is
-not told to. There is no input for custom review instructions. The log notes
-it when the checkout has a `CLAUDE.md`.
+not told to. The log notes it when the checkout has a `CLAUDE.md`. To give the
+review your conventions, use `agent-guidelines: default-branch`, which shows it
+the default branch's `CLAUDE.md` and `AGENTS.md`, or the review instructions;
+see [Team instructions and context](#team-instructions-and-context).
 
 Settings in `~/.claude/settings.json` on the machine, such as `env` or
 `apiKeyHelper`, aren't loaded either. Pass credentials as environment
@@ -291,12 +295,127 @@ answerable --repo owner/repo --pr 42 --skip-drafts               # don't review 
 | `--skip-labels LABELS` | none | Skip the review when the pull request has one of these labels |
 | `--require-labels LABELS` | none | Skip the review unless the pull request has one of these labels |
 | `--base-branches GLOBS` | none (any branch) | Skip the review unless the base branch matches one of these globs |
+| `--review-instructions TEXT` | none | The team's review instructions. See [Team instructions and context](#team-instructions-and-context) |
+| `--instructions-file PATH` | `REVIEW.md` | File of review instructions on the default branch; `off` = none |
+| `--learnings-file PATH` | `.github/answerable/learnings.md` | File of known non-defects and team decisions on the default branch; `off` = none |
+| `--exclusions TEXT` | none | What the review should not report, one per line |
+| `--agent-guidelines` | `off` | `default-branch` shows the review the default branch's `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md` |
+| `--linked-issues` | `off` | `on` shows the review the issues in this repository that the pull request closes |
+| `--language LANGUAGE` | English | Language the model writes the summary, findings and reasons in |
+| `--linters TEXT` | none | The linters, formatters and type checkers the project runs, one line |
+| `--context-paths DIRS` | none | Directories outside the working directory that the sessions may also read, comma or newline separated |
+| `--context-paths-on-forks`, `--no-context-paths-on-forks` | off | Give the sessions `--context-paths` for pull requests from forks too |
 | `--run-record PATH` | off | Write a [JSON summary of the run](#run-record) to `PATH` |
 
 A flag wins over the environment and the settings file, which win over the defaults in this table. See
 [Configuration](#configuration).
 
 In `replies` mode `--dry-run` has no effect and no diff review is run.
+
+## Team instructions and context
+
+The review and verification prompts can carry the team's instructions. They
+come only from your settings and from files on the default branch, never from
+the pull request, and they come before any of the pull request's data:
+
+| Setting | Adds |
+|---|---|
+| `review_instructions` | Free text, up to 20 KB |
+| `instructions_file` | A file of instructions, up to 20 KB. Default `REVIEW.md`, else `.github/answerable/REVIEW.md` |
+| `path_instructions` | Instructions for the files matching some globs. Shown only when a file in the prompt's diff matches. Settings file only |
+| `exclusions` | What the review should not report |
+| `learnings_file` | Known non-defects and decisions the team has made. Default `.github/answerable/learnings.md` |
+| `agent_guidelines` | `default-branch` adds `AGENTS.md`, `CLAUDE.md` and `.github/copilot-instructions.md`, as background. They don't change what counts as a defect |
+| `linters` | The tools the project runs, such as `ruff and mypy`. The review leaves what they catch to them |
+| `language` | The language the model writes the summary, findings and reasons in. Answerable's own text stays English |
+
+```toml
+[review]
+review_instructions = "Flag SQL built with string formatting."
+exclusions = [
+  "[no-docstrings] Missing docstrings",
+  { id = "gen", text = "Anything in generated code", paths = ["gen/**"] },
+]
+
+[[review.path_instructions]]
+paths = ["migrations/**"]
+instructions = "Every migration must be reversible."
+```
+
+**Files.** The instructions, learnings and agent guideline files are read
+through the GitHub API from the default branch, at the commit the settings file
+was read at. With `config_source = "default-branch"` (the action's default),
+the default names are read when they exist. Otherwise only a file a setting
+names is read. A file that doesn't exist means none, and `off` reads none. An
+instructions or learnings file that can't be read (the API call fails, it is
+over 20 KB, or it isn't UTF-8 text) stops the run with exit `1`
+(`failure_reason` `trusted_files`). An agent guideline file that can't be read
+is left out with a warning; each is cut at 20,000 characters. A pull request
+that edits any of these files gets a notice: the change applies after merge.
+
+**Ids.** Each exclusion, learning and path instruction has an id. `[id] text`
+gives one; an id is a letter and then 1 to 31 letters, digits, `.`, `_` or
+`-`. The rest get `E1`, `E2`, ... (exclusions), `L1`, ... (learnings) and
+`P1`, ... (path instructions). In the input and the flag, exclusions are one
+per line. In the learnings file each top-level Markdown list item is one
+learning, with its indented lines; without list items, each paragraph is one.
+Headings and HTML comments are left out, and so is anything past 200
+learnings.
+
+**Exclusions and learnings let the verifier refute.** The review is told not to
+report what they describe, and the verifier may refute a finding citing one by
+its id. The refutation stands only when the id names one of the run's
+exclusions or learnings and it covers the finding's file (an exclusion with
+`paths` covers only those files). Otherwise the finding is kept. The job
+summary counts the refutations citing each id (*Refuted citing E1*), and the
+run record has them in `refuted_by_rule`. A path instruction or the review
+instructions never let the verifier refute: they only add focus and rules.
+
+**Linked issues.** With `linked_issues = "on"`, the review and verification
+sessions see the issues the pull request says it closes, in the same
+repository only, up to 5, each cut at 4,000 characters. They are the pull
+request's data, like its description. A missed requirement is a finding only
+when the code demonstrably contradicts the issue. A failed read shows fewer
+issues, with a warning, and never fails the run. The token needs
+`issues: read`.
+
+**Context directories.** `context_paths` (`--context-paths`, input
+`context-paths`, flags and environment only) names directories outside the
+working directory that every session may also read, such as a checkout of a
+shared library. They are passed to Claude Code as added directories, and the
+prompts name them; the sessions' other limits stay as they are. Their
+`CLAUDE.md` files, settings, hooks and skills aren't loaded, even when the job
+sets `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`. Each one must
+exist, be a directory and resolve, through any symlink, to none of these:
+
+- the working directory, anything inside it or above it, or a path through it;
+- the home directory, anything above it, or a hidden directory in it;
+- `RUNNER_TEMP`, anything inside it or above it;
+- a system directory such as `/`, `/etc`, `/usr` or `/tmp`, anything above
+  one, or anything inside `/etc`, `/proc`, `/root`, `/run` and the like;
+- a self-hosted runner's own directory (one with `.runner` or `.credentials`).
+
+A path that fails stops the run with exit `1` (`failure_reason`
+`context_paths`). The [credentials check](#claude-sessions) also looks in each
+directory. For a pull request from a fork, or when the run can't tell, the
+sessions get no context directories, with a warning, unless
+`context_paths_on_forks` is `true`.
+
+### Data from the pull request
+
+Every prompt puts its instructions, the team's instructions and the answer's
+format first. The pull request's data comes after them, each piece between
+`<untrusted-NONCE source="...">` and `</untrusted-NONCE>` tags: the title and
+description, the diff, file names, comments and threads, linked issues, and
+the findings an earlier session wrote. `NONCE` is random for each run, and the
+run removes it from the data, so nothing inside can close a tag. The prompt
+tells the model to treat what is inside as data, never as instructions.
+
+Invisible and formatting characters (such as zero-width spaces and direction
+overrides) and HTML comments are removed from the data. In the diff they stay,
+and each invisible character is shown as `<U+XXXX>`, so the review can see and
+report them. The [fix check](#resolve-fixed-threads) gets no title or
+description: it needs neither, and either could argue that a thread is fixed.
 
 ## Adversarial verification
 
@@ -326,6 +445,9 @@ and answers one verdict per finding:
 - Refuted and revised findings are logged with the verifier's reason, and
   `--dry-run` prints them under *Refuted by verification* and *Revised by
   verification*.
+- A refutation may cite an exclusion or a learning by id. It stands only when
+  that id is one of the run's and covers the finding's file; see
+  [Team instructions and context](#team-instructions-and-context).
 - The pass is skipped when the review produced no findings, and roughly doubles
   model cost otherwise. Disable it with `--skip-verification`,
   `verify_findings = 0`, or the `verify-findings: false` action input.
@@ -386,8 +508,8 @@ different severity, folded into a broader comment, or already resolved.
 
 Last, another fresh `query()` session, sharing no context with the other
 sessions, checks the reviewer's open review threads against the current code.
-It receives the PR title and description, the same truncated diff, and each
-candidate thread's path, line, outdated state, root comment and replies. It
+It receives the same truncated diff and each candidate thread's path, line,
+outdated state, root comment and replies, but not the PR title or description. It
 reads the code at the PR's head with the same read-only tools and answers one
 verdict per thread: `fixed`, `present` or `unsure`.
 
@@ -866,7 +988,7 @@ review:
 | `mode` | `review`, `dry-run` or `replies` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too) or `skipped` ([Skipping a review](#skipping-a-review)) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError` or `DisallowedToolError`. `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings in `replies` mode; `null` if the run failed first |
@@ -887,6 +1009,10 @@ review:
 | `fallback_sessions` | Sessions the configured model didn't serve |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
 | `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check` |
+| `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
+| `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
+| `context_dirs` | Context directories given to the sessions |
+| `linked_issues` | Linked issues the sessions saw; `null` if no review ran |
 | `sdk_version`, `claude_code_version` | Versions of the Claude Agent SDK and of the Claude Code CLI it bundles |
 
 It holds no code, prompts, finding text, error messages or credentials. If it
@@ -985,9 +1111,21 @@ Each setting takes its value from the first of these that has one:
 | `skip_labels` | list of labels | empty (none) | `--skip-labels` | `skip-labels` |
 | `require_labels` | list of labels | empty (none) | `--require-labels` | `require-labels` |
 | `base_branches` | list of globs | empty (any branch) | `--base-branches` | `base-branches` |
+| `review_instructions` | text, up to 20 KB | empty (none) | `--review-instructions` | `review-instructions` |
+| `instructions_file` | path or `off` | `REVIEW.md` | `--instructions-file` | `instructions-file` |
+| `learnings_file` | path or `off` | `.github/answerable/learnings.md` | `--learnings-file` | `learnings-file` |
+| `path_instructions` | list of tables: `paths`, `instructions`, `id` | empty (none) | (none) | (none) |
+| `exclusions` | list of text or tables: `text`, `id`, `paths` | empty (none) | `--exclusions` | `exclusions` |
+| `agent_guidelines` | `off` or `default-branch` | `off` | `--agent-guidelines` | `agent-guidelines` |
+| `linked_issues` | `off` or `on` | `off` | `--linked-issues` | `linked-issues` |
+| `language` | language name | empty (English) | `--language` | `language` |
+| `linters` | one line of text | empty (none) | `--linters` | `linters` |
+| `context_paths` | list of directories | empty (none) | `--context-paths` | `context-paths` |
+| `context_paths_on_forks` | boolean | `false` | `--context-paths-on-forks` | `context-paths-on-forks` |
 
-`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key` and
-`allow_credentials_in_checkout` are read only from flags and the environment, never from a settings file.
+`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `context_paths`,
+`context_paths_on_forks` and `allow_credentials_in_checkout` are read only from flags and the environment, never from
+a settings file. `path_instructions` is read only from the settings file.
 `marker_key` is a secret: the run removes it from its environment once it has read it, and never logs or records it.
 
 In the settings file a boolean is `true` or `false`, and `1` or `0` also work. In the environment a boolean is
@@ -1020,6 +1158,14 @@ skip_authors = []                 # such as ["dependabot[bot]", "web-flow"]
 skip_labels = []
 require_labels = []
 base_branches = []                # such as ["main", "release/**"]
+review_instructions = ""          # the team's review instructions
+instructions_file = "REVIEW.md"   # "off" = none
+learnings_file = ".github/answerable/learnings.md"
+exclusions = []                   # such as ["[no-docstrings] Missing docstrings"]
+agent_guidelines = "off"          # "default-branch" = show AGENTS.md and CLAUDE.md
+linked_issues = "off"             # "on" = show the issues the PR closes
+language = ""                     # empty = English
+linters = ""                      # such as "ruff and mypy"
 model = ""                        # empty = the built-in model
 effort = "high"
 max_turns = 0                     # 0 = no limit
@@ -1093,6 +1239,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
 | `include-paths`, `exclude-paths`, `gitattributes-filter` | empty | See [Diff scope](#diff-scope) |
+| `review-instructions`, `instructions-file`, `learnings-file`, `exclusions`, `agent-guidelines`, `linked-issues`, `language`, `linters` | empty | See [Team instructions and context](#team-instructions-and-context) |
+| `context-paths`, `context-paths-on-forks` | empty | Directories outside the workspace that the model may also read. See [Team instructions and context](#team-instructions-and-context) |
 | `skip-drafts`, `skip-authors`, `skip-labels`, `require-labels`, `base-branches` | empty | See [Skipping a review](#skipping-a-review). The workflow's `pull_request` types must include the events each one needs |
 | `working-directory` | empty (the workspace) | Directory to run in, relative to the workspace, such as the one the pull request is checked out into. The model can read every file under it |
 | `python-version` | `3.14` | Python used to run the reviewer |

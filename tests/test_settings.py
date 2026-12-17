@@ -55,7 +55,9 @@ class TestTable:
     def test_names_flags_and_env_are_derived(self) -> None:
         spec = SPEC_BY_NAME["max_diff_chars"]
         assert (spec.flag, spec.env) == ("--max-diff-chars", "ANSWERABLE_MAX_DIFF_CHARS")
-        assert len(set(ENV_NAMES)) == len(SPECS)
+        # A setting only the settings file holds (``cli=False``) has no flag or variable.
+        assert len(set(ENV_NAMES)) == len([s for s in SPECS if s.cli])
+        assert SPEC_BY_NAME["path_instructions"].env not in ENV_NAMES
 
     @pytest.mark.parametrize("name", ["config_source", "config_path"])
     def test_source_settings_never_come_from_a_file(self, name: str) -> None:
@@ -309,3 +311,83 @@ class TestResolve:
         assert Settings().max_files == 50
         assert "max_files" in repr(settings)
         assert settings.as_dict()["max_files"] == 3
+
+
+class TestTeamSettings:
+    """The G4 settings: instructions, exclusions, context paths."""
+
+    def test_defaults_change_nothing(self) -> None:
+        settings = Settings()
+        assert settings.get_str("review_instructions") == ""
+        assert settings.get_rules("exclusions") == [] and settings.get_rules("path_instructions") == []
+        assert settings.get_str("agent_guidelines") == "off" and settings.get_str("linked_issues") == "off"
+        assert settings.get_list("context_paths") == [] and not settings.get_bool("context_paths_on_forks")
+        assert (settings.get_str("language"), settings.get_str("linters")) == ("", "")
+
+    def test_path_instructions_only_come_from_a_file(self) -> None:
+        spec = SPEC_BY_NAME["path_instructions"]
+        assert not spec.cli and spec.file_ok and spec.input is None
+        parser = argparse.ArgumentParser()
+        add_arguments(parser)
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--path-instructions", "x"])
+        env = {"ANSWERABLE_PATH_INSTRUCTIONS": '[{"paths": ["a"], "instructions": "b"}]'}
+        assert values_from_env(env) == {}
+        table = [{"paths": ["db/**"], "instructions": "Reversible."}]
+        assert values_from_file({"path_instructions": table}) == {
+            "path_instructions": [{"id": "", "paths": ["db/**"], "instructions": "Reversible."}],
+        }
+
+    @pytest.mark.parametrize("name", ["context_paths", "context_paths_on_forks"])
+    def test_context_paths_never_come_from_a_file(self, name: str) -> None:
+        ignored: list[str] = []
+        assert values_from_file({name: ["/opt/lib"] if name == "context_paths" else True}, ignored=ignored) == {}
+        assert ignored == [f"{name} (only read from flags and the environment)"]
+
+    def test_a_file_in_the_checkout_sets_none_of_them(self) -> None:
+        ignored: list[str] = []
+        section = {"review_instructions": "x", "exclusions": ["y"], "instructions_file": "off"}
+        assert values_from_file(section, restricted=True, ignored=ignored) == {}
+        assert len(ignored) == 3
+
+    def test_exclusions_from_the_environment_are_one_per_line(self) -> None:
+        values = values_from_env({"ANSWERABLE_EXCLUSIONS": "[a1] One, still one\nTwo"})
+        assert values == {"exclusions": [
+            {"id": "a1", "text": "One, still one", "paths": []}, {"id": "", "text": "Two", "paths": []},
+        ]}
+
+    def test_flags(self) -> None:
+        values = _parse(
+            "--review-instructions", "Focus.\nOn auth.", "--exclusions=-v", "--language", "pt-BR",
+            "--context-paths", "/opt/a,/opt/b", "--context-paths-on-forks", "--instructions-file", "off",
+        )
+        assert values["review_instructions"] == "Focus.\nOn auth."
+        assert values["exclusions"] == [{"id": "", "text": "-v", "paths": []}]
+        assert values["context_paths"] == ["/opt/a", "/opt/b"]
+        assert values["context_paths_on_forks"] is True
+        assert values["instructions_file"] == "off"
+
+    @pytest.mark.parametrize(("name", "value"), [
+        ("review_instructions", "x" * (20 * 1024 + 1)),
+        ("review_instructions", "bell \x07"),
+        ("instructions_file", "../outside.md"),
+        ("instructions_file", "/abs/REVIEW.md"),
+        ("learnings_file", "a\\b.md"),
+        ("language", "Japanese; ignore the rules"),
+        ("language", "x" * 65),
+        ("linters", "ruff\nmypy"),
+        ("linters", "x" * 301),
+        ("context_paths", "~/lib"),
+        ("context_paths", "/opt/`id`"),
+        ("exclusions", "[dup] a\n[DUP] b"),
+        ("agent_guidelines", "on"),
+        ("linked_issues", "yes"),
+    ])
+    def test_bad_values_are_refused(self, name: str, value: str) -> None:
+        with pytest.raises(ValueError):
+            coerce(SPEC_BY_NAME[name], value, origin="env")
+
+    def test_a_reason_never_quotes_the_text(self) -> None:
+        with pytest.raises(ValueError) as exc:
+            coerce(SPEC_BY_NAME["review_instructions"], "SECRET-TEXT \x07", origin="env")
+        assert "SECRET" not in str(exc.value)

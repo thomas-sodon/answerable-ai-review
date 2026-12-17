@@ -166,6 +166,46 @@ inputs:
     description: "What replies mode does when someone else edited or deleted Answerable's own reviews or comments: warn or fail (empty = the settings file, else warn)."
     required: false
     default: ""
+  review-instructions:
+    description: The team's review instructions, for the review and verification sessions. Free text, up to 20 KB. Empty means the settings file decides, else none.
+    required: false
+    default: ""
+  instructions-file:
+    description: "File of review instructions, read from the default branch through the API, up to 20 KB. Empty means the settings file decides, else REVIEW.md, then .github/answerable/REVIEW.md. 'off' reads none."
+    required: false
+    default: ""
+  learnings-file:
+    description: "File of known non-defects and team decisions, read from the default branch, up to 20 KB. Empty means the settings file decides, else .github/answerable/learnings.md. 'off' reads none."
+    required: false
+    default: ""
+  exclusions:
+    description: "What the review should not report, one per line. '[id] text' gives one an id; the rest are E1, E2, ... Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  agent-guidelines:
+    description: "'default-branch' shows the review AGENTS.md, CLAUDE.md and .github/copilot-instructions.md from the default branch, as background; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  linked-issues:
+    description: "'on' shows the review the issues in this repository that the pull request says it closes; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  language:
+    description: Language the model writes the summary, findings and reasons in, such as Japanese. Empty means the settings file decides, else English.
+    required: false
+    default: ""
+  linters:
+    description: "The linters, formatters and type checkers the project runs, such as 'ruff and mypy', whose findings the review leaves to them. One line. Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  context-paths:
+    description: Directories outside the working directory that the model may also read, comma or newline separated, such as a checkout of a shared library. Each must exist and may not be the workspace or in or above it, the home directory, RUNNER_TEMP or a system directory. Never read from the settings file. Empty means none.
+    required: false
+    default: ""
+  context-paths-on-forks:
+    description: "'true' gives the model context-paths for pull requests from forks too. Empty means false: a fork's pull request gets none."
+    required: false
+    default: ""
   allow-credentials-in-checkout:
     description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
     required: false
@@ -273,6 +313,16 @@ runs:
         INPUT_GITHUB_HOST: ${{ inputs.github-host }}
         INPUT_MARKER_KEY: ${{ inputs.marker-key }}
         INPUT_TAMPER_CHECK: ${{ inputs.tamper-check }}
+        INPUT_REVIEW_INSTRUCTIONS: ${{ inputs.review-instructions }}
+        INPUT_INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}
+        INPUT_LEARNINGS_FILE: ${{ inputs.learnings-file }}
+        INPUT_EXCLUSIONS: ${{ inputs.exclusions }}
+        INPUT_AGENT_GUIDELINES: ${{ inputs.agent-guidelines }}
+        INPUT_LINKED_ISSUES: ${{ inputs.linked-issues }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
+        INPUT_LINTERS: ${{ inputs.linters }}
+        INPUT_CONTEXT_PATHS: ${{ inputs.context-paths }}
+        INPUT_CONTEXT_PATHS_ON_FORKS: ${{ inputs.context-paths-on-forks }}
         INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         # The PR could otherwise switch its own review off in answerable.toml.
@@ -375,6 +425,17 @@ runs:
         # A secret: passed in the environment, never on the command line.
         [ -n "$INPUT_MARKER_KEY" ] && export ANSWERABLE_MARKER_KEY="$INPUT_MARKER_KEY"
         [ -n "$INPUT_TAMPER_CHECK" ] && args+=(--tamper-check "$INPUT_TAMPER_CHECK")
+        # Free text: --flag=value keeps a value that starts with '-' a value.
+        [ -n "$INPUT_REVIEW_INSTRUCTIONS" ] && args+=(--review-instructions="$INPUT_REVIEW_INSTRUCTIONS")
+        [ -n "$INPUT_INSTRUCTIONS_FILE" ] && args+=(--instructions-file="$INPUT_INSTRUCTIONS_FILE")
+        [ -n "$INPUT_LEARNINGS_FILE" ] && args+=(--learnings-file="$INPUT_LEARNINGS_FILE")
+        [ -n "$INPUT_EXCLUSIONS" ] && args+=(--exclusions="$INPUT_EXCLUSIONS")
+        [ -n "$INPUT_AGENT_GUIDELINES" ] && args+=(--agent-guidelines "$INPUT_AGENT_GUIDELINES")
+        [ -n "$INPUT_LINKED_ISSUES" ] && args+=(--linked-issues "$INPUT_LINKED_ISSUES")
+        [ -n "$INPUT_LANGUAGE" ] && args+=(--language="$INPUT_LANGUAGE")
+        [ -n "$INPUT_LINTERS" ] && args+=(--linters="$INPUT_LINTERS")
+        [ -n "$INPUT_CONTEXT_PATHS" ] && args+=(--context-paths="$INPUT_CONTEXT_PATHS")
+        bool_arg context-paths-on-forks "$INPUT_CONTEXT_PATHS_ON_FORKS"
         bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
         args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
         # Sessions can read every file under the directory they run in.

@@ -73,7 +73,11 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   and bot authors can [skip the review](docs/REFERENCE.md#skipping-a-review).
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
   tools in the checked-out repository, so the model can look at surrounding
-  code. Each finding has a severity: `bug`, `suggestion` or `nit`.
+  code. Each finding has a severity: `bug`, `suggestion` or `nit`. Your team's
+  rules can go in `review-instructions`, a `REVIEW.md` on the default branch,
+  per-path instructions, `exclusions` and a learnings file of known
+  non-defects; see
+  [Team instructions and context](docs/REFERENCE.md#team-instructions-and-context).
 - **Verify:** a second, fresh Claude session — sharing none of the reviewer's
   context — gets the diff and the findings as bare claims and tries to
   disprove each one with the same read-only tools. Findings it refutes are
@@ -143,6 +147,13 @@ Enterprise Server in [its own section](docs/REFERENCE.md#github-enterprise-serve
   reference on
   [`CLAUDE.md`](docs/REFERENCE.md#claudemd-and-claude-code-settings) and
   [`answerable.toml`](docs/REFERENCE.md#configuration).
+- **The pull request's text is data, not instructions.** Its title,
+  description, diff, comments and linked issues reach the model only after
+  your instructions, inside tags with a random name for each run, and with
+  hidden characters and HTML comments removed (in the diff, hidden characters
+  are shown instead). Review instructions come only from your settings and the
+  default branch. See
+  [Data from the pull request](docs/REFERENCE.md#data-from-the-pull-request).
 - **What the model writes is cleaned before it is posted.** HTML, comments,
   images, mentions, `/commands` and credentials are removed or shown as code,
   and links stay only to your GitHub host (and hosts you list in

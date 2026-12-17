@@ -81,6 +81,9 @@ class TestDeclarations:
         "marker-key", "tamper-check",
         "include-paths", "exclude-paths", "gitattributes-filter",
         "skip-drafts", "skip-authors", "skip-labels", "require-labels", "base-branches",
+        "review-instructions", "instructions-file", "learnings-file", "exclusions",
+        "agent-guidelines", "linked-issues", "language", "linters", "context-paths",
+        "context-paths-on-forks",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -96,7 +99,8 @@ class TestDeclarations:
         ref = (ACTION.parent / "docs" / "REFERENCE.md").read_text(encoding="utf-8")
         for spec in SPECS:
             assert f"| `{spec.name}` |" in ref, spec.name
-            assert f"`{spec.flag}`" in ref, spec.flag
+            if spec.cli:  # a setting only the settings file holds has no flag
+                assert f"`{spec.flag}`" in ref, spec.flag
             if spec.input:
                 assert f"`{spec.input}`" in ref, spec.input
         report = RunReport()
@@ -411,3 +415,50 @@ class TestReproducibleInstall:
             ["git", "check-ignore", "-q", str(self.CONSTRAINTS)], cwd=ACTION.parent, check=False,
         )
         assert ignored.returncode != 0
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+class TestTeamInputs:
+    def test_free_text_stays_one_value_even_with_a_leading_dash(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, review_instructions="-x is a flag-looking line",
+            instructions_file="docs/R.md", learnings_file="off", exclusions="-v",
+            language="Japanese", linters="--fix-free linters",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--review-instructions=-x is a flag-looking line", "--instructions-file=docs/R.md",
+            "--learnings-file=off", "--exclusions=-v", "--language=Japanese",
+            "--linters=--fix-free linters",
+        ]
+
+    def test_multi_line_text_is_one_argument(self, tmp_path: Path) -> None:
+        code, lines, _ = _run(
+            tmp_path, stub='printf "%q\\n" "$@"',
+            review_instructions="Line one.\n- [x] Line two.", exclusions="[a1] One\n[b2] Two",
+        )
+        assert code == 0
+        assert "$'--review-instructions=Line one.\\n- [x] Line two.'" in lines
+        assert "$'--exclusions=[a1] One\\n[b2] Two'" in lines
+
+    def test_choices_and_context_paths(self, tmp_path: Path) -> None:
+        code, args, _ = _run(
+            tmp_path, agent_guidelines="default-branch", linked_issues="on",
+            context_paths="/opt/lib, /srv/shared", context_paths_on_forks="true",
+        )
+        assert code == 0
+        assert _flags(args)[4:] == [
+            "--agent-guidelines", "default-branch", "--linked-issues", "on",
+            "--context-paths=/opt/lib, /srv/shared", "--context-paths-on-forks",
+        ]
+        assert "--no-context-paths-on-forks" in _run(tmp_path, context_paths_on_forks="false")[1]
+        code, _, out = _run(tmp_path, context_paths_on_forks="yes")
+        assert code == 1 and "must be true, false or empty" in out
+
+    def test_empty_team_inputs_pass_nothing(self, tmp_path: Path) -> None:
+        _, args, _ = _run(tmp_path)
+        assert not [a for a in args if a.startswith((
+            "--review-instructions", "--instructions-file", "--learnings-file", "--exclusions",
+            "--agent-guidelines", "--linked-issues", "--language", "--linters", "--context-paths",
+            "--no-context-paths",
+        ))]

@@ -39,6 +39,8 @@ class SessionPlan:
     max_turns: int | None = None
     timeout_seconds: float | None = None
     env: Mapping[str, str] = field(default_factory=dict)
+    # Context directories every session may also read (answerable.contextdirs).
+    add_dirs: tuple[str, ...] = ()
 
     def model_for(self, kind: Pass) -> str:
         """The model a session of *kind* runs on."""
@@ -69,6 +71,7 @@ class SessionPlan:
             budget=budget if budget is not None and budget.limited else None,
             budget_share=max(share, 1),
             stats=stats,
+            add_dirs=self.add_dirs,
         )
 
 
@@ -83,8 +86,9 @@ def setting_problems(settings: Settings) -> list[str]:
     return problems
 
 
-def plan_sessions(settings: Settings) -> SessionPlan:
-    """The session plan for *settings*.
+def plan_sessions(settings: Settings, *, add_dirs: tuple[str, ...] = ()) -> SessionPlan:
+    """The session plan for *settings*; every session may also read *add_dirs*,
+    which must already be checked (:func:`answerable.contextdirs.resolve_context_dirs`).
 
     Raises :class:`SetupError` when the settings cannot work: a provider
     other than ``anthropic`` without ``model``, or ``fallback_model`` equal
@@ -107,6 +111,7 @@ def plan_sessions(settings: Settings) -> SessionPlan:
         max_turns=turns if turns > 0 else None,
         timeout_seconds=minutes * 60.0 if minutes > 0 else None,
         env=session_env(settings),
+        add_dirs=tuple(add_dirs),
     )
 
 

@@ -27,8 +27,10 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from answerable.identity import Actor, normalize_actor
+from answerable.rules import glob_problem, parse_exclusions, parse_path_instructions
 
-SettingType = Literal["int", "bool", "float", "str", "enum", "list"]
+# "rules" is a list of tables (:mod:`answerable.rules`), parsed by the spec's ``parse``.
+SettingType = Literal["int", "bool", "float", "str", "enum", "list", "rules"]
 
 ENV_PREFIX = "ANSWERABLE_"
 # Environment variables with a meaning of their own, which no setting may take.
@@ -93,14 +95,9 @@ def validate_link_hosts(values: list[str]) -> str | None:
 def validate_globs(values: list[str]) -> str | None:
     """Return why *values* is not a list of path globs, or ``None``."""
     for value in values:
-        if len(value) > 512:
-            return "has a glob longer than 512 characters"
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-            return "has a glob with a control character"
-        if "\\" in value:
-            return "has a glob with a backslash; use forward slashes"
-        if not value.strip("/"):
-            return "has an empty glob"
+        problem = glob_problem(value)
+        if problem:
+            return problem
     return None
 
 
@@ -150,6 +147,58 @@ def validate_marker_key(value: str) -> str | None:
     return None
 
 
+# Most UTF-8 bytes of free-text instructions (a flag, a variable or the settings file).
+MAX_INSTRUCTIONS_TEXT_BYTES = 20 * 1024
+# The word that turns a file setting off.
+FILE_OFF = "off"
+
+
+def _has_control(value: str, allowed: str = "") -> bool:
+    return any((ord(ch) < 32 and ch not in allowed) or ord(ch) == 127 for ch in value)
+
+
+def validate_instructions_text(value: str) -> str | None:
+    """Return why *value* is not usable as review instructions, or ``None``."""
+    if len(value.encode("utf-8")) > MAX_INSTRUCTIONS_TEXT_BYTES:
+        return f"longer than {MAX_INSTRUCTIONS_TEXT_BYTES // 1024} KB"
+    if _has_control(value, "\n\t\r"):
+        return "contains a control character"
+    return None
+
+
+def validate_file_setting(value: str) -> str | None:
+    """Return why *value* is neither ``off`` nor a plain relative path, or ``None``."""
+    return None if value == FILE_OFF else validate_repo_path(value)
+
+
+def validate_context_paths(values: list[str]) -> str | None:
+    """Return why *values* cannot name directories, or ``None``.
+
+    Only the form is checked here; :mod:`answerable.contextdirs` checks each
+    directory itself before the review starts.
+    """
+    for value in values:
+        if len(value) > 4096 or _has_control(value) or "`" in value:
+            return "has a path longer than 4096 characters, or with a control character or a backtick"
+        if value.startswith("~"):
+            return "has a path starting with ~, which is not expanded; give an absolute path"
+    return None
+
+
+def validate_language(value: str) -> str | None:
+    """Return why *value* is not empty or the name of a language, or ``None``."""
+    if len(value) > 64 or not all(ch.isalnum() or ch in " -_().,'" for ch in value):
+        return "not a language name such as Japanese or pt-BR (letters, spaces and - _ ( ) . , ')"
+    return None
+
+
+def validate_linters(value: str) -> str | None:
+    """Return why *value* is not one line of up to 300 characters, or ``None``."""
+    if len(value) > 300 or _has_control(value):
+        return "not one line of up to 300 characters"
+    return None
+
+
 def validate_base_url(value: str) -> str | None:
     """Return why *value* is not empty or an http(s) URL without credentials."""
     if not value:
@@ -180,7 +229,9 @@ class SettingSpec:
     ones honoured from a config file inside the checkout under GitHub
     Actions.  ``aliases`` are extra flags that set a fixed value, such as
     ``--skip-verification`` for ``--no-verify-findings``.  A ``secret``
-    value is never shown (:meth:`Settings.__repr__`).
+    value is never shown (:meth:`Settings.__repr__`).  A ``rules`` setting
+    is parsed by ``parse``.  With ``cli=False`` only a settings file sets
+    it: it has no flag and no environment variable.
     """
 
     name: str
@@ -195,6 +246,8 @@ class SettingSpec:
     validate: Callable[[Any], str | None] | None = None
     metavar: str | None = None
     secret: bool = False
+    parse: Callable[[Any], Any] | None = None
+    cli: bool = True
 
     @property
     def flag(self) -> str:
@@ -430,6 +483,89 @@ SPECS: tuple[SettingSpec, ...] = (
             "edited by someone else or its findings deleted: 'warn' (once) or 'fail'"
         ),
     ),
+    # -- Team instructions and context (answerable.instructions) --------------
+    SettingSpec(
+        "review_instructions", "str", "", input="review-instructions",
+        validate=validate_instructions_text, metavar="TEXT",
+        help=(
+            "The team's review instructions, for the review and verification "
+            "sessions (free text, up to 20 KB; never split)"
+        ),
+    ),
+    SettingSpec(
+        "instructions_file", "str", "REVIEW.md", input="instructions-file",
+        validate=validate_file_setting, metavar="PATH",
+        help=(
+            "File of review instructions read from the default branch, up to 20 KB; "
+            "the default also tries .github/answerable/REVIEW.md ('off' = none)"
+        ),
+    ),
+    SettingSpec(
+        "learnings_file", "str", ".github/answerable/learnings.md", input="learnings-file",
+        validate=validate_file_setting, metavar="PATH",
+        help=(
+            "File of known non-defects and team decisions read from the default "
+            "branch, up to 20 KB ('off' = none)"
+        ),
+    ),
+    SettingSpec(
+        "path_instructions", "rules", [], cli=False, parse=parse_path_instructions,
+        help=(
+            "Instructions for the files matching some globs: [[review.path_instructions]] "
+            "tables with paths, instructions and an optional id (settings file only)"
+        ),
+    ),
+    SettingSpec(
+        "exclusions", "rules", [], input="exclusions", parse=parse_exclusions, metavar="TEXT",
+        help=(
+            "What the review should not report, one per line; '[id] text' gives one "
+            "an id, else they are E1, E2, ... The verifier may refute a finding citing one"
+        ),
+    ),
+    SettingSpec(
+        "agent_guidelines", "enum", "off", input="agent-guidelines",
+        choices=("off", "default-branch"),
+        help=(
+            "'default-branch' shows the review and verification sessions AGENTS.md, "
+            "CLAUDE.md and .github/copilot-instructions.md from the default branch, "
+            "as background"
+        ),
+    ),
+    SettingSpec(
+        "linked_issues", "enum", "off", input="linked-issues", choices=("off", "on"),
+        help=(
+            "'on' shows the review and verification sessions the issues in this "
+            "repository that the pull request says it closes"
+        ),
+    ),
+    SettingSpec(
+        "language", "str", "", input="language", validate=validate_language,
+        metavar="LANGUAGE",
+        help=(
+            "Language the model writes the summary, findings and reasons in, such as "
+            "Japanese (empty = English)"
+        ),
+    ),
+    SettingSpec(
+        "linters", "str", "", input="linters", validate=validate_linters, metavar="TEXT",
+        help=(
+            "The linters, formatters and type checkers the project runs, whose findings "
+            "the review leaves to them, such as 'ruff and mypy' (one line)"
+        ),
+    ),
+    # -- Context directories (flags and environment only) ----------------------
+    SettingSpec(
+        "context_paths", "list", [], file_ok=False, input="context-paths",
+        validate=validate_context_paths, metavar="DIRS",
+        help=(
+            "Directories outside the working directory that the sessions may also read, "
+            "such as a checkout of a shared library (comma or newline separated)"
+        ),
+    ),
+    SettingSpec(
+        "context_paths_on_forks", "bool", False, file_ok=False, input="context-paths-on-forks",
+        help="Give the sessions context-paths for pull requests from forks too",
+    ),
     # -- Safety (flags and environment only) ---------------------------------
     SettingSpec(
         "allow_credentials_in_checkout", "bool", False, file_ok=False,
@@ -444,7 +580,7 @@ SPECS: tuple[SettingSpec, ...] = (
 SPEC_BY_NAME: dict[str, SettingSpec] = {spec.name: spec for spec in SPECS}
 LEGACY_KEYS: tuple[str, ...] = tuple(spec.name for spec in SPECS if spec.legacy)
 # Every ANSWERABLE_* variable a setting reads (tests clear them all).
-ENV_NAMES: tuple[str, ...] = tuple(spec.env for spec in SPECS)
+ENV_NAMES: tuple[str, ...] = tuple(spec.env for spec in SPECS if spec.cli)
 
 
 def _check_table(specs: Sequence[SettingSpec]) -> None:
@@ -452,10 +588,12 @@ def _check_table(specs: Sequence[SettingSpec]) -> None:
     names = [spec.name for spec in specs]
     if len(set(names)) != len(names):
         raise AssertionError("duplicate setting name")
-    flags = [spec.flag for spec in specs] + [alias for spec in specs for alias, _ in spec.aliases]
+    flags = [spec.flag for spec in specs if spec.cli] + [
+        alias for spec in specs for alias, _ in spec.aliases
+    ]
     if len(set(flags)) != len(flags):
         raise AssertionError("duplicate setting flag")
-    clash = RESERVED_ENV_NAMES & {spec.env for spec in specs}
+    clash = RESERVED_ENV_NAMES & {spec.env for spec in specs if spec.cli}
     if clash:
         raise AssertionError(f"setting env name clashes with {sorted(clash)}")
     for spec in specs:
@@ -463,6 +601,10 @@ def _check_table(specs: Sequence[SettingSpec]) -> None:
             raise AssertionError(f"bad setting name {spec.name!r}")
         if (spec.type == "enum") != bool(spec.choices):
             raise AssertionError(f"{spec.name}: choices go with enum settings only")
+        if (spec.type == "rules") != (spec.parse is not None):
+            raise AssertionError(f"{spec.name}: parse goes with rules settings only")
+        if not spec.cli and (spec.input or spec.aliases or not spec.file_ok):
+            raise AssertionError(f"{spec.name}: a file-only setting has no input or alias")
         coerce(spec, spec.default, origin="python")
 
 
@@ -534,6 +676,9 @@ def coerce(spec: SettingSpec, value: Any, *, origin: str) -> Any:
         result = value.strip()
         if kind == "enum" and result not in spec.choices:
             raise ValueError("not one of " + ", ".join(spec.choices))
+    elif kind == "rules":
+        assert spec.parse is not None  # checked at import
+        result = spec.parse(value)
     elif kind == "list":
         if isinstance(value, str):
             result = split_list(value)
@@ -605,10 +750,12 @@ def values_from_env(
     """Return the settings present in ``ANSWERABLE_<NAME>`` variables.
 
     Blank values count as absent; invalid ones are left out and named in
-    *ignored*.
+    *ignored*.  A setting only a file sets (``cli=False``) has no variable.
     """
     result: dict[str, Any] = {}
     for spec in SPECS:
+        if not spec.cli:
+            continue
         raw = environ.get(spec.env)
         if raw is None or not raw.strip():
             continue
@@ -629,9 +776,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Add one flag per setting (and its aliases), every default ``None``.
 
     ``None`` means "not given", so the lower layers show through.  Booleans
-    get ``--name/--no-name``; lists take one raw string, split later.
+    get ``--name/--no-name``; lists take one raw string, split later.  A
+    setting only a file sets (``cli=False``) gets no flag.
     """
     for spec in SPECS:
+        if not spec.cli:
+            continue
         if spec.type == "bool":
             parser.add_argument(
                 spec.flag, dest=spec.name, default=None,
@@ -779,6 +929,10 @@ class Settings:
 
     def get_list(self, name: str) -> list[str]:
         return list(self._typed(name, "list"))
+
+    def get_rules(self, name: str) -> list[dict[str, Any]]:
+        """A ``rules`` setting: a list of dicts (:mod:`answerable.rules`)."""
+        return [dict(entry) for entry in self._typed(name, "rules")]
 
     def as_dict(self) -> dict[str, Any]:
         return dict(self._values)

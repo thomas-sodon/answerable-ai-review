@@ -78,10 +78,17 @@ from answerable.config import (
     load_default_branch_config,
     toml_error_line,
 )
+from answerable.contextdirs import ContextPathError, resolve_context_dirs
 from answerable.credentials import find_exposed_credentials
 from answerable.gate import ExitDecision, ExitInputs, Mode, decide_exit
 from answerable.gitattributes import MAX_GITATTRIBUTES_BYTES, GitAttributes
-from answerable.github import CommitRecord, GitHubClient, GitHubError
+from answerable.github import CommitRecord, GitHubClient, GitHubError, PRMeta
+from answerable.instructions import (
+    ReviewContext,
+    TrustedFileError,
+    fetch_context_files,
+    files_wanted,
+)
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
 from answerable.output import OutputPolicy
 from answerable.pinning import is_commit_sha
@@ -492,6 +499,7 @@ def main() -> None:
         report.provider = settings.get_str("provider")
         _log_ignored_files(log, report)
         gitattributes: GitAttributes | None = None
+        context: ReviewContext | None = None
         if mode != "replies":
             # A skip starts no session, so it is decided before the checks.
             if _skip_review(args, settings, log, report):
@@ -501,8 +509,10 @@ def main() -> None:
                 settings, log, report,
                 missing_credential=getattr(args, "missing_anthropic_credential", False) is True,
             )
-            _check_credentials(settings, log, report)
+            dirs = _resolve_context_dirs(args, settings, log, report)
+            _check_credentials(settings, log, report, dirs)
             gitattributes = _load_gitattributes(args, settings, log, report)
+            context = _load_review_context(args, settings, log, report, dirs)
 
         reviewer = PRReviewer(
             github_repo=args.repo,
@@ -516,6 +526,7 @@ def main() -> None:
             settings=settings,
             checkout=_session_root(),
             gitattributes=gitattributes,
+            context=context,
         )
         report.stats = reviewer.stats
         _run(args, reviewer, log, report, settings)
@@ -598,12 +609,15 @@ def _check_session_setup(
     )
 
 
-def _check_credentials(settings: Settings, log: logging.Logger, report: RunReport) -> None:
-    """End the run (exit 1) if credentials are readable where sessions run.
+def _check_credentials(
+    settings: Settings, log: logging.Logger, report: RunReport, dirs: list[Path] | None = None,
+) -> None:
+    """End the run (exit 1) if credentials are readable where sessions run:
+    the working directory and the context directories *dirs*.
 
     ``allow_credentials_in_checkout`` turns the refusal into a warning.
     """
-    exposures = find_exposed_credentials([_session_root()])
+    exposures = find_exposed_credentials([_session_root(), *(dirs or [])])
     if not exposures:
         return
     listing = "; ".join(f"{safe_log(e.where)} ({e.what})" for e in exposures[:10])
@@ -631,6 +645,110 @@ def _check_credentials(settings: Settings, log: logging.Logger, report: RunRepor
         note=f"The run stopped: credentials readable by the model in {shown}.",
     )
     _fail(report, "credentials_in_checkout")
+
+
+def _resolve_context_dirs(
+    args: argparse.Namespace, settings: Settings, log: logging.Logger, report: RunReport,
+) -> list[Path]:
+    """The checked context directories (``context_paths``) the sessions may also read.
+
+    A path that may not be read ends the run (exit 1): the workflow asked for
+    it, so a review without it, or with something else, is not what it asked
+    for.  For a pull request from a fork, or one whose origin cannot be told,
+    there are none unless ``context_paths_on_forks`` is set.
+    """
+    values = settings.get_list("context_paths")
+    if not values:
+        return []
+    try:
+        dirs = resolve_context_dirs(values, cwd=_session_root())
+    except ContextPathError as exc:
+        message = f"context-paths cannot be used: {exc}. The run stops."
+        log.error("%s", safe_log(message))
+        report.annotate(
+            "error", "context-paths", message,
+            note="The run stopped: a context path cannot be used. See the log.",
+        )
+        _fail(report, "context_paths")
+    if settings.get_bool("context_paths_on_forks"):
+        report.context_dirs = len(dirs)
+        return dirs
+    host = _pr_host(
+        args.repo, settings.get_int("gh_timeout"), settings.get_str("github_host") or None,
+    )
+    try:
+        meta = host.get_pr_meta(args.pr)
+    except Exception as exc:
+        log.warning("Could not read where the pull request comes from: %s", safe_log(str(exc)))
+        meta = None
+    fork = meta.is_cross_repository if isinstance(meta, PRMeta) else None
+    if fork is not False:
+        message = (
+            "context-paths are not given to the review: the pull request comes from a fork, "
+            "or that could not be told. Set context-paths-on-forks: true to give them anyway."
+        )
+        log.warning("%s", message)
+        report.annotate("warning", "context-paths", message)
+        return []
+    report.context_dirs = len(dirs)
+    return dirs
+
+
+def _load_review_context(
+    args: argparse.Namespace,
+    settings: Settings,
+    log: logging.Logger,
+    report: RunReport,
+    dirs: list[Path],
+) -> ReviewContext:
+    """The run's trusted instructions (:class:`~answerable.instructions.ReviewContext`).
+
+    The instructions, learnings and agent guideline files are read through
+    the API from the default branch, at the commit the settings file was read
+    at (or the default branch's commit when no settings file was read from
+    it).  With the settings from the default branch, the default file names
+    are read; otherwise only files a setting names.  An instructions or
+    learnings file that cannot be read ends the run (exit 1).
+    """
+    default_branch = report.config.source == "default-branch"
+    files = None
+    if files_wanted(settings, default_branch=default_branch):
+        host = _config_host(
+            args.repo, settings.get_int("gh_timeout"), settings.get_str("github_host") or None,
+        )
+        try:
+            sha = report.config.sha if default_branch else None
+            if not sha:
+                sha = host.get_default_branch_sha().sha
+            if not is_commit_sha(sha) or not isinstance(sha, str):
+                raise GitHubError("the default branch's commit is unknown")
+            files = fetch_context_files(host, sha, settings, default_branch=default_branch)
+        except (GitHubError, TrustedFileError) as exc:
+            if isinstance(exc, TrustedFileError):
+                path, cause = exc.path, exc.cause
+            else:
+                path, cause = "the review instructions", exc
+            log.error(
+                "Could not read %s from the default branch: %s", safe_log(path), safe_log(str(cause)),
+            )
+            report.annotate(
+                "error", "instructions",
+                f"Could not read {path} from the default branch, so the run stops rather "
+                "than review without the team's instructions. See the log. To review "
+                "without the file, set instructions-file or learnings-file to off.",
+                note=f"Could not read {md_code(path)} from the default branch, so the run stopped.",
+            )
+            _fail(report, "trusted_files")
+        report.trusted_paths.extend(files.asked)
+        if files.skipped:
+            message = "Some agent guideline files were not used: " + ", ".join(files.skipped)
+            log.warning("%s", message)
+            report.annotate("warning", "agent-guidelines", message)
+    context = ReviewContext.from_settings(settings, files, [str(d) for d in dirs])
+    report.instructions = context.sources()
+    if context.has_section():
+        log.info("Review instructions: %s", ", ".join(report.instructions))
+    return context
 
 
 def _skip_review(
@@ -820,6 +938,8 @@ def _run(
     ):
         if count:
             report.count(label, count)
+    _note_rule_refutations(result, report)
+    _note_linked_issues(result, log, report)
     if result.unusable:
         # Set first, so posted findings or a posting failure override it.
         report.failure_reason = "unusable_answer"
@@ -944,6 +1064,28 @@ def _run(
     _exit(report, decide_exit(ExitInputs(
         mode="review", unusable=bool(result.unusable), blocking_posted=len(actioned),
     )), always=False)
+
+
+def _note_rule_refutations(result: Any, report: RunReport) -> None:
+    """Count the refutations citing each exclusion or learning, in the summary and the record."""
+    for refuted in result.refuted:
+        rule = getattr(refuted, "rule", None)
+        if isinstance(rule, str) and rule:
+            report.refuted_by_rule[rule] = report.refuted_by_rule.get(rule, 0) + 1
+    for rule, count in report.refuted_by_rule.items():
+        report.count(f"Refuted citing {rule}", count)
+
+
+def _note_linked_issues(result: Any, log: logging.Logger, report: RunReport) -> None:
+    """Record how many linked issues the review read (``linked_issues = "on"``)."""
+    read = getattr(result, "linked_issues", None)
+    elsewhere = getattr(result, "linked_issues_elsewhere", None)
+    if isinstance(read, int) and not isinstance(read, bool):
+        report.linked_issues = read
+        if read:
+            report.count("Linked issues read", read)
+    if isinstance(elsewhere, int) and not isinstance(elsewhere, bool) and elsewhere:
+        log.info("%d linked issue(s) in other repositories were not read", elsewhere)
 
 
 def _note_trusted_file_edits(diff: object, log: logging.Logger, report: RunReport) -> None:
@@ -1089,7 +1231,9 @@ def _finish_dry_run(
         _say(f"Refuted by verification: {len(result.refuted)}")
         for r in result.refuted:
             f = r.finding
-            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}: {r.reason}")
+            rule = getattr(r, "rule", None)
+            citing = f" (citing {rule})" if isinstance(rule, str) and rule else ""
+            _say(f"  [{f.severity}] {f.file}:{f.line} — {f.title}{citing}: {r.reason}")
     if result.revised:
         _say(f"Revised by verification: {len(result.revised)}")
         for rv in result.revised:

@@ -76,6 +76,16 @@ def test_sensitive_paths_setting_adds_paths() -> None:
     assert policy.suggestion("x = 1", "src/a.py") == "x = 1"
 
 
+def test_the_instructions_and_learnings_files_are_sensitive() -> None:
+    settings = Settings().replace(instructions_file="docs/rules.md", learnings_file="team/known.md")
+    policy = OutputPolicy.from_settings(settings)
+    assert policy.suggestion("x", "docs/rules.md") is None
+    assert policy.suggestion("x", "team/known.md") is None
+    assert policy.suggestion("x", "other/docs/rules.md") == "x"
+    off = OutputPolicy.from_settings(Settings().replace(instructions_file="off"))
+    assert off.suggestion("x", "off") == "x"
+
+
 @pytest.mark.parametrize("name,raw", [
     ("ANSWERABLE_ALLOWED_LINK_DOMAINS", "docs.example.com,evil.com:8080"),
     ("ANSWERABLE_ALLOWED_LINK_DOMAINS", "https://docs.example.com"),

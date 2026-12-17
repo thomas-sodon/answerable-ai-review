@@ -172,6 +172,14 @@ class RunReport:
     unanswered_items: list[ReportItem] = field(default_factory=list)
     # Paths read from the default branch, which a PR's edits do not change.
     trusted_paths: list[str] = field(default_factory=list)
+    # Fixed names of the trusted instructions the review had
+    # (:meth:`~answerable.instructions.ReviewContext.sources`).
+    instructions: list[str] = field(default_factory=list)
+    # Refutations citing each exclusion or learning id.
+    refuted_by_rule: dict[str, int] = field(default_factory=dict)
+    # Context directories given to the sessions, and linked issues read.
+    context_dirs: int = 0
+    linked_issues: int | None = None
     notes: list[str] = field(default_factory=list)  # Markdown lines, already safe
     _annotated: set[str] = field(default_factory=set)
 
@@ -254,6 +262,10 @@ class RunReport:
             "fallback_sessions": stats.fallback_sessions,
             "session_caps": dict(stats.caps),
             "incomplete_passes": list(self.incomplete),
+            "instructions": list(self.instructions),
+            "refuted_by_rule": dict(self.refuted_by_rule),
+            "context_dirs": self.context_dirs,
+            "linked_issues": self.linked_issues,
             "sdk_version": versions.get("sdk"),
             "claude_code_version": versions.get("claude_code"),
         }

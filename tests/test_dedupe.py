@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fencing import nonce_of
 from hosts import trusted
 
 from answerable.review import (
@@ -133,14 +134,17 @@ async def test_dedupe_is_a_separate_session_seeing_all_feedback_kinds() -> None:
     # Both candidate findings, as claims.
     assert "### Finding 0" in prompt and "### Finding 1" in prompt
     assert "Lock never acquired" in prompt
-    # Every kind of existing feedback, with ids, authors, locations, state.
-    assert "### T0 — review thread on app/a.py:2 by @alice (open)" in prompt
+    # Every kind of existing feedback, with ids and state in Answerable's
+    # heading, and the place and author, which are the PR's, in the fence.
+    fence = f"<untrusted-{nonce_of(prompt)} source="
+    assert "### T0 — review thread (open)\n" + fence + '"existing item t0">\nOn app/a.py:2 by @alice\n' in prompt
     # The host double reads a root without an author as the reviewer's.
-    assert "### T1 — review thread on app/a.py by @answerable-reviewer[bot] (resolved, outdated)" in prompt
+    assert "### T1 — review thread (resolved, outdated)\n" in prompt
+    assert "On app/a.py by @answerable-reviewer[bot]\n" in prompt
     assert "Reply: fixed in abc123" in prompt
-    assert "### R1 — review summary\nOther-bot summary" in prompt
+    assert "### R1 — review summary\n" + fence + '"existing item r1">\nOther-bot summary' in prompt
     assert "### R0" not in prompt  # empty review body skipped
-    assert "### C0 — conversation comment\nLGTM once the lock is fixed" in prompt
+    assert "### C0 — conversation comment\n" + fence + '"existing item c0">\nLGTM once the lock is fixed' in prompt
 
     options = dedupe_call.kwargs["options"]
     for attr in ("resume", "continue_conversation", "session_id", "fork_session"):

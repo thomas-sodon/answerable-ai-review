@@ -26,14 +26,24 @@ from answerable.bodies import (
 )
 from answerable.caps import RunBudget, SessionCapError
 from answerable.diffsource import DiffReader
+from answerable.fences import Fence
 from answerable.gitattributes import GitAttributes
-from answerable.github import CommentRecord, GitHubClient, GitHubError, IssueRecord, ReviewRecord
+from answerable.github import (
+    CommentRecord,
+    GitHubClient,
+    GitHubError,
+    IssueRecord,
+    IssueRef,
+    IssueText,
+    ReviewRecord,
+)
 from answerable.identity import (
     UNKNOWN_AUTHORSHIP,
     Actor,
     Authorship,
     authorship_of,
 )
+from answerable.instructions import ReviewContext
 from answerable.markers import (
     _ALL_COMMENT_TERMINAL_MARKERS,
     _AUTO_RESOLVED_MARKER,
@@ -54,10 +64,10 @@ from answerable.pinning import (
     refused_commit,
 )
 from answerable.prompt import (
-    CODE_REVIEW_PROMPT,
-    DEDUPE_FINDINGS_PROMPT,
-    FIX_CHECK_PROMPT,
-    VERIFY_FINDINGS_PROMPT,
+    dedupe_prompt,
+    fix_check_prompt,
+    review_prompt,
+    verify_prompt,
 )
 from answerable.provider import github_host
 from answerable.sanitize import after_label, code_span, is_postable, markdown_path
@@ -123,6 +133,9 @@ _DEDUPE_TOTAL_CHARS = 60_000
 # Most characters of the fix-check session's reason quoted in the reply posted
 # when a thread is resolved automatically.
 _FIX_REASON_CHARS = 1_000
+
+# Most linked issues (``linked_issues = "on"``) shown to the sessions.
+MAX_LINKED_ISSUES = 5
 
 # Overlap-coefficient threshold for treating two normalized titles as the
 # same finding (|A ∩ B| / min(|A|, |B|) >= threshold).
@@ -868,10 +881,15 @@ class ReviewFinding:
 
 @dataclass
 class RefutedFinding:
-    """A finding the adversarial verifier disproved, with its reason."""
+    """A finding the adversarial verifier disproved, with its reason.
+
+    ``rule`` is the id of the exclusion or learning the refutation cites
+    (:meth:`answerable.instructions.ReviewContext.relaxer`), if any.
+    """
 
     finding: ReviewFinding
     reason: str
+    rule: str | None = None
 
 
 @dataclass
@@ -963,6 +981,10 @@ class ReviewResult:
     whole_diff: bool = False
     # What the review read of the diff, file by file (:mod:`answerable.scope`).
     coverage: Coverage = field(default_factory=Coverage)
+    # Linked issues (``linked_issues = "on"``) shown to the sessions, and those
+    # in other repositories, which were not read.
+    linked_issues: int = 0
+    linked_issues_elsewhere: int = 0
 
     @property
     def complete(self) -> bool:
@@ -1059,6 +1081,7 @@ class _Verdict:
     verdict: str  # "confirmed", "refuted", or "revised"
     reason: str
     revision: dict[str, Any] | None = None
+    rule: str | None = None  # The exclusion or learning a refutation cites
 
 
 def _finding_problem(item: Any) -> str | None:
@@ -1149,6 +1172,7 @@ class PRReviewer:
         settings: Settings | None = None,
         checkout: Path | None = None,
         gitattributes: GitAttributes | None = None,
+        context: ReviewContext | None = None,
     ) -> None:
         """Set up a reviewer for *github_repo*.
 
@@ -1159,6 +1183,9 @@ class PRReviewer:
         it holds the pull request's head (:func:`answerable.pinning.checkout_state`).
         *gitattributes* is the default branch's root ``.gitattributes``, which
         ``gitattributes_filter = "generated"`` reads (:class:`~answerable.scope.DiffScope`).
+        *context* is the run's trusted instructions and context directories
+        (:class:`~answerable.instructions.ReviewContext`); without it, only
+        what the settings themselves hold, and no context directory.
         """
         overrides = {
             name: value for name, value in (
@@ -1193,6 +1220,9 @@ class PRReviewer:
         self.gitattributes = gitattributes
         self.scope = DiffScope.from_settings(self.settings, gitattributes)
         self.output_policy = OutputPolicy.from_settings(self.settings)
+        self.context = context if context is not None else ReviewContext.from_settings(self.settings)
+        # One nonce for every prompt of the run (rule S4).
+        self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
         self._said_unsigned = False
 
@@ -1205,7 +1235,7 @@ class PRReviewer:
         session could run with.
         """
         if self._sessions is None:
-            self._sessions = plan_sessions(self.settings)
+            self._sessions = plan_sessions(self.settings, add_dirs=self.context.dirs)
         return self._sessions
 
     # ------------------------------------------------------------------
@@ -1219,6 +1249,41 @@ class PRReviewer:
     def get_pr_info(self, pr_number: int) -> dict[str, str]:
         """Fetch PR title and body."""
         return self._host.get_pr_info(pr_number)
+
+    def _linked_issues(self, pr_number: int) -> tuple[list[IssueText], int]:
+        """The issues of this repository *pr_number* says it closes, and how many
+        it names in other repositories, which are not read.
+
+        Only with ``linked_issues = "on"``.  Never fails the run: a read that
+        fails, or gives something else than the records asked for, shows the
+        review fewer issues, with a warning.  At most :data:`MAX_LINKED_ISSUES`.
+        """
+        if self.settings.get_str("linked_issues") != "on":
+            return [], 0
+        try:
+            refs = self._host.get_closing_issue_refs(pr_number)
+        except Exception:
+            logger.warning("Could not read the issues the pull request closes", exc_info=True)
+            return [], 0
+        if not isinstance(refs, list):
+            return [], 0
+        refs = [r for r in refs if isinstance(r, IssueRef)]
+        here = [r for r in refs if r.repo.lower() == self._repo.lower()]
+        elsewhere = len(refs) - len(here)
+        if elsewhere:
+            logger.info(
+                "%d linked issue(s) are in other repositories and were not read", elsewhere,
+            )
+        issues: list[IssueText] = []
+        for ref in here[:MAX_LINKED_ISSUES]:
+            try:
+                issue = self._host.get_issue(ref.number)
+            except Exception:
+                logger.warning("Could not read linked issue #%d", ref.number, exc_info=True)
+                continue
+            if isinstance(issue, IssueText):
+                issues.append(issue)
+        return issues, elsewhere
 
     # ------------------------------------------------------------------
     # Whom to trust (rule S3)
@@ -1857,6 +1922,7 @@ class PRReviewer:
                 diff=diff, coverage=coverage, whole_diff=coverage.complete,
             )
         info = self.get_pr_info(pr_number)
+        issues, elsewhere = self._linked_issues(pr_number)
         if self._max_shards > 1:
             plan = plan_shards(
                 scoped,
@@ -1867,9 +1933,12 @@ class PRReviewer:
             )
             if len(plan.shards) > 1:
                 coverage.add_plan(plan)
-                return await self._review_sharded(
+                sharded = await self._review_sharded(
                     pr_number, diff, info, plan, fix_check=fix_check, coverage=coverage,
+                    issues=issues,
                 )
+                sharded.linked_issues, sharded.linked_issues_elsewhere = len(issues), elsewhere
+                return sharded
 
         truncation = truncate_diff(
             scoped, max_diff_chars=self._max_diff_chars, max_files=self._max_files,
@@ -1878,20 +1947,21 @@ class PRReviewer:
         coverage.add_truncation(truncation)
         truncated_diff = truncation.text
 
-        prompt = CODE_REVIEW_PROMPT.format(
-            pr_title=info["title"],
-            pr_body=info["body"] or "(no description)",
-            diff=truncated_diff,
+        prompt = review_prompt(
+            fence=self.fence, context=self.context,
+            title=info.get("title"), body=info.get("body"),
+            diff=truncated_diff, issues=issues,
         )
 
         result = ReviewResult(
             diff=diff, coverage=coverage,
             whole_diff=coverage.complete and _covers_whole_diff([truncated_diff]),
+            linked_issues=len(issues), linked_issues_elsewhere=elsewhere,
         )
         data = await self._ask(prompt, "findings", result)
         result.findings, result.summary = self._parse_review_data(data, policy=self.output_policy)
         if self._verify_findings and result.findings:
-            await self._verify(result, info, truncated_diff)
+            await self._verify(result, info, truncated_diff, issues=issues)
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
         if fix_check:
@@ -1953,6 +2023,7 @@ class PRReviewer:
         *,
         fix_check: bool | None = None,
         coverage: Coverage | None = None,
+        issues: list[IssueText] | None = None,
     ) -> ReviewResult:
         """Review *diff* as the shards of *plan*, one concurrent query each.
 
@@ -1975,16 +2046,17 @@ class PRReviewer:
                 plan.omitted == 0 and coverage.complete and _covers_whole_diff(list(plan.shards))
             ),
         )
+        linked = issues or []
         answers = await asyncio.gather(*(
             self._ask(
-                CODE_REVIEW_PROMPT.format(
-                    pr_title=info["title"],
-                    pr_body=info["body"] or "(no description)",
-                    diff=text,
+                review_prompt(
+                    fence=self.fence, context=self.context,
+                    title=info.get("title"), body=info.get("body"),
+                    diff=text, issues=linked, part=(i, len(texts)),
                 ),
                 "findings", result, share=len(texts),
             )
-            for text in texts
+            for i, text in enumerate(texts)
         ))
 
         per_shard: list[list[ReviewFinding]] = []
@@ -2000,7 +2072,7 @@ class PRReviewer:
             verified = [ReviewResult(findings=f) for f in per_shard]
             share = sum(1 for part in verified if part.findings)
             await asyncio.gather(*(
-                self._verify(part, info, text, share=share)
+                self._verify(part, info, text, share=share, issues=linked)
                 for part, text in zip(verified, texts, strict=True)
                 if part.findings
             ))
@@ -2083,14 +2155,10 @@ class PRReviewer:
             items.append((item_id, label, self._clip(text, _DEDUPE_ITEM_CHARS)))
 
         for idx, thread in enumerate(threads):
-            state = [
-                s for s, on in (("resolved", thread.is_resolved), ("outdated", thread.is_outdated)) if on
-            ] or ["open"]
-            where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
-            author = thread.root_by.author
-            login = str(author) if author is not None else thread.author
-            by = f" by @{login}" if login else ""
-            label = f"review thread on {where}{by} ({', '.join(state)})"
+            where, by, state = self._thread_place(thread)
+            # The heading holds only Answerable's words; the file and the
+            # login are the pull request's data and go inside the fence.
+            label = f"review thread ({state})"
             target = ctx.can_suppress(thread.root_by)
             parts = [thread.body or ""]
             aside: list[tuple[str, Authorship]] = []
@@ -2101,12 +2169,16 @@ class PRReviewer:
                     aside.append((reply, reply_by))
                 else:
                     parts.append(f"Reply: {reply}")
-            add(f"T{idx}", label, "\n\n".join(p for p in parts if p.strip()), target=target)
+            body = "\n\n".join(p for p in parts if p.strip())
+            add(f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "", target=target)
             if target and any(p.strip() for p in parts):
                 by_id[f"T{idx}"] = thread
             for reply, reply_by in aside:
                 who = f" by @{reply_by.author}" if reply_by.author is not None else ""
-                add("", f"reply on the review thread on {where}{who}", reply, target=False)
+                add(
+                    "", f"reply on review thread T{idx}",
+                    f"On {where}{who}\n\n{reply}", target=False,
+                )
         for idx, review in enumerate(self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)):
             add(f"R{idx}", "review summary", review.body, target=ctx.can_suppress(review.by))
         for idx, comment in enumerate(
@@ -2114,6 +2186,17 @@ class PRReviewer:
         ):
             add(f"C{idx}", "conversation comment", comment.body, target=ctx.can_suppress(comment.by))
         return items, targets, by_id
+
+    @staticmethod
+    def _thread_place(thread: ReviewThread) -> tuple[str, str, str]:
+        """``(where, " by @login" or "", state)`` of *thread*, for the dedupe items."""
+        state = [
+            s for s, on in (("resolved", thread.is_resolved), ("outdated", thread.is_outdated)) if on
+        ] or ["open"]
+        where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
+        author = thread.root_by.author
+        login = str(author) if author is not None else thread.author
+        return where, f" by @{login}" if login else "", ", ".join(state)
 
     @staticmethod
     def _feedback_records(read: Any, pr_number: int, kind: type[Any]) -> list[Any]:
@@ -2124,12 +2207,22 @@ class PRReviewer:
         return [r for r in records if isinstance(r, kind) and isinstance(r.body, str)]
 
     @staticmethod
-    def _format_existing_feedback(items: list[tuple[str, str, str]]) -> str:
-        """Render *items* for the dedupe prompt within :data:`_DEDUPE_TOTAL_CHARS`."""
+    def _format_existing_feedback(
+        items: list[tuple[str, str, str]], fence: Fence | None = None,
+    ) -> str:
+        """Render *items* for the dedupe prompt within :data:`_DEDUPE_TOTAL_CHARS`.
+
+        Each item's id and label are Answerable's and head the item; its text
+        is the pull request's and goes in a fence of *fence* below them.
+        """
+        fence = fence or Fence()
         blocks: list[str] = []
         total = 0
         for item_id, label, text in items:
-            block = f"### {item_id} — {label}\n{text}"
+            block = (
+                f"### {item_id} — {label}\n"
+                + fence.wrap(f"existing item {item_id.lower()}", text)
+            )
             if total + len(block) > _DEDUPE_TOTAL_CHARS and blocks:
                 omitted = len(items) - len(blocks)
                 logger.warning(
@@ -2239,9 +2332,12 @@ class PRReviewer:
         if not targets:
             return
 
-        prompt = DEDUPE_FINDINGS_PROMPT.format(
-            findings=self._format_findings_for_verification([f for _, f in candidates]),
-            existing=self._format_existing_feedback(existing),
+        prompt = dedupe_prompt(
+            fence=self.fence, context=self.context,
+            findings=self._format_findings_for_verification(
+                [f for _, f in candidates], self.fence,
+            ),
+            existing=self._format_existing_feedback(existing, self.fence),
         )
         try:
             data = await self._ask(prompt, "duplicates", result, kind="dedupe")
@@ -2261,6 +2357,10 @@ class PRReviewer:
             return
 
         labels = {item_id: f"{item_id} ({label})" for item_id, label, _ in existing}
+        # For the log and the run's output, a thread is named with its place.
+        for item_id, named in thread_by_item.items():
+            where, by, state = self._thread_place(named)
+            labels[item_id] = f"{item_id} (review thread on {where}{by} ({state}))"
         # Only a target id counts; a context-only item never makes a duplicate.
         duplicates = self._parse_duplicates(data, targets, policy=self.output_policy)
         drop: dict[int, tuple[str, str]] = {}
@@ -2389,7 +2489,8 @@ class PRReviewer:
         Thread ``n`` in the text is ``shown[n]``.  Each thread is clipped to
         :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; threads past the budget are left out and
-        stay open.
+        stay open.  Each thread's heading is Answerable's; its place and text
+        are in a fence below it.
         """
         blocks: list[str] = []
         shown: list[ReviewThread] = []
@@ -2400,7 +2501,10 @@ class PRReviewer:
             parts = [thread.body or ""]
             parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip())
             text = self._clip("\n\n".join(p for p in parts if p.strip()), _DEDUPE_ITEM_CHARS)
-            block = f"### Thread {len(shown)} — {where}{state}\n{text}"
+            n = len(shown)
+            block = f"### Thread {n}{state}\n" + self.fence.wrap(
+                f"review thread {n}", f"On {where}\n\n{text}",
+            )
             if total + len(block) > _DEDUPE_TOTAL_CHARS and shown:
                 logger.warning(
                     "Fix-check context budget reached; leaving %d of %d open "
@@ -2548,11 +2652,9 @@ class PRReviewer:
         A session cap resolves nothing and marks the result incomplete.
         """
         thread_text, shown = self._format_fix_candidates(candidates)
-        prompt = FIX_CHECK_PROMPT.format(
-            pr_title=info["title"],
-            pr_body=info["body"] or "(no description)",
-            diff=truncated_diff,
-            threads=thread_text,
+        # No title or description: the check needs neither (rule S4).
+        prompt = fix_check_prompt(
+            fence=self.fence, context=self.context, diff=truncated_diff, threads=thread_text,
         )
         try:
             verdicts = self._parse_fix_verdicts(
@@ -2696,23 +2798,31 @@ class PRReviewer:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _format_findings_for_verification(findings: list[ReviewFinding]) -> str:
+    def _format_findings_for_verification(
+        findings: list[ReviewFinding], fence: Fence | None = None,
+    ) -> str:
         """Render *findings* as numbered claims for the verifier prompt.
 
         Carries only what the finding asserts — site, severity, title,
         description — not the reviewer's summary, fix plan, or suggested code,
         so the verifier judges the claim against the code rather than being
-        anchored on the reviewer's argument for it.
+        anchored on the reviewer's argument for it.  A finding was written
+        about the pull request's data, so its claim is in a fence of *fence*
+        below the heading.
         """
+        fence = fence or Fence()
         blocks: list[str] = []
         for idx, finding in enumerate(findings):
             blocks.append(
                 f"### Finding {idx}\n"
-                f"- File: {finding.file}\n"
-                f"- Line: {finding.line}\n"
-                f"- Severity: {finding.severity}\n"
-                f"- Title: {finding.title}\n"
-                f"- Description: {finding.description}"
+                + fence.wrap(
+                    f"finding {idx}",
+                    f"- File: {finding.file}\n"
+                    f"- Line: {finding.line}\n"
+                    f"- Severity: {finding.severity}\n"
+                    f"- Title: {finding.title}\n"
+                    f"- Description: {finding.description}",
+                )
             )
         return "\n\n".join(blocks)
 
@@ -2722,7 +2832,8 @@ class PRReviewer:
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
         other than ``confirmed``/``refuted``/``revised`` are skipped; the first
-        verdict for an id wins.  The reason is cleaned.
+        verdict for an id wins.  The reason is cleaned.  ``rule`` is kept only
+        as a short string; whether it names a rule is for :meth:`_verify`.
         """
         policy = policy or OutputPolicy()
         if isinstance(data, dict):
@@ -2748,11 +2859,13 @@ class PRReviewer:
             if verdict not in ("confirmed", "refuted", "revised"):
                 continue
             revision = item.get("revised")
+            rule = item.get("rule")
             if idx not in verdicts:
                 verdicts[idx] = _Verdict(
                     verdict=verdict,
                     reason=policy.clean(str(item.get("reason") or "").strip()),
                     revision=revision if isinstance(revision, dict) else None,
+                    rule=rule.strip() if isinstance(rule, str) and 0 < len(rule.strip()) <= 64 else None,
                 )
         return verdicts
 
@@ -2839,6 +2952,7 @@ class PRReviewer:
         truncated_diff: str,
         *,
         share: int = 1,
+        issues: list[IssueText] | None = None,
     ) -> None:
         """Adversarially verify ``result.findings`` in a fresh agent session.
 
@@ -2861,13 +2975,19 @@ class PRReviewer:
         positives or sharpen a finding, never silently lose a real defect.
         An answer unusable twice is also recorded in ``result.unusable``, and
         a session cap keeps every finding and marks the result incomplete.
+
+        A refutation that cites an exclusion or a learning (``rule``) stands
+        only when that id names one of the run's and it covers the finding's
+        file (:meth:`~answerable.instructions.ReviewContext.relaxer`); a
+        citation of anything else keeps the finding (rule S4).
         """
         findings = result.findings
-        prompt = VERIFY_FINDINGS_PROMPT.format(
-            pr_title=info["title"],
-            pr_body=info["body"] or "(no description)",
+        prompt = verify_prompt(
+            fence=self.fence, context=self.context,
+            title=info.get("title"), body=info.get("body"),
             diff=truncated_diff,
-            findings=self._format_findings_for_verification(findings),
+            findings=self._format_findings_for_verification(findings, self.fence),
+            issues=issues or [],
         )
         try:
             verdicts = self._parse_verdicts(
@@ -2901,13 +3021,25 @@ class PRReviewer:
                 continue
             reason = verdict.reason or "(no reason given)"
             if verdict.verdict == "refuted":
+                rule_id: str | None = None
+                if verdict.rule is not None:
+                    rule = self.context.relaxer(verdict.rule, finding.file)
+                    if rule is None:
+                        logger.warning(
+                            "Verifier refuted '%s' in %s citing a rule that is not one "
+                            "of this run's or does not cover the file; keeping it",
+                            finding.title, finding.file,
+                        )
+                        kept.append(finding)
+                        continue
+                    rule_id = rule.id
                 logger.info(
-                    "Verifier refuted %s '%s' in %s:%d — %s",
+                    "Verifier refuted %s '%s' in %s:%d%s — %s",
                     finding.severity, finding.title, finding.file,
-                    finding.line, reason,
+                    finding.line, f" citing {rule_id}" if rule_id else "", reason,
                 )
                 result.refuted.append(
-                    RefutedFinding(finding=finding, reason=verdict.reason),
+                    RefutedFinding(finding=finding, reason=verdict.reason, rule=rule_id),
                 )
                 continue
             if verdict.verdict == "revised":
@@ -3561,6 +3693,8 @@ class PRReviewer:
             [("gitattributes", self.gitattributes.digest)]
             if self.scope.generated is not None and self.gitattributes is not None else []
         )
+        # The trusted files' texts shape the prompts as the settings do.
+        extra.extend(self.context.digest_items())
         return ReviewStamp(
             sha=head_sha if is_commit_sha(head_sha) and isinstance(head_sha, str) else "-",
             patch=diff_hash(diff) if isinstance(diff, str) and diff else "-",

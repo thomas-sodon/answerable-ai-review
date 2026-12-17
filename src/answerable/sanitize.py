@@ -91,6 +91,20 @@ def strip_hidden(text: str) -> str:
         text = new
 
 
+def reveal_hidden(text: str) -> str:
+    """*text* with each hidden character shown as ``<U+XXXX>``, for a diff in a prompt.
+
+    Line breaks become ``\\n``.  Unlike :func:`strip_hidden`, nothing is
+    removed: in a diff, an HTML comment is code the reviewer must see, and a
+    hidden character can be the defect itself (bidirectional controls that
+    make code read differently from how it runs).
+    """
+    text = _NEWLINES_RE.sub("\n", text)
+    if text.isascii() and not _ASCII_CONTROL_RE.search(text):
+        return text
+    return "".join(f"<U+{ord(ch):04X}>" if _is_hidden(ch) else ch for ch in text)
+
+
 # -- Secrets -----------------------------------------------------------------------
 
 REDACTED = "[redacted]"

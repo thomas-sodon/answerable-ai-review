@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fencing import fenced
 from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, comment_node, trusted, with_authors
 
 from answerable import cli
@@ -291,9 +292,16 @@ async def test_fixed_thread_is_recorded_even_without_new_findings() -> None:
     assert ft.reason == "x is checked before the division"
 
     prompt = mock_query.await_args_list[1].kwargs["prompt"]
-    assert "### Thread 0 — app/a.py:2 (outdated)" in prompt
+    # The heading is Answerable's; the thread's place is the PR's, in the fence.
+    assert "### Thread 0 (outdated)\n" in prompt
+    assert any(
+        source == "review thread 0" and text.startswith("On app/a.py:2\n\n")
+        for source, text in fenced(prompt)
+    )
     assert "**Division by zero**" in prompt
     assert "y = x / 1" in prompt  # the diff is included
+    # No pull-request title or description (rule S4).
+    assert "Guard y" not in prompt and "## PR Information" not in prompt
 
 
 @pytest.mark.asyncio
@@ -427,8 +435,8 @@ def test_prompt_budget_leaves_overflowing_threads_out() -> None:
     threads = [_thread(_node(f"PRRT_{i}", big)) for i in range(40)]
     text, shown = reviewer._format_fix_candidates(threads)
     assert 0 < len(shown) < 40
-    assert f"### Thread {len(shown) - 1} " in text
-    assert f"### Thread {len(shown)} " not in text
+    assert f"### Thread {len(shown) - 1}\n" in text
+    assert f"### Thread {len(shown)}\n" not in text
 
 
 # ------------------------------------------------------------------
