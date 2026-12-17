@@ -274,3 +274,24 @@ class TestTranscriptExample:
         assert args[:4] == ["--repo", "o/r", "--pr", "5"]
         upload = re.search(r"uses: actions/upload-artifact@\S+\n(?:\s+.*\n)*?\s+path: (.*)", block)
         assert upload and _evaluate(upload.group(1), context) == given["debug-transcript-dir"]
+
+
+class TestTamperCheckDocs:
+    """What ``tamper-check`` notices, said the same everywhere (answerable.trust.find_tampering)."""
+
+    def _descriptions(self) -> dict[str, str]:
+        from answerable.settings import SPECS
+
+        flat = {name: " ".join(text.split()) for name, text in DOCS.items()}
+        flat["action.yml"] = " ".join(_input_block("tamper-check").split())
+        flat["--help"] = next(s.help for s in SPECS if s.name == "tamper_check")
+        return flat
+
+    def test_none_says_every_deleted_comment_is_noticed(self) -> None:
+        for where, text in self._descriptions().items():
+            for claim in ("edits or deletes Answerable's comments", "edited or deleted Answerable's"):
+                assert claim not in text, where
+
+    def test_each_says_a_deleted_reply_is_not_noticed(self) -> None:
+        for where, text in self._descriptions().items():
+            assert "deleted reply on a thread is not noticed" in text or "deleted reply is not noticed" in text, where

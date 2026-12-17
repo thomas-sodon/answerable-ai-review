@@ -1073,6 +1073,17 @@ class TestGate:
         assert found is not None
         assert [t.kind for t in found] == ["comments-deleted"]
 
+    def test_a_deleted_reply_on_a_thread_is_not_noticed(self) -> None:
+        """As documented: replies belong to no review with a marker, so
+        nothing records them; the thread reads as it did before the reply."""
+        answer = comment_node("Fixed in 1a2b3c4", by=MAINTAINER, databaseId=101)
+        persists = comment_node(f"{_DEFECT_PERSISTS_MARKER} in the current PR", by=REVIEWER, databaseId=102)
+        with_reply = _gate_host([], [_node(_root(), answer, persists)])
+        assert len(_reviewer(with_reply).find_unreplied_comments(1).inline) == 1
+        deleted = _gate_host([], [_node(_root(), answer)])
+        audit = _reviewer(deleted).find_unreplied_comments(1)
+        assert (audit.inline, audit.tampering) == ([], [])
+
     def test_unknown_reviewer_is_none(self) -> None:
         host = _gate_host([])
         host.get_viewer.side_effect = GitHubError("no viewer")

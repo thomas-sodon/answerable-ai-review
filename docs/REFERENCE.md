@@ -329,7 +329,7 @@ answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also 
 | `--anthropic-base-url URL` | none | An LLM gateway in front of the Anthropic API |
 | `--github-host HOST` | `GH_HOST`, else `github.com` | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `--marker-key KEY` | none | Key that signs the review markers, 16 characters or more. Prefer `ANSWERABLE_MARKER_KEY`, which keeps it off the command line. See [Trust and markers](#trust-and-markers) |
-| `--tamper-check` | `warn` | `warn` reports Answerable's comments that someone else edited or deleted; `fail` also fails `--mode replies`. See [Tampering](#tampering) |
+| `--tamper-check` | `warn` | `warn` reports Answerable's reviews and comments that someone else edited, and its reviews that hold fewer inline comments or overflow findings than they were posted with; `fail` also fails `--mode replies`. A deleted reply on a thread is not noticed. See [Tampering](#tampering) |
 | `--fail-on` | `nit` | Lowest severity that fails the check: `nit`, `suggestion` or `bug`. See [Gate policy](#gate-policy) |
 | `--fail-on-new-findings`, `--no-fail-on-new-findings` | on | `--no-fail-on-new-findings` lets the review pass after it posts blocking findings |
 | `--observe`, `--no-observe` | off | Never fail on findings or an incomplete review; the result says `observe-would-fail` |
@@ -1321,7 +1321,13 @@ means a full review.
 After posting a review, and in `--mode replies`, Answerable checks the
 reviewer's own reviews and comments for one that someone else edited, a
 review holding fewer inline comments than its marker's `inline`, and a
-review listing fewer overflow findings than its `overflow`.
+review listing fewer overflow findings than its `overflow`. Nothing else is
+checked. The reviewer's replies on threads (*defect persists*, *resolved
+automatically*, *Tracked in #N*) are posted one by one, outside any review
+with a marker, so a deleted reply is not noticed: the thread then reads as
+it did before that reply, and a reply that answered it before counts
+again. Deleting someone else's comment takes write access, and someone
+with write access can answer the thread openly.
 What it finds is logged, counted as *Changed by someone else* in the
 [job summary](#job-summary), and raised as one warning annotation. With
 `tamper-check: fail` (`--tamper-check fail`), `--mode replies` also fails
@@ -2077,7 +2083,7 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `provider`, `anthropic-base-url` | empty | See [Providers and gateways](#providers-and-gateways). With `provider` other than `anthropic`, no Anthropic credential is needed |
 | `github-host` | empty (host of `github.server_url`) | See [GitHub Enterprise Server](#github-enterprise-server) |
 | `marker-key` | empty | A secret that signs the review markers, such as `${{ secrets.ANSWERABLE_MARKER_KEY }}`. Passed in the environment, never on the command line. See [Trust and markers](#trust-and-markers) |
-| `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited or deleted Answerable's comments. See [Tampering](#tampering) |
+| `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited Answerable's reviews or comments, or one of its reviews holds fewer inline comments or overflow findings than it was posted with. A deleted reply on a thread is not noticed. See [Tampering](#tampering) |
 | `full-review` | empty (`false`) | `true` always reviews afresh. Otherwise a review can [carry a verdict forward](#carrying-a-verdict-forward) |
 | `review-check-name`, `replies-check-name` | empty (`review`, `replies`) | The checks `/answerable review` and `/answerable recheck` re-run. See [Comment commands](#comment-commands) |
 | `fail-on`, `fail-on-new-findings`, `observe`, `on-error`, `fail-on-incomplete`, `resolvers`, `answer-authors` | empty | What fails the check. See [Gate policy](#gate-policy) |

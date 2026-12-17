@@ -590,7 +590,9 @@ SPECS: tuple[SettingSpec, ...] = (
         "tamper_check", "enum", "warn", input="tamper-check", choices=("warn", "fail"),
         help=(
             "What the replies check does when the reviewer's reviews or comments were "
-            "edited by someone else or its findings deleted: 'warn' (once) or 'fail'"
+            "edited by someone else, or inline comments or overflow findings were deleted "
+            "from one of its reviews (a deleted reply on a thread is not noticed): "
+            "'warn' (once) or 'fail'"
         ),
     ),
     # -- Carry-forward and comment commands (answerable.carry, answerable.commands)

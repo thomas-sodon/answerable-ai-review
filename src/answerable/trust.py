@@ -22,7 +22,8 @@ review marker signed with the ``marker_key`` setting
 
 :func:`find_tampering` lists the reviewer's own objects that someone else
 edited, and reviews that hold fewer inline comments or overflow lines than
-their marker says they were posted with.
+their marker says they were posted with.  The reviewer's replies on threads
+belong to no review with a marker, so a deleted reply is not noticed.
 """
 
 from __future__ import annotations

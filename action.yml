@@ -191,7 +191,7 @@ inputs:
     required: false
     default: ""
   tamper-check:
-    description: "What replies mode does when someone else edited or deleted Answerable's own reviews or comments: warn or fail (empty = the settings file, else warn)."
+    description: "What replies mode does when someone else edited Answerable's own reviews or comments, or one of its reviews holds fewer inline comments or overflow findings than it was posted with (a deleted reply on a thread is not noticed): warn or fail (empty = the settings file, else warn)."
     required: false
     default: ""
   fail-on:

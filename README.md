@@ -179,7 +179,8 @@ passes: review a fork's pull request yourself.
 hidden marker on each review, which lets a review on an unchanged diff carry
 the last verdict forward without a Claude session, and lets
 `tamper-check: fail` fail the gate when someone else edits Answerable's
-comments ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
+reviews or comments, or deletes inline comments or overflow findings from
+one of its reviews ([Trust and markers](docs/REFERENCE.md#trust-and-markers)):
 
 ```yaml
         with:
@@ -351,8 +352,10 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   identity (the default `github-token` is fine): if it posts as the PR's
   author, nothing on the PR holds back a finding. Each review carries a hidden
   marker; set `marker-key` from a secret to sign it, and `tamper-check: fail`
-  to fail `mode: replies` when someone else edits or deletes Answerable's
-  comments. See [Trust and markers](docs/REFERENCE.md#trust-and-markers).
+  to fail `mode: replies` when someone else edits Answerable's reviews or
+  comments, or deletes inline comments or overflow findings from one of its
+  reviews (a deleted reply on a thread is not noticed). See
+  [Trust and markers](docs/REFERENCE.md#trust-and-markers).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
   [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed (the review says
