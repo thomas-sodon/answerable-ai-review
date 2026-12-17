@@ -756,11 +756,15 @@ different severity, folded into a broader comment, or already resolved.
   check, the dedupe dropped only because that thread was being reopened. Both
   go through the usual posting rules (issue filter, thread skip).
 - **A bug that repeats one of the reviewer's own open, outdated threads**
-  (no issue link, and the reviewer's last reply on it is not already the
-  *defect persists* one) is not dropped either: an outdated thread no longer
-  gates, so the thread gets the *defect persists* reply at posting time,
-  after the same re-check, and stays open. It fails the run like a newly
-  posted finding, and the replies check then needs an answer to it.
+  (no issue link, the reviewer's last reply on it is not already the
+  *defect persists* one, and its last reply does not dispute the finding)
+  is not dropped either: an outdated thread no longer gates, so the thread
+  gets the *defect persists* reply at posting time, after the same
+  re-check, and stays open. It fails the run like a newly posted finding,
+  and the replies check then needs an answer to it. A thread whose last
+  reply disputes the finding (*Could not prove this defect*, from someone
+  [`answer-authors`](#gate-policy) counts) is answered, so the bug is
+  dropped as a duplicate.
 - **A finding that repeats one of the reviewer's own open threads the gate
   judges non-blocking** (not outdated, no issue link, and the reviewer's last
   reply on it is not already the *defect persists* one), while the finding
@@ -2151,8 +2155,9 @@ Before posting, the reviewer filters findings against the PR's current state:
   thread's author is a person with push access;
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
-  the reviewer's last reply there already says so. The thread then counts as
-  unanswered until someone replies;
+  the reviewer's last reply there already says so, or the thread's last
+  reply disputes the finding (it is escalated instead, below). The thread
+  then counts as unanswered until someone replies;
 - a finding that fails the check ([`fail-on`](#gate-policy), `pre-existing`)
   and matches the reviewer's own open thread that is not outdated, but that
   the replies check judges non-blocking (its root recorded a lower severity,
@@ -2167,9 +2172,12 @@ Before posting, the reviewer filters findings against the PR's current state:
   *Additional findings* lines of the reviewer's own bodies at its place (on
   its line, else in its file) all fail the check too (a bug matched to a
   review body is always posted);
-- findings on one of the reviewer's own threads where someone replied
+- findings on one of the reviewer's own open threads whose last reply is
   *"Could not prove this defect"* are escalated to a GitHub issue (labels
-  `ai-review` and the severity) instead of being re-posted. A last reply that
+  `ai-review` and the severity) instead of being re-posted, and the thread
+  gets a *Tracked in #N* reply. On an outdated thread that is only a bug,
+  the one finding raised again there; a nit or suggestion found again on an
+  outdated thread is skipped. A last reply that
   starts like one of the reviewer's own (*defect persists*, *resolved
   automatically*, *Tracked in #N*) is never a dispute, whoever wrote it: the
   first two quote the model's words, which may hold the phrase;

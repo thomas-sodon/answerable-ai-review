@@ -273,6 +273,35 @@ async def test_other_open_threads_are_plain_duplicates(node: dict[str, Any]) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_bug_repeating_an_outdated_thread_whose_last_reply_disputes_it_is_a_duplicate() -> None:
+    # The dispute answers the thread: replying there that a "previously
+    # resolved" defect persists would demand another answer to a finding
+    # someone already disputed, and fail the review.
+    node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
+                 replies=("Could not prove this defect: y is validated upstream.",))
+    result = await _dedupe([node], [_bug()], [{"id": 0, "existing": "T0", "reason": "r"}])
+    assert result.persisting == []
+    assert len(result.duplicates) == 1
+    assert result.findings == []
+
+
+def test_persisting_on_an_outdated_thread_disputed_since_is_skipped() -> None:
+    # The dedupe session saw no dispute; by posting time someone disputed it.
+    node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions")
+    pf = _persisting(node)
+    disputed = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions",
+                     replies=("Could not prove this defect.",))
+    host = _host([disputed])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+
+    result = reviewer.post_review(1, [], "Summary", diff="", persisting=[pf])
+
+    assert result.reopened == []
+    assert result.skipped == [pf.finding]
+    host.reply_to_review_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_non_bug_repeating_an_outdated_thread_is_a_duplicate() -> None:
     node = _node("PRRT_own", OWN, resolved=False, outdated=True, author="github-actions")
     result = await _dedupe([node], [_bug(severity="nit")], [{"id": 0, "existing": "T0"}])

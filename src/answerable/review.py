@@ -2233,8 +2233,10 @@ class PRReviewer:
         The code the thread was on changed, so a remediation run no longer
         acts on it.  A ``bug`` (by :func:`~answerable.policy.gate_severity`)
         found again there gets the "defect persists" reply, as on a resolved
-        thread — unless an issue link tracks it, or the reviewer's last reply
-        already says so.
+        thread — unless an issue link tracks it, the reviewer's last reply
+        already says so, or the thread's last reply disputes the finding
+        (:meth:`_dispute_counts`): that answers the thread, and such a finding
+        is escalated instead (:meth:`_handle_disagreements`).
         """
         return (
             not thread.is_resolved
@@ -2242,6 +2244,7 @@ class PRReviewer:
             and gate_severity(finding) == "bug"
             and not self._thread_has_issue_link(thread, ctx)
             and self._last_reviewer_marker(thread, ctx) != _DEFECT_PERSISTS_MARKER
+            and not self._dispute_counts(thread)
         )
 
     def _raises_own_again(
@@ -4538,13 +4541,17 @@ class PRReviewer:
         """Escalate findings a thread reply previously disputed.
 
         For each finding whose matching thread — one of the reviewer's own
-        (:meth:`_own_threads`) — ends with a "Could not prove" reply (and has
-        no issue link from a reply that may suppress a finding), file an
-        ``ai-review`` issue, or reuse an open issue that tracks the finding
+        (:meth:`_own_threads`), open — ends with a "Could not prove" reply
+        that counts (:meth:`_dispute_counts`, and no issue link from a reply
+        that may suppress a finding), file an ``ai-review`` issue, or reuse
+        an open issue that tracks the finding
         (:class:`~answerable.tracking.IssueTracker`), and reply ``Tracked in
-        #N``.  Returns ``(remaining, escalated)`` — escalated findings are
-        removed from the in-flight list so they are not re-posted as new
-        inline comments.
+        #N``.  On an outdated thread only a ``bug`` (by
+        :func:`~answerable.policy.gate_severity`) is escalated: it is the only
+        finding raised again there (:meth:`_should_raise_again`), and
+        anything else found there is skipped.  Returns ``(remaining,
+        escalated)`` — escalated findings are removed from the in-flight list
+        so they are not re-posted as new inline comments.
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
@@ -4574,7 +4581,7 @@ class PRReviewer:
             if (
                 thread is None
                 or thread.is_resolved
-                or thread.is_outdated
+                or (thread.is_outdated and gate_severity(finding) != "bug")
                 or not self._dispute_counts(thread)
                 or self._thread_has_issue_link(thread, ctx)
             ):

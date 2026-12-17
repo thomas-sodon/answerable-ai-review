@@ -10,7 +10,9 @@ from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, issue_record, trust
 
 from answerable.github import GitHubError
 from answerable.identity import Authorship
+from answerable.markers import _DEFECT_PERSISTS_MARKER
 from answerable.review import PRReviewer, ReviewFinding, ReviewThread
+from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # Helpers
@@ -741,3 +743,108 @@ class TestPostReviewDisputed:
         assert result.disputed == []
         assert result.posted == [bug]
         host.create_issue.assert_not_called()
+
+
+# ------------------------------------------------------------------
+# A dispute on a thread that went outdated since
+# ------------------------------------------------------------------
+
+
+_BUG_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
+_DISPUTE = "Could not prove this defect: os is used by a plugin."
+_PERSISTS = _DEFECT_PERSISTS_MARKER + " in the current PR:\n\n\U0001f41b **Unused import detected**"
+
+
+class TestDisputedOutdatedThread:
+    """A finding disputed on the reviewer's own thread, which then went outdated
+    (the code under it changed), and found again by a later review."""
+
+    def _host(self, *replies: str) -> MagicMock:
+        host = MagicMock()
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(is_outdated=True, body=_BUG_ROOT, reply_bodies=list(replies)),
+        ]
+        return host
+
+    @pytest.mark.parametrize("replies", [
+        pytest.param((_DISPUTE,), id="disputed"),
+        pytest.param((_DISPUTE, _PERSISTS, _DISPUTE), id="disputed-again-after-defect-persists"),
+    ])
+    def test_a_bug_found_again_is_escalated_not_raised_again(self, replies: tuple[str, ...]) -> None:
+        host = self._host(*replies)
+        reviewer = _reviewer(host)
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        assert result.disputed == [bug]
+        assert (result.posted, result.reopened) == ([], [])
+        host.create_issue.assert_called_once()
+        host.reply_to_review_comment.assert_called_once()
+        _pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+        assert comment_id == 100
+        assert body.startswith("Tracked in #99 ")
+        host.unresolve_review_thread.assert_not_called()
+        host.post_pr_review.assert_not_called()
+
+    def test_a_bug_whose_escalation_failed_is_skipped_not_raised_again(self) -> None:
+        # The thread still ends with the dispute, which answers it: replying
+        # that a defect "previously resolved" persists would make the replies
+        # check demand another answer on a finding already disputed.
+        host = self._host(_DISPUTE)
+        host.create_issue.return_value = None
+        reviewer = _reviewer(host)
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        assert result.skipped == [bug]
+        assert (result.posted, result.reopened, result.disputed) == ([], [], [])
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_a_dispute_that_does_not_count_does_not_hold_the_bug_back(self) -> None:
+        # Under answer_authors = "humans" a bot's dispute is nobody's answer:
+        # the thread still needs one, so the bug is raised again there.
+        host = self._host(_DISPUTE)
+        host.get_pr_review_threads.return_value[0]["comments"]["nodes"][1]["author"] = {
+            "__typename": "Bot", "login": "helper",
+        }
+        reviewer = PRReviewer(
+            "owner/repo", code_host=trusted(host),
+            settings=Settings().replace(answer_authors="humans"),
+        )
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        assert result.reopened == [bug]
+        host.create_issue.assert_not_called()
+        body = host.reply_to_review_comment.call_args[0][2]
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+
+    def test_a_suggestion_found_again_is_skipped_as_before(self) -> None:
+        # An outdated thread raises only a bug again; anything else found
+        # there is skipped, with nothing to escalate.
+        host = self._host(_DISPUTE)
+        reviewer = _reviewer(host)
+        suggestion = _make_finding(severity="suggestion")
+
+        result = reviewer.post_review(10, [suggestion], "Summary", diff=None)
+
+        assert result.skipped == [suggestion]
+        assert result.disputed == []
+        host.create_issue.assert_not_called()
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_escalated_thread_is_answered_in_the_replies_check(self) -> None:
+        host = self._host(_DISPUTE)
+        reviewer = _reviewer(host)
+        reviewer.post_review(10, [_make_finding(severity="bug")], "Summary", diff=None)
+        tracked = host.reply_to_review_comment.call_args[0][2]
+
+        audit_host = self._host(_DISPUTE, tracked)
+        audit = _reviewer(audit_host).find_unreplied_comments(10)
+
+        assert audit.inline == []
