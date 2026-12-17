@@ -197,3 +197,26 @@ class TestSarifUpload:
             for sentence in _sentences(text):
                 if "`security-events: write`" in sentence:
                     assert "`actions: read` in a private repository" in sentence, (name, sentence)
+
+
+def _section(text: str, heading: str) -> str:
+    """The body of the Markdown section *heading*, up to the next heading of any level."""
+    start = text.index(f"\n{heading}\n") + len(heading) + 2
+    end = re.compile(r"^#{1,6} ", re.MULTILINE).search(text, start)
+    return text[start: end.start() if end else len(text)]
+
+
+class TestIncompleteReview:
+    @pytest.mark.parametrize(("heading", "start"), [
+        ("### What the review covered", ""),
+        ("## Models, effort and caps", "In the last three"),
+    ])
+    def test_says_when_it_fails_the_run(self, heading: str, start: str) -> None:
+        # An incomplete review fails the run with fail-on-incomplete (cli._exit_inputs).
+        text = _section(DOCS["docs/REFERENCE.md"], heading)
+        if start:
+            text = _paragraph(text, start)
+        failing = [s for s in _sentences(text) if re.search(r"\bfail", s)]
+        assert failing
+        for sentence in failing:
+            assert "`fail-on-incomplete: true`" in sentence, sentence

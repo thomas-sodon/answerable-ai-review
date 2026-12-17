@@ -153,8 +153,8 @@ counts:
 | Fix check | No thread is resolved |
 
 In the last three the run goes on, warns once that the review is incomplete,
-and lists the passes in the run record's `incomplete_passes`. That doesn't fail
-the run.
+and lists the passes in the run record's `incomplete_passes`. That fails the
+run only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)).
 
 ## Providers and gateways
 
@@ -864,13 +864,14 @@ The run tracks every file the review didn't read in full:
 
 A posted review ends with a line such as `**Not reviewed:** 3 files (lockfiles: 1, over the size limits: 2): …`,
 naming up to 10 files, and a `**Reviewed in part:**` line when files were cut short. The job summary lists the files
-and the reason for each. When files were not reviewed or reviewed in part, the run warns once; this never fails the
-run. When the rules leave out every changed file, no session starts and the summary says so.
+and the reason for each. When files were not reviewed or reviewed in part, the run warns once; this fails the run
+only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)). When the rules leave out every changed file, no
+session starts and the summary says so.
 
 GitHub refuses the diff of a pull request over 300 files or 20,000 lines (HTTP 406). The run then builds the diff
 from the list of changed files GitHub gives (`pulls/{n}/files`, up to 3,000 files). A file that list gives no patch
 for, one whose name can't be written into a diff, and the files past the list's end are *not reviewed*; the run
-does not fail for them.
+fails for them only with `fail-on-incomplete: true`.
 
 ## Skipping a review
 
