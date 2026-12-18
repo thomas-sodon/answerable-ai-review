@@ -1031,14 +1031,14 @@ candidate.
   theirs after it would end it), or would be checked in the usual order if no
   one past the budget had disputed or kept a dispute standing; or a fix check
   stopped at a cap with a dispute shown was shown anything else than it would
-  be then, or, stopped at `max-cost-usd` in a
-  [sharded](#diff-sharding) review, whose parts split that cap and whose
-  retries get what the others left, another part was, or a part was checked
-  only for such a dispute. The warning names each such thread, says which of the two left its
-  dispute unchecked, and what clears it: someone who can answer resolving the
-  thread or answering it with something other than a dispute, resolving open
-  threads that need no more work so that fewer are checked before it, or
-  raising the cap. Otherwise a dispute left out stands unchecked, and a cap only
+  be then, or, stopped at `max-cost-usd` in a [sharded](#diff-sharding)
+  review (whose parts split that cap, and whose retries get what the others
+  left), another part was shown anything else, or a part was checked only for
+  the disputes of people past the budget. The warning names each such thread,
+  says which of the two left its dispute unchecked, and what clears it:
+  someone who can answer resolving the thread or answering it with something
+  other than a dispute, resolving open threads that need no more work so that
+  fewer are checked before it, or raising the cap. Otherwise a dispute left out stands unchecked, and a cap only
   warns, as within the budget.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
