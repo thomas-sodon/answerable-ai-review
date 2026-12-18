@@ -30,7 +30,14 @@ strict path is a full review, which costs time but never relaxes the gate):
   as who resolved it) before it posted that review.  A thread a later run
   resolved as fixed says the defect was gone from a later diff, not from
   the marked one: a revert brings the marked diff back with the defect, so
-  it is reviewed again.  When either time is unknown it is reviewed again.
+  it is reviewed again.  When either time is unknown it is reviewed again;
+* no thread carries a dispute the fix check would judge
+  (:meth:`~answerable.review.PRReviewer._disputes_to_judge`), when this
+  run's review would run the fix check: it runs only in a full review, and
+  a dispute posted since the marked review, or one an earlier run left
+  unjudged, would otherwise answer its thread unjudged.  One the reviewer
+  rejected is ended by its "Dispute not accepted" reply, so it does not
+  stop a carry.
 
 A run that posts nothing leaves no marker, so after a clean review the next
 run on the same diff reviews it again.  Whether a run may try at all (review
@@ -69,13 +76,15 @@ class ThreadFacts:
     reply, or who wrote the root is unknown; ``resolved_by_reviewer`` when the
     reviewer resolved it as fixed, and ``resolved_at`` then says when: the
     time GitHub gives for the reviewer's "resolved automatically" reply
-    (``""`` when unknown).
+    (``""`` when unknown).  ``disputed`` is set when it carries a dispute
+    the fix check of a full review would judge.
     """
 
     resolved: bool
     reviewer_involved: bool
     resolved_by_reviewer: bool
     resolved_at: str = ""
+    disputed: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,6 +114,7 @@ REASONS = {
     "merge-base-changed": "the merge base changed since the latest review",
     "thread-resolved": "someone else resolved a review thread",
     "resolved-later": "a review thread was resolved as fixed after the latest review, or when is not known",
+    "disputed": "a review thread has a dispute the fix check is to check",
     "carried": "the latest review covers this diff",
 }
 
@@ -199,6 +209,8 @@ def decide(
         if merge_base != marked_base:
             return no("merge-base-changed")
     for thread in threads:
+        if thread.disputed:
+            return no("disputed")
         if not thread.resolved or not thread.reviewer_involved:
             continue
         if not thread.resolved_by_reviewer:

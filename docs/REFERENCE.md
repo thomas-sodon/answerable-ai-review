@@ -1699,10 +1699,18 @@ hold, and otherwise the diff is reviewed as usual:
   run resolved as fixed says the defect was gone from a later diff, not
   from this one, so after a revert the diff is reviewed again. When either
   time is unknown, or both fall in the same second, it is reviewed again.
+- No open thread carries a [dispute](#disputed-threads) the fix check would
+  check, when this run's review would run the fix check. It runs only in a
+  full review, so a dispute posted since the review, or one an earlier run
+  left unchecked, would otherwise answer its thread unchecked. One the
+  reviewer answered with *Dispute not accepted* is ended by that reply.
 
 A run that posts no finding leaves no review, so no marker: after a clean
-review the next run on the same diff reviews it again. Any read that fails
-means a full review.
+review the next run on the same diff reviews it again. A run whose fix
+check left a dispute unchecked past the [50-person budget](#who-can-answer)
+(`dispute check`) leaves no marker either when it posts no finding, and one
+with `complete=0` when it does; the next run back at the marked diff checks
+that dispute by the rule above. Any read that fails means a full review.
 
 ### Tampering
 

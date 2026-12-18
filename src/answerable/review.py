@@ -3770,7 +3770,7 @@ class PRReviewer:
         checkout = self._check_checkout(head_sha)
         fix_check = self._resolve_fixed and checkout in _FIX_CHECK_CHECKOUTS
         carried = (
-            self._carry(pr_number, diff, head_sha)
+            self._carry(pr_number, diff, head_sha, fix_check=fix_check)
             if self.carry_forward and diff.strip() and reader.listed.complete else None
         )
         if carried is not None:
@@ -7288,12 +7288,16 @@ class PRReviewer:
         self._merge_bases[key] = found
         return found
 
-    def _carry(self, pr_number: int, diff: str, head_sha: str | None) -> CarriedForward | None:
+    def _carry(
+        self, pr_number: int, diff: str, head_sha: str | None, *, fix_check: bool = True,
+    ) -> CarriedForward | None:
         """The review whose verdict this run may carry forward, or ``None``
         (:func:`answerable.carry.decide`).
 
-        Any read that fails, or answers with something unexpected, means a
-        full review; so does a head commit that is not known.
+        With *fix_check* (a full review would run the fix check), a thread
+        with a dispute it would judge means a full review, so the dispute is
+        judged.  Any read that fails, or answers with something unexpected,
+        means a full review; so does a head commit that is not known.
         """
         if not is_commit_sha(head_sha) or not isinstance(head_sha, str):
             logger.info("Reviewing the diff: the head commit is not known")
@@ -7307,7 +7311,7 @@ class PRReviewer:
             comments = self._gate_comments(pr_number)
             tampering = self._tampering(pr_number, reviews, raw_threads, comments)
             threads = self._parse_review_threads(raw_threads)
-            facts = [self._thread_facts(thread, ctx) for thread in threads]
+            facts = [self._thread_facts(thread, ctx, disputes=fix_check) for thread in threads]
             decision = carry.decide(
                 ctx, reviews, tampering=tampering, threads=facts,
                 patch=diff_hash(diff), cfg=self._config_hash(),
@@ -7332,11 +7336,15 @@ class PRReviewer:
             )
         return decision.carried
 
-    def _thread_facts(self, thread: ReviewThread, ctx: TrustContext) -> carry.ThreadFacts:
+    def _thread_facts(
+        self, thread: ReviewThread, ctx: TrustContext, *, disputes: bool = True,
+    ) -> carry.ThreadFacts:
         """What :func:`answerable.carry.decide` needs of *thread*: whether it is
         resolved, whether the reviewer took part (or who wrote the root or a
-        reply is unknown), and whether the reviewer resolved it as fixed, and
-        then when (the time of its "resolved automatically" reply)."""
+        reply is unknown), whether the reviewer resolved it as fixed, and
+        then when (the time of its "resolved automatically" reply), and, with
+        *disputes*, whether it carries a dispute the fix check would judge
+        (:meth:`_disputes_to_judge`)."""
         replies = thread.replies()
         involved = (
             thread.root_by.author is None or ctx.is_reviewer(thread.root_by.author)
@@ -7348,6 +7356,7 @@ class PRReviewer:
             reviewer_involved=involved,
             resolved_by_reviewer=as_fixed,
             resolved_at=thread.reply_time(len(replies) - 1) if as_fixed else "",
+            disputed=disputes and bool(self._disputes_to_judge(thread, ctx)),
         )
 
     def _recheck_persisting(

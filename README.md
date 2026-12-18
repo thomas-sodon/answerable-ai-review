@@ -530,7 +530,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **Skip what was already reviewed:** with `marker-key` set, a review run on a
   diff that the last complete, signed review already covered (same settings,
   same merge base, no thread someone else resolved or that was resolved
-  after it, no finding left to an open issue) starts no Claude session and
+  after it, no dispute left to check, no finding left to an open issue)
+  starts no Claude session and
   passes as `carried-forward`; `full-review: true` turns that off. See
   [Carrying a verdict forward](docs/REFERENCE.md#carrying-a-verdict-forward).
 - **Comment commands:** in a `mode: command` workflow on `issue_comment`,

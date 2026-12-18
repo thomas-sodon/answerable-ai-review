@@ -9,6 +9,7 @@ Every doubt means a full review.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -19,12 +20,14 @@ import pytest
 from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, comment_node, pr_meta, trusted, written
 
 from answerable import carry, cli
+from answerable.answers import MAX_PERMISSION_LOOKUPS
 from answerable.carry import CarriedForward, ThreadFacts, decide, latest_marked_review
 from answerable.gate import ExitInputs, Result, decide_exit
 from answerable.github import BranchHead, GitHubError, PRMeta, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
     REVIEW_MARKER,
     ReviewStamp,
     diff_hash,
@@ -203,6 +206,16 @@ class TestDecide:
         assert found.reason == reason
         assert (found.carried is not None) is (reason == "carried")
 
+    @pytest.mark.parametrize("resolved", [False, True])
+    def test_a_thread_with_a_dispute_to_check_does_not_carry(self, resolved: bool) -> None:
+        # The fix check judges each dispute that may answer its thread, and
+        # it runs only in a full review: a carried verdict would leave a
+        # wrong dispute answering its thread unjudged.
+        facts = ThreadFacts(resolved=resolved, reviewer_involved=False, resolved_by_reviewer=False,
+                            disputed=True)
+        found = _decide([_review(submitted_at=POSTED)], threads=(facts,))
+        assert (found.carried, found.reason) == (None, "disputed")
+
     @pytest.mark.parametrize(("resolved_at", "submitted_at"), [
         (AFTER, POSTED),     # the reviewer resolved it as fixed in a later run
         (POSTED, POSTED),    # in the same second: which came first can't be told
@@ -225,7 +238,7 @@ class TestDecide:
         for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
                        "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
                        "merge-base-unknown", "merge-base-changed", "thread-resolved",
-                       "resolved-later", "tracked", "capped", "carried"):
+                       "resolved-later", "tracked", "capped", "disputed", "carried"):
             assert reason in carry.REASONS
 
 
@@ -292,6 +305,17 @@ class TestThreadFacts:
         assert self._facts(_thread(root_by=None)).reviewer_involved is True
         thread = _thread(root_by=MAINTAINER, replies=[("who?", None)])
         assert self._facts(thread).reviewer_involved is True
+
+    def test_a_dispute_the_fix_check_would_check(self) -> None:
+        dispute = ("Disputed: the caller never passes zero here.", MAINTAINER)
+        assert self._facts(_thread(resolved=False, replies=[dispute])).disputed is True
+        # The reviewer's rejection ends it: the next dispute is a new reply.
+        rejected = (_DISPUTE_REJECTED_MARKER + ", so this thread needs another answer.", REVIEWER)
+        assert self._facts(_thread(resolved=False, replies=[dispute, rejected])).disputed is False
+        # No dispute, or none the fix check would check: a run without it.
+        assert self._facts(_thread(resolved=False, replies=[("Fixed in abc1234", MAINTAINER)])).disputed is False
+        reviewer = PRReviewer("o/r", code_host=trusted())
+        assert reviewer._thread_facts(_thread(resolved=False, replies=[dispute]), CTX, disputes=False).disputed is False
 
 
 # -- The reviewer ------------------------------------------------------------------
@@ -454,6 +478,78 @@ class TestReviewerCarriesForward:
                              databaseId=6, path="a.py", createdAt=resolved_at),
             ], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         }
+
+    @staticmethod
+    def _disputed(*more: dict[str, Any]) -> dict[str, Any]:
+        """The marked review's open thread, on which a maintainer then disputed it wrongly."""
+        return {
+            "id": "T1", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+            "comments": {"nodes": [
+                comment_node("🐛 **Division by zero in parser**\n\nd", databaseId=5, path="a.py", line=2),
+                comment_node("Disputed: the caller never passes zero here.", databaseId=6, path="a.py",
+                             by=MAINTAINER),
+                *more,
+            ], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        }
+
+    async def test_a_dispute_posted_after_the_review_means_a_full_review(self) -> None:
+        # The same diff again (an empty commit, a reopen): the fix check,
+        # which runs only in a full review, judges the dispute, as 0.3.0's
+        # review did on every push; carried, it would answer the thread
+        # unjudged in the reply check (m2-reg3-trust-3).
+        settings = Settings().replace(verify_findings=False, dedupe_findings=False, marker_key=KEY)
+        host = _host(_post(settings, [_finding()]), threads=[self._disputed()])
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+        assert full.await_args.kwargs["fix_check"] is True
+
+    async def test_a_dispute_an_earlier_run_left_unjudged_past_the_budget_means_a_full_review(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # Run 1 posts the bug and its marker.  A later run, at another diff,
+        # had someone past the permission budget, and its fix check left the
+        # maintainer's dispute out ("dispute check"): it failed and posted no
+        # review, so run 1's marker is still the latest.  Back at run 1's
+        # diff (a revert) the dispute, read past the budget here too, still
+        # stands unjudged, so it is judged: the budget never relaxes the
+        # gate (X5).
+        settings = Settings().replace(verify_findings=False, dedupe_findings=False, marker_key=KEY)
+        fifty = {
+            "id": "T0", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+            "comments": {"nodes": [
+                comment_node("🐛 **Other bug**\n\nx", databaseId=3, path="a.py", line=1),
+                *(comment_node("Fixed in abc1234", path="a.py", by=Actor(f"p{i}", False))
+                  for i in range(MAX_PERMISSION_LOOKUPS)),
+            ], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        }
+        host = _host(_post(settings, [_finding()]), threads=[fifty, self._disputed()])
+        host.get_permission.side_effect = lambda login: "write" if login == MAINTAINER.login else "none"
+        with caplog.at_level(logging.INFO, logger="answerable"):
+            result, full = await _run_review(host, settings)
+        assert result.carried_forward is None
+        full.assert_awaited_once()
+        assert "Read the permissions of 50 people" in caplog.text
+        assert carry.REASONS["disputed"] in caplog.text
+
+    async def test_a_dispute_the_reviewer_rejected_still_carries(self) -> None:
+        settings = Settings().replace(verify_findings=False, dedupe_findings=False, marker_key=KEY)
+        rejected = comment_node(
+            _DISPUTE_REJECTED_MARKER + ", so this thread needs another answer.\n\nr", databaseId=7, path="a.py",
+        )
+        host = _host(_post(settings, [_finding()]), threads=[self._disputed(rejected)])
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
+        full.assert_not_awaited()
+
+    async def test_a_dispute_carries_when_no_review_would_check_it(self) -> None:
+        # Without resolve-fixed-threads no fix check runs, so a full review
+        # judges no dispute either.
+        settings = _settings()
+        host = _host(_post(settings, [_finding()]), threads=[self._disputed()])
+        result, full = await _run_review(host, settings)
+        assert result.carried_forward == CarriedForward(review_id=1, commit=SHA)
+        full.assert_not_awaited()
 
     async def test_a_fix_reverted_after_its_thread_was_resolved_is_reviewed_again(self) -> None:
         # Run 1 posts the bug at this diff. A later run, on the fixed diff,
