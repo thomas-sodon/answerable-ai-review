@@ -465,8 +465,10 @@ def _unreported_cost(stats: RunStats, bound: float | None) -> None:
         logger.warning("Claude session stopped before it reported its cost; its cost is unknown")
 
 
-def _session_cap(stats: RunStats, error: SessionCapError) -> SessionCapError:
-    """Count *error* in *stats* and log it; returns it for ``raise``."""
+def _session_cap(stats: RunStats, error: SessionCapError, *, retry: bool) -> SessionCapError:
+    """Count *error* in *stats* and log it; returns it for ``raise``.
+    *retry*: the attempt it stopped was a retry (:class:`SessionCapError`)."""
+    error.retry = error.retry or retry
     stats.caps[error.kind] += 1
     logger.warning("Claude session: %s", error)
     return error
@@ -505,7 +507,9 @@ async def query(
 
     A session stopped by ``max_turns``, by its share of the run's budget or
     by ``timeout_seconds`` raises :class:`~answerable.caps.SessionCapError`,
-    and is not retried; so does an attempt the budget has no room for.
+    and is not retried; so does an attempt the budget has no room for.  Its
+    ``retry`` is set when the attempt stopped was a retry, which reserved
+    from what was left once earlier attempts, and other sessions, had spent.
     Every attempt's reported cost is added to the stats either way; an
     attempt that started but stopped before the CLI reported a cost counts
     at its ``max_budget_usd`` (see :class:`RunStats`).
@@ -567,7 +571,7 @@ async def query(
         try:
             reserved = opts.budget.reserve(opts.budget_share) if opts.budget is not None else None
         except SessionCapError as exc:
-            raise _session_cap(stats, exc) from None
+            raise _session_cap(stats, exc, retry=attempt > 0) from None
         attempt_opts = dict(sdk_opts)
         budgets = [b for b in (opts.max_budget_usd, reserved) if b is not None]
         if budgets:
@@ -655,7 +659,7 @@ async def query(
                     await messages.aclose()
                 raise _session_cap(stats, SessionCapError(
                     "timeout", f"no result within {opts.timeout_seconds:g}s",
-                )) from None
+                ), retry=attempt > 0) from None
 
             failure = None
             if last is None:
@@ -667,7 +671,9 @@ async def query(
             if cap is not None:
                 # The CLI reported the cap but did not end with an error.
                 failure = "SessionCapError"
-                raise _session_cap(stats, SessionCapError(cap, f"after {last.num_turns} turn(s)"))
+                raise _session_cap(
+                    stats, SessionCapError(cap, f"after {last.num_turns} turn(s)"), retry=attempt > 0,
+                )
 
             usage.total_cost_usd = last.total_cost_usd
             usage.num_turns = last.num_turns
@@ -709,7 +715,7 @@ async def query(
                 cap = cap_of_subtype(last.subtype)
             if cap is not None:
                 turns = f"after {last.num_turns} turn(s)" if last is not None else ""
-                raise _session_cap(stats, SessionCapError(cap, turns)) from exc
+                raise _session_cap(stats, SessionCapError(cap, turns), retry=attempt > 0) from exc
             last_exc = exc
             if stderr_lines:
                 joined = "\n".join(stderr_lines)

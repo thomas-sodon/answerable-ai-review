@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from claude_agent_sdk.types import ResultMessage
 from hosts import trusted
 
 from answerable import cli
@@ -1907,6 +1908,105 @@ def test_a_capped_shard_only_warns_when_the_budget_changed_no_session_of_the_fix
     result, shares = _sharded_fix_check(_c_thread("q0", by="atk"), cap="turns", retried=True)
     assert result.incomplete == ["fix check"]
     assert _gate(result) == (0, Result.PASSED)
+
+
+def test_a_capped_first_attempt_only_warns_when_the_budget_changed_only_what_another_shard_is_shown() -> None:
+    # As the first case of the last test, with q0 (past the budget) disputing
+    # X0, the reviewer's finding on c.py.  c.py's session is shown that
+    # dispute too (X5), which 0.3.0's was not, but the split is 0.3.0's: a
+    # first attempt reserves before any session's cost is counted, so shard
+    # a.py was given $0.45 whatever c.py spends, and the budget cannot be why
+    # it stopped at max-cost-usd.  The cap only warns, as in 0.3.0; it used
+    # to fail the review (b3c-1).
+    result, shares = _sharded_fix_check(_c_thread("q0", by="reviewer[bot]"))
+    assert shares == ["2: $0.45"]
+    assert result.rejected == [] and result.incomplete == ["fix check"]
+    assert result.unjudged_disputes == []
+    assert _gate(result) == (0, Result.PASSED)
+
+
+def _sharded_fix_check_through_the_sdk(
+    other: dict[str, Any], *, transient: bool,
+) -> tuple[ReviewResult, list[float | None]]:
+    """As :func:`_sharded_fix_check`, with the run's real budget and
+    :func:`answerable.sdk.query` (only the Agent SDK is faked): shard c.py's
+    session spends $0.44 and finishes before shard a.py's session stops at
+    max-cost-usd.  With *transient*, a.py's first attempt fails first with
+    an error the SDK retries, so the retry reserves from what c.py left.
+    Returns the result and the max_budget_usd of each of a.py's attempts."""
+    node = _node(("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [node, _fifty_fixed(), other]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    reviewer.budget = RunBudget(1.00, lambda: reviewer.stats.cost_usd)
+    given: list[float | None] = []
+    done = asyncio.Event()
+
+    def fake_query(*, prompt: str, options: Any) -> Any:
+        async def gen() -> Any:
+            if "a.py:2" not in prompt:
+                await asyncio.sleep(0)
+                done.set()  # c.py's cost is counted before a.py's session goes on
+                yield ResultMessage(
+                    subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1,
+                    session_id="c", total_cost_usd=0.44,
+                    result=json.dumps({"verdicts": [{"id": 0, "verdict": "unsure", "reason": ""}]}),
+                )
+                return
+            given.append(options.max_budget_usd)
+            await done.wait()
+            if transient and len(given) == 1:
+                raise RuntimeError("Command failed with exit code 1")
+            yield ResultMessage(
+                subtype="error_max_budget_usd", duration_ms=1, duration_api_ms=1, is_error=True, num_turns=3,
+                session_id="a", total_cost_usd=options.max_budget_usd, result=None,
+            )
+
+        return gen()
+
+    result = ReviewResult()
+    with patch("answerable.sdk._query", side_effect=fake_query), patch("answerable.sdk._RETRY_BASE_DELAY", 0.0):
+        asyncio.run(reviewer._check_fixed(
+            1, result, {}, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
+        ))
+    assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
+    return result, given
+
+
+@pytest.mark.parametrize("disputer", [None, "lead", "q0"])
+def test_a_capped_first_attempt_through_the_sdk_is_given_its_share_whatever_another_shard_spends(
+    disputer: str | None,
+) -> None:
+    # Shard a.py's first attempt reserves alongside c.py's, before c.py has
+    # spent, so it is given its share of 0.3.0's split however X0's thread
+    # reads: stopped at max-cost-usd, the cap only warns (b3c-1).
+    result, given = _sharded_fix_check_through_the_sdk(_c_thread(disputer, by="reviewer[bot]"), transient=False)
+    assert given == [0.45]
+    assert result.rejected == [] and result.incomplete == ["fix check"]
+    assert _gate(result) == (0, Result.PASSED)
+
+
+@pytest.mark.parametrize("disputer", ["lead", "q0"])
+def test_a_capped_sdk_retry_fails_the_review_when_another_shard_was_given_more_past_the_budget(
+    disputer: str,
+) -> None:
+    # Shard a.py's first attempt fails with an error the SDK retries; the
+    # retry reserves from what c.py left, so what c.py spent on q0's dispute
+    # (past the budget, shown to it as 0.3.0's was not) may be why it stops
+    # at max-cost-usd.  As for a retry of an unusable answer, that fails the
+    # review; with X0's dispute by lead, read within the budget, the budget
+    # changed nothing and the cap only warns.
+    result, given = _sharded_fix_check_through_the_sdk(_c_thread(disputer, by="reviewer[bot]"), transient=True)
+    assert given == [0.45, pytest.approx(0.252)]
+    assert result.rejected == []
+    if disputer == "lead":
+        assert result.incomplete == ["fix check"]
+        assert _gate(result) == (0, Result.PASSED)
+    else:
+        assert result.incomplete == ["fix check", "dispute check"]
+        assert [d.where for d in result.unjudged_disputes] == ["a.py:2"]
+        assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
 
 
 @pytest.mark.parametrize("other", ["read", "past-the-budget"])

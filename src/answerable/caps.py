@@ -42,11 +42,18 @@ BUDGET_FLOOR_USD: Final = 0.05
 
 
 class SessionCapError(RuntimeError):
-    """A session stopped at, or could not start under, one of the caps."""
+    """A session stopped at, or could not start under, one of the caps.
 
-    def __init__(self, kind: CapKind, detail: str = "") -> None:
+    *retry* says the session was a retry (by the SDK, or of an unusable
+    answer): it reserved its share of :class:`RunBudget` after other
+    sessions' costs may have been counted, where a first attempt of
+    sessions starting together reserves before any is.
+    """
+
+    def __init__(self, kind: CapKind, detail: str = "", *, retry: bool = False) -> None:
         self.kind: CapKind = kind
         self.setting = CAP_SETTINGS[kind]
+        self.retry = retry
         message = f"session stopped at the {self.setting} cap"
         super().__init__(f"{message}: {detail}" if detail else message)
 

@@ -227,6 +227,38 @@ class TestBudget:
         assert stats.caps == {"budget": 1}
 
     @pytest.mark.asyncio
+    async def test_a_first_attempt_stopped_at_a_cap_is_not_a_retry(self) -> None:
+        with pytest.raises(SessionCapError) as exc:
+            await _run(_Session(_cap_error("error_max_budget_usd")), QueryOptions(budget=RunBudget(1.0, lambda: 0.0)))
+        assert exc.value.retry is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("subtype", ["error_max_budget_usd", "error_max_turns"])
+    async def test_a_retry_stopped_at_a_cap_says_so(self, subtype: str) -> None:
+        # A retry reserves from what is left once other sessions have spent.
+        session = _Session(
+            [RuntimeError("Command failed with exit code 1")],
+            [_result(subtype=subtype, is_error=True, result=None)],
+        )
+        with pytest.raises(SessionCapError) as exc:
+            await _run(session, QueryOptions(budget=RunBudget(1.0, lambda: 0.0)))
+        assert session.calls == 2
+        assert exc.value.retry is True
+
+    @pytest.mark.asyncio
+    async def test_a_retry_the_budget_has_no_room_for_says_so(self) -> None:
+        stats = RunStats()
+        budget = RunBudget(1.0, lambda: stats.cost_usd)
+        session = _Session(
+            [_result(subtype="error_during_execution", is_error=True, total_cost_usd=0.97, result=None),
+             RuntimeError("Command failed with exit code 1")],
+        )
+        with pytest.raises(SessionCapError) as exc:
+            await _run(session, QueryOptions(stats=stats, budget=budget))
+        assert session.calls == 1
+        assert (exc.value.kind, exc.value.retry) == ("budget", True)
+
+    @pytest.mark.asyncio
     async def test_a_capped_session_releases_its_reservation(self) -> None:
         stats = RunStats()
         budget = RunBudget(1.0, lambda: stats.cost_usd)

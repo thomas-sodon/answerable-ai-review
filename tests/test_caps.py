@@ -24,6 +24,10 @@ class TestSessionCapError:
     def test_detail_follows_the_setting(self) -> None:
         assert str(SessionCapError("turns", "30 turns")) == "session stopped at the max-turns cap: 30 turns"
 
+    def test_not_a_retry_unless_told(self) -> None:
+        assert SessionCapError("budget").retry is False
+        assert SessionCapError("budget", "d", retry=True).retry is True
+
     def test_settings_are_action_input_names(self) -> None:
         assert CAP_SETTINGS == {
             "turns": "max-turns", "budget": "max-cost-usd", "timeout": "session-timeout-minutes",

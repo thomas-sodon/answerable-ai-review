@@ -3753,12 +3753,18 @@ class PRReviewer:
         is the number of sessions starting together, which split what is
         left of the run's budget.  A session cap raises
         :class:`~answerable.caps.SessionCapError`, which is never retried.
+        When it stops the second session, which reserves from what the first
+        and any session alongside it left, its ``retry`` is set.
         """
         problem: str | None = None
         data: Any = None
         for attempt in (1, 2):
             options = self.sessions.options(kind, stats=self.stats, budget=self.budget, share=share)
-            sdk_result = await query(prompt=prompt, options=options)
+            try:
+                sdk_result = await query(prompt=prompt, options=options)
+            except SessionCapError as exc:
+                exc.retry = exc.retry or attempt == 2
+                raise
             self._absorb(result, ReviewResult(
                 tokens_used=sdk_result.usage.total_tokens,
                 cost_usd=sdk_result.usage.total_cost_usd,
@@ -5477,7 +5483,9 @@ class PRReviewer:
         left, so past the budget a shard's session stopped at that cap with a
         dispute shown also makes the review incomplete (``dispute check``)
         when the budget brought in a shard the least 0.3.0's check would have
-        been given has none of, or changed what another shard is shown.
+        been given has none of, or, for a retry, changed what another shard
+        is shown.  A first attempt reserves before any session's cost is
+        counted, so what another shard spends cannot change its share.
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
@@ -5540,19 +5548,20 @@ class PRReviewer:
             routed[idx].append(thread)
         parts = [ReviewResult() for _ in shards]
         share = sum(1 for threads in routed if threads)
-        # The shards split max-cost-usd, and a retry is held to what the
-        # others left: a shard only the budget brought in, or another shown
-        # more than its floor, may be why one stops at that cap (X5).
-        widened = False
+        # The shards split max-cost-usd: a shard only the budget brought in
+        # may be why one stops at that cap (X5).  A retry is held to what the
+        # others left, so for a retry another shard shown more than its floor
+        # may be why as well; a first attempt reserves before any cost is
+        # counted, so for one it cannot be.
+        split = others = False
         if floor is not None:
             ids = {t.thread_id for t in floor[0]}
-            widened = share > sum(1 for threads in routed if any(t.thread_id in ids for t in threads)) or any(
-                self._floor_changed(threads, disputes, floor) for threads in routed if threads
-            )
+            split = share > sum(1 for threads in routed if any(t.thread_id in ids for t in threads))
+            others = any(self._floor_changed(threads, disputes, floor) for threads in routed if threads)
         await asyncio.gather(*(
             self._check_fixed_candidates(
                 part, info, shard_diff, threads, disputes, fixable, share=share, floor=floor,
-                widened=widened,
+                split=split, others=others,
             )
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
@@ -5573,7 +5582,8 @@ class PRReviewer:
         *,
         share: int = 1,
         floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]] | None = None,
-        widened: bool = False,
+        split: bool = False,
+        others: bool = False,
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
@@ -5596,9 +5606,10 @@ class PRReviewer:
         *floor*'s), or when *floor* laid out alone shows it, as 0.3.0 might
         have; and a session cap with any dispute shown does when the entries
         shown are not the ones *floor* shows, or, for the max-cost-usd cap,
-        when *widened*: this session is one of a sharded check's, which split
-        that cap and what a retry has left, and the budget brought in a
-        shard or changed another's entries (:meth:`_check_fixed`).  The run
+        when this session is one of a sharded check's, which split that cap,
+        and the budget brought in a shard (*split*), or, for a retry, which
+        gets what the others left (:attr:`~answerable.caps.SessionCapError.retry`),
+        changed another's entries (*others*; :meth:`_check_fixed`).  The run
         then fails (:func:`~answerable.gate.decide_exit`).  Otherwise the
         budget changed nothing the fix check was given, and as within it a dispute left out
         stands unjudged, as in 0.3.0, and a cap only warns, as for any pass
@@ -5650,7 +5661,7 @@ class PRReviewer:
                 past and any(d is not None for _, d in shown)
                 and (
                     least is None or {(t.thread_id, d) for t, d in shown} != least
-                    or (widened and exc.kind == "budget")
+                    or (exc.kind == "budget" and (split or (others and exc.retry)))
                 )
             ):
                 left = self._unjudged(result, [t for t, d in shown if d is not None], exc.setting)

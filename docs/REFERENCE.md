@@ -182,10 +182,13 @@ cap, while the disputes it did not check still answer their threads. When the
 check was shown the same threads and disputes it would be shown if no one past
 the budget had disputed or kept a dispute standing, in the usual order, the
 budget changed nothing and the cap only warns, as within the budget. With a
-[sharded](#diff-sharding) review, the parts split `max-cost-usd` and a retry
-gets what the others left, so a part stopped at that cap only warns when, as
-well, every other part was shown what it would be shown then and none was
-checked only for the disputes of people past the budget.
+[sharded](#diff-sharding) review, the parts split `max-cost-usd`, so a part
+stopped at that cap only warns when, as well, none was checked only for the
+disputes of people past the budget. A retry (of a session that failed or gave
+an unusable answer) gets what the others left, so a retry stopped at that cap
+only warns when every other part was shown what it would be shown then, too. A
+first attempt is given its share before any part has spent, so what the other
+parts are shown does not change it.
 
 ## Providers and gateways
 
@@ -1032,9 +1035,9 @@ candidate.
   one past the budget had disputed or kept a dispute standing; or a fix check
   stopped at a cap with a dispute shown was shown anything else than it would
   be then, or, stopped at `max-cost-usd` in a [sharded](#diff-sharding)
-  review (whose parts split that cap, and whose retries get what the others
-  left), another part was shown anything else, or a part was checked only for
-  the disputes of people past the budget. The warning names each such thread,
+  review (whose parts split that cap), a part was checked only for the
+  disputes of people past the budget, or, for a retry (which gets what the
+  others left), another part was shown anything else. The warning names each such thread,
   says which of the two left its dispute unchecked, and what clears it:
   someone who can answer resolving the thread or answering it with something
   other than a dispute, resolving open threads that need no more work so that
