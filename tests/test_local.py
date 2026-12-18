@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -254,6 +255,45 @@ class TestDiff:
         if os.geteuid() != 0:  # root reads any file
             assert omitted["locked.py"] == "no-diff"
         assert not diff.coverage.complete and diff.coverage.files == len(diff.omitted)
+
+    def test_an_untracked_file_git_cannot_hash_is_in_the_coverage(self, repo: Path) -> None:
+        # As root every file reads, so the unreadable file above is only
+        # tested as another user. git exits 128 for it ("fatal: cannot hash"),
+        # which leaves that file unreviewed, not the whole review stopped.
+        (repo / "locked.py").write_text("y = 2\n")
+        (repo / "ok.py").write_text("x = 1\n")
+        real_git = local_mod._git
+
+        def git(args: Any, cwd: Path, **kwargs: Any) -> str:
+            if "--no-index" in args and args[-1] == "locked.py":
+                return real_git(["hash-object", "--", "no-such-file"], cwd)
+            return real_git(args, cwd, **kwargs)
+
+        with patch.object(local_mod, "_git", git):
+            diff = local_diff(repo, uncommitted=True)
+        assert "+x = 1" in diff.text and "y = 2" not in diff.text
+        assert diff.omitted == (("locked.py", "no-diff"),)
+        assert not diff.coverage.complete
+
+    @pytest.mark.parametrize("error", [
+        LocalError("git could not run (TimeoutExpired)"),
+        local_mod.MissingObjectsError("objects missing"),
+    ], ids=["git-could-not-run", "missing-objects"])
+    def test_git_that_cannot_run_on_an_untracked_file_stops_the_review(
+        self, repo: Path, error: LocalError,
+    ) -> None:
+        (repo / "new.py").write_text("x = 1\n")
+        real_git = local_mod._git
+
+        def git(args: Any, cwd: Path, **kwargs: Any) -> str:
+            if "--no-index" in args:
+                if isinstance(error, local_mod.MissingObjectsError):
+                    raise error
+                raise error from subprocess.TimeoutExpired("git", 1)
+            return real_git(args, cwd, **kwargs)
+
+        with patch.object(local_mod, "_git", git), pytest.raises(type(error), match=re.escape(str(error))):
+            local_diff(repo, uncommitted=True)
 
     # A name the file system cannot encode raises ValueError, not OSError.
     @pytest.mark.parametrize("error", [FileNotFoundError, ValueError])

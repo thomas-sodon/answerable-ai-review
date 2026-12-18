@@ -321,6 +321,27 @@ def _merge_base(root: Path, base: str | None) -> tuple[str, str]:
     )
 
 
+def _untracked_file_diff(root: Path, name: str, guard: _FilterGuard) -> str:
+    """The diff that adds the untracked file *name*, or ``""`` when git ran
+    and gave none: git exits 1 for a diff, and 128 (``fatal: cannot hash``)
+    for a file it cannot read, such as one its mode leaves unreadable.
+
+    git that could not run at all (:func:`_git` chains the ``OSError`` or
+    timeout), and objects missing from a partial clone, still raise."""
+    try:
+        return _git(
+            ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
+            ok=(0, 1), config=guard.options,
+        )
+    except MissingObjectsError:
+        raise
+    except LocalError as exc:
+        if exc.__cause__ is not None:
+            raise
+        logger.debug("git gave no diff of the untracked %s: %s", _shown(name), exc)
+        return ""
+
+
 def _untracked(
     root: Path, guard: _FilterGuard = _FilterGuard(),
 ) -> tuple[str, list[tuple[str, str]]]:
@@ -368,11 +389,7 @@ def _untracked(
                 omitted.append((shown, "size"))
                 continue
             else:
-                # git exits 1 both for a diff and when it cannot read the file.
-                diff = _git(
-                    ["diff", *_DIFF_OPTIONS, "--no-index", "--", "/dev/null", name], root,
-                    ok=(0, 1), config=guard.options,
-                )
+                diff = _untracked_file_diff(root, name, guard)
         except (OSError, ValueError):
             diff = ""
         if not diff:
