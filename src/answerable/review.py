@@ -1541,8 +1541,9 @@ _ESCALATION_TEMPLATE_RE = re.compile(
     re.MULTILINE,
 )
 # The File line of that issue's body, the first line of its kind there: the
-# path as one code span (:func:`~answerable.sanitize.code_span`), or in single
-# backticks as v0.2.0 wrote it.
+# path as :func:`_issue_file` writes it (one code span, each hidden character
+# as U+FFFD), as one code span of the path itself as earlier runs wrote it, or
+# in single backticks as v0.2.0 did.
 _ESCALATION_FILE_RE = re.compile(r"^- \*\*File:\*\* (.*?)[ \t\r]*$", re.MULTILINE)
 # Python-built markers a posted body may carry.
 _POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
