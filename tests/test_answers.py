@@ -1142,3 +1142,43 @@ def test_a_reopened_counts_by_its_author_whoever_edited_it() -> None:
     assert why is not None and "@stranger edited it" in why
     assert _why(_edited(_node(("dev", FIX)), 1, "owner")) is None
 
+
+# ------------------------------------------------------------------
+# X5: the budget never relaxes the gate, the escalation trigger
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("later", [FIX, PERSISTS], ids=["fixed", "copied-note"])
+@pytest.mark.parametrize("lead", ["budget", "read", "error"])
+def test_past_the_budget_a_later_reply_stops_an_escalation(later: str, lead: str) -> None:
+    # An escalation holds the bug (c) where without it, on an outdated
+    # thread, the bug is raised again and the thread needs an answer.  dev's
+    # "Could not prove" is followed by lead's "fixed" or copy of a note.  Past
+    # the budget (X5) lead's reply decides, or their note ends the search, as
+    # when someone who can answer wrote it: no escalation, so the bug is
+    # raised again.  Read (lead can't answer) or a failed lookup (0.3.0's
+    # value), it is passed over and dev's dispute escalates the bug.
+    node = {**_node(("dev", DISPUTE), ("lead", later)), "isOutdated": True}
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host)
+    if lead == "budget":
+        _spend(reviewer, "dev")
+    elif lead == "error":
+        def permission(login: str) -> str:
+            if login == "lead":
+                raise GitHubError("HTTP 502")
+            return PERMISSIONS.get(login, "read")
+
+        host.get_permission.side_effect = permission
+    else:
+        host.get_permission.side_effect = lambda login: PERMISSIONS.get(login, "read")
+    result = reviewer.post_review(1, [BUG], "s")
+    if lead == "budget":
+        assert result.disputed == []
+        host.create_issue.assert_not_called()
+        assert node["comments"]["nodes"][-1]["body"].startswith(_DEFECT_PERSISTS_MARKER)
+        assert _unanswered(host)
+    else:
+        assert result.disputed == [BUG]
+        host.create_issue.assert_called_once()
+        assert node["comments"]["nodes"][-1]["body"].startswith("Tracked in #9")

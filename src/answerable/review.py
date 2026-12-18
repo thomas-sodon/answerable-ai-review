@@ -6502,25 +6502,33 @@ class PRReviewer:
         not prove" verdict (:meth:`_is_disagreement`).
 
         Newest first, a note of the reviewer's (:meth:`_is_reviewer_note`,
-        an unread permission counting as none) ends the search: the
-        reviewer has had its say since.  Anyone else's copy of one is never
-        the verdict: the notes hold the model's words, which may quote the
-        phrase.  Otherwise the first reply that counts
+        a failed lookup counting as none) ends the search: the reviewer has
+        had its say since.  Anyone else's copy of one is never the verdict:
+        the notes hold the model's words, which may quote the phrase.
+        Otherwise the first reply that counts
         (:meth:`~answerable.answers.CanAnswer.counts`: its author can answer,
         and so does anyone else who edited it) decides: the issue opened for
         it would answer the finding, and anyone can comment.  If that can't
         be read, the thread isn't disputed.
+
+        An escalation holds the finding (part (c) of :mod:`answerable.holds`)
+        where without it the finding is held only while the thread gates it,
+        or is raised again, reopened or posted.  So someone past the run's
+        budget never makes one (X5): their note ends the search, and their
+        reply decides unless it is itself the disagreement, which does not
+        count.
         """
         if not any(self._is_disagreement(body) for body, _ in thread.replies()):
             return False
         ctx = self._ctx_or_any(ctx)
         for body, by, login in reversed(_replies_with_logins(thread)):
             if body.startswith(_REVIEWER_NOTE_MARKERS):
-                if self._is_reviewer_note(body, by, ctx, strict=False, login=login):
+                if self._is_reviewer_note(body, by, ctx, strict=False, budget=True, login=login):
                     return False
                 continue
-            if self._answerers.counts(by):
-                return self._is_disagreement(body)
+            disagrees = self._is_disagreement(body)
+            if self._answerers.counts(by, budget=not disagrees):
+                return disagrees
         return False
 
     def _escalates(
