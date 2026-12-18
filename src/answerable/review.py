@@ -103,7 +103,7 @@ from answerable.prompt import (
 )
 from answerable.provider import github_host
 from answerable.rules import RULE_ID_RE
-from answerable.sanitize import after_label, code_span, is_postable, markdown_path
+from answerable.sanitize import after_label, code_span, has_hidden, is_postable, markdown_path
 from answerable.scope import REASON_TEXT, Coverage, DiffScope, coverage_note
 from answerable.sdk import (
     DisallowedToolError,
@@ -1652,6 +1652,19 @@ def _shown_path(path: str) -> str:
     return markdown_path(path)
 
 
+def _issue_file(path: str) -> str:
+    """*path* as an escalation issue's File line shows it: one code span, with
+    hidden characters (:func:`~answerable.sanitize.has_hidden`) shown as
+    U+FFFD, so the issue passes :func:`_check_postable`."""
+    return code_span("".join("\ufffd" if has_hidden(ch) else ch for ch in path))
+
+
+def _issue_file_names(path: str) -> tuple[str, ...]:
+    """The File lines that name *path*: as :func:`_issue_file` writes it, as
+    the reviewer wrote it before hiding hidden characters, and as v0.2.0 did."""
+    return (_issue_file(path), code_span(path), f"`{path}`")
+
+
 def _coverage_note(coverage: object) -> str:
     """The review body's "Not reviewed" note for *coverage*, or ``""`` (also
     for anything not a :class:`~answerable.scope.Coverage`)."""
@@ -2612,8 +2625,9 @@ class PRReviewer:
 
         Its File line (:data:`_ESCALATION_FILE_RE`) names exactly the
         finding's file, as :meth:`_create_issue_for_disputed_finding` writes
-        it or as v0.2.0 did, and its title past the ``AI Review:`` prefix is
-        the finding's by the title matcher's rules (:func:`_same_title`).
+        it, wrote it or v0.2.0 did (:func:`_issue_file_names`), and its title
+        past the ``AI Review:`` prefix is the finding's by the title matcher's
+        rules (:func:`_same_title`).
         The rest of its text is the model's words about that one defect: an
         issue that tracked every finding in its file sharing two of them
         would keep unrelated bugs from being posted, on any pull request.
@@ -2621,7 +2635,7 @@ class PRReviewer:
         if not finding.file or not isinstance(issue.body, str) or not isinstance(issue.title, str):
             return False
         line = _ESCALATION_FILE_RE.search(issue.body)
-        if line is None or line.group(1) not in (code_span(finding.file), f"`{finding.file}`"):
+        if line is None or line.group(1) not in _issue_file_names(finding.file):
             return False
         return _same_title(finding.title, _ESCALATION_TITLE_RE.sub("", issue.title))
 
@@ -2666,9 +2680,9 @@ class PRReviewer:
         if names_file.search(f"{title} {body}".lower()) is not None:
             return True
         # The File line the reviewer writes (_create_issue_for_disputed_finding)
-        # shows the path through code_span, which defuses a "<!--" in it.
+        # shows the path through _issue_file, which defuses a "<!--" in it.
         file_line = _ESCALATION_FILE_RE.search(body)
-        return file_line is not None and file_line.group(1) in (code_span(finding.file), f"`{finding.file}`")
+        return file_line is not None and file_line.group(1) in _issue_file_names(finding.file)
 
     @staticmethod
     def _find_matching_issue(
@@ -6864,7 +6878,7 @@ class PRReviewer:
         )
         head = (
             f"## Review Finding (PR #{pr_number})\n\n"
-            f"- **File:** {code_span(finding.file)}\n"
+            f"- **File:** {_issue_file(finding.file)}\n"
             f"- **Line:** {finding.line}\n"
             f"- **Severity:** {finding.severity}\n\n"
         )
