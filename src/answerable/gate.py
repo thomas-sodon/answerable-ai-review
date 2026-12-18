@@ -60,8 +60,10 @@ class ExitInputs:
     (:mod:`answerable.carry`) and no session ran.  ``incomplete`` says the review
     did not read the whole diff, a pass stopped at a cap, or the fix check
     left a dispute out past the permission budget; it fails only with
-    ``fail_on_incomplete``.  With ``observe`` neither findings nor an
-    incomplete review fail the run, but ``displaced`` still does; with
+    ``fail_on_incomplete``, except for that last (``unjudged``), which fails
+    either way: the dispute left out still answers its thread, and the
+    budget never relaxes the gate (X5).  With ``observe`` neither findings
+    nor an incomplete review fail the run, but ``displaced`` still does; with
     ``fail_on_new_findings`` off, posted findings do not.
     """
 
@@ -77,6 +79,7 @@ class ExitInputs:
     withheld: int = 0
     displaced: int = 0
     incomplete: bool = False
+    unjudged: bool = False
     observe: bool = False
     fail_on_new_findings: bool = True
     fail_on_incomplete: bool = False
@@ -107,7 +110,8 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
        at the same head commit, or another open pull request there whose
        origin differs from this one's (``withheld``).
     5. Outside replies mode, an incomplete review fails
-       (``failed-incomplete``) only with ``fail_on_incomplete``.
+       (``failed-incomplete``) only with ``fail_on_incomplete``, or when the
+       fix check left a dispute out past the permission budget (``unjudged``).
     6. Otherwise the run passes.
 
     With ``observe``, what steps 4 and 5 would fail passes instead
@@ -138,7 +142,7 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
             failure = Result.WITHHELD
     elif inputs.blocking_posted > 0 and inputs.fail_on_new_findings:
         failure = Result.FAILED_FINDINGS
-    elif inputs.incomplete and inputs.fail_on_incomplete:
+    elif inputs.unjudged or (inputs.incomplete and inputs.fail_on_incomplete):
         failure = Result.FAILED_INCOMPLETE
     if failure is None:
         return ExitDecision(0, Result.PASSED)

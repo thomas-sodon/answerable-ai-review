@@ -1946,7 +1946,8 @@ class ReviewResult:
     (:mod:`answerable.caps`), whose findings or threads were kept as they
     were, and ``dispute check`` when the fix check's context budget left a
     dispute out while someone was past the permission budget
-    (:meth:`PRReviewer._check_fixed_candidates`); ``unreviewed`` names the
+    (:meth:`PRReviewer._check_fixed_candidates`), which fails the run
+    whatever ``fail-on-incomplete`` says; ``unreviewed`` names the
     files the size limits left out or cut short.  ``suppressed`` holds the verified findings the noise settings
     keep from being posted (:class:`~answerable.noise.NoisePolicy`); they
     still keep the threads they match open.
@@ -5156,9 +5157,9 @@ class PRReviewer:
         as well as the one before it (:meth:`_disputes_in`,
         :meth:`_effectively_open`), so anyone with 50 accounts can neither
         keep a dispute from being judged nor void its rejection; nor, with
-        theirs, silently crowd one out of the fix check's context budget, as
-        one left out then makes the review incomplete
-        (:meth:`_check_fixed_candidates`).  Without
+        theirs, crowd one out of the fix check's context budget and pass, as
+        the reviewer's threads are shown first then and one left out fails
+        the review (:meth:`_check_fixed`).  Without
         it, the acceptance's reading, anything of theirs stops the dispute
         from being accepted.
         """
@@ -5288,8 +5289,8 @@ class PRReviewer:
         a thread out.  Thread ``n`` in the text is ``shown[n]``.  Each entry
         is clipped to :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; entries past the budget are left out and
-        their threads stay open, their disputes standing (which makes the
-        review incomplete once anyone is past the permission budget:
+        their threads stay open, their disputes standing (which fails the
+        review once anyone is past the permission budget:
         :meth:`_check_fixed_candidates`).  Each heading is
         Answerable's; the thread's place and text are in a fence below it.
         """
@@ -5398,9 +5399,13 @@ class PRReviewer:
         ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
         dispute stand.  A thread with a dispute by someone past the run's
         budget after the one that answers it has each judged
-        (:meth:`_disputes_to_judge`), as an entry of its own; once anyone is
-        past that budget, a dispute the context budget leaves out makes the
-        review incomplete (``dispute check``).
+        (:meth:`_disputes_to_judge`), as an entry of its own.  Once anyone is
+        past that budget, the threads whose root is the reviewer's go first
+        (a dispute past the budget brings in a thread anyone started, so such
+        threads can't crowd the reviewer's out), and a dispute the context
+        budget leaves out makes the review incomplete (``dispute check``),
+        which fails the run (X5; :func:`~answerable.gate.decide_exit`).
+        Within the budget the threads keep their order, as in 0.3.0.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -5438,6 +5443,10 @@ class PRReviewer:
                 if t.thread_id not in claimed and self._is_fix_candidate(t, ctx)
             }
             candidates = [t for t in threads if t.thread_id in fixable or t.thread_id in disputes]
+            if self._answerers.past_budget:
+                # A dispute past the budget brings in a thread anyone started,
+                # so those can't crowd the reviewer's own out (X5).
+                candidates.sort(key=lambda t: not ctx.is_reviewer_item(t.root_by))
         except Exception:
             logger.warning(
                 "Failed to read who wrote the review threads for the fix check; "
@@ -5493,7 +5502,8 @@ class PRReviewer:
         So does a dispute the context budget leaves out once anyone is past
         the run's permission budget (``dispute check``): their disputes are
         judged as well (X5), and may be what filled it, so the one left out
-        may be the one the reply check counts.  Within the budget one left
+        may be the one the reply check counts, so the run fails
+        (:func:`~answerable.gate.decide_exit`).  Within the budget one left
         out stands unjudged, as in 0.3.0.
         """
         disputes = disputes or {}

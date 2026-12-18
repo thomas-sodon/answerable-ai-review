@@ -478,6 +478,7 @@ _INCOMPLETE_EFFECTS = {
     "fix check": "no thread was resolved",
 }
 # The one pass the review marks incomplete for another reason, and what it kept.
+# It fails the review whatever fail-on-incomplete says (_exit_inputs).
 _DISPUTES_LEFT_OUT = "dispute check"
 _DISPUTES_LEFT_OUT_EFFECT = (
     "the fix check's context budget left disputes unchecked while someone was past the "
@@ -1673,13 +1674,23 @@ def _exit_inputs(
         getattr(result, "complete", False) is not True
         or report.coverage_complete is False or bool(report.incomplete)
     )
-    if incomplete and gate.fail_on_incomplete:
+    # A dispute the fix check left out past the permission budget still
+    # answers its thread, so it fails the review whatever
+    # fail-on-incomplete says: the budget never relaxes the gate (X5).
+    unjudged = _DISPUTES_LEFT_OUT in report.incomplete
+    if unjudged:
+        logging.getLogger("answerable.cli").log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "The fix check left a dispute unchecked while someone was past the "
+            "permission budget, which fails the review whatever fail-on-incomplete says",
+        )
+    elif incomplete and gate.fail_on_incomplete:
         logging.getLogger("answerable.cli").log(
             logging.WARNING if gate.observe else logging.ERROR,
             "The review is incomplete and fail-on-incomplete is on",
         )
     return ExitInputs(
-        mode=mode, incomplete=incomplete, observe=gate.observe,
+        mode=mode, incomplete=incomplete, unjudged=unjudged, observe=gate.observe,
         fail_on_new_findings=gate.fail_on_new_findings,
         fail_on_incomplete=gate.fail_on_incomplete, **facts,
     )

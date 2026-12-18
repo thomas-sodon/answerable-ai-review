@@ -268,21 +268,28 @@ class TestCaps:
         assert "fix check: no thread was resolved" in out
 
     @pytest.mark.parametrize("passes", [["dispute check"], ["fix check", "dispute check"]])
-    def test_disputes_left_unchecked_past_the_budget_warn_and_fail_only_on_incomplete(
+    def test_disputes_left_unchecked_past_the_budget_fail_the_review(
         self, tmp_path: Path, passes: list[str], actions: None, capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        # Not a session cap: the warning says what happened instead, and
-        # fail-on-incomplete fails it as it does a cap.
+        # Not a session cap: the warning says what happened instead.  The
+        # dispute left out still answers its thread, so it fails the review
+        # without fail-on-incomplete too (X5); observe keeps it from failing.
         run = _main(tmp_path, result=FakeResult(incomplete=passes))
-        assert run.code == 0
+        assert (run.code, run.record["result"], run.record["failure_reason"]) == (
+            1, "failed-incomplete", "incomplete",
+        )
         assert run.record["incomplete_passes"] == passes
         out = capsys.readouterr().out
         assert out.count("::warning title=Answerable::The review is incomplete") == 1
         assert ("stopped at a session cap" in out) is ("fix check" in passes)
         assert "dispute check: the fix check's context budget left disputes unchecked" in out
         assert "past the 50-person permission budget" in out
+        assert "which fails the review whatever fail-on-incomplete says" in caplog.text
         failed = _main(tmp_path, "--fail-on-incomplete", result=FakeResult(incomplete=passes))
         assert (failed.code, failed.record["result"]) == (1, "failed-incomplete")
+        observed = _main(tmp_path, "--observe", result=FakeResult(incomplete=passes))
+        assert (observed.code, observed.record["result"]) == (0, "observe-would-fail")
 
     def test_nothing_incomplete_says_nothing(
         self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],

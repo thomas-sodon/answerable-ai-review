@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,7 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from hosts import trusted
 
+from answerable import cli
 from answerable.answers import MAX_PERMISSION_LOOKUPS
+from answerable.gate import Result, decide_exit
 from answerable.github import GitHubError
 from answerable.identity import Actor
 from answerable.markers import (
@@ -22,6 +25,7 @@ from answerable.markers import (
     _DISPUTE_ACCEPTED_MARKER,
     _DISPUTE_REJECTED_MARKER,
 )
+from answerable.report import RunReport
 from answerable.review import (
     _DISPUTE_CHARS,
     PostReviewResult,
@@ -1405,7 +1409,8 @@ def test_a_late_dispute_past_the_budget_leaves_a_rejection_standing(judged: str,
 
 # ------------------------------------------------------------------
 # X5: the fix check's context budget leaves no dispute out silently once
-# someone is past the permission budget (m2-reg2-correct-1)
+# someone is past the permission budget (m2-reg2-correct-1), nor lets one
+# left out pass the gate (m2-reg2-trust-1)
 # ------------------------------------------------------------------
 
 
@@ -1474,27 +1479,74 @@ def test_disputes_past_the_budget_never_silently_push_a_later_one_out(k: int) ->
         assert result.incomplete == ["dispute check"]
 
 
-def test_threads_with_disputes_past_the_budget_never_silently_push_another_out() -> None:
-    # Nine finding-shaped threads by puppets, each with one long dispute by
-    # someone past the review run's budget, come before T1, on which lead
-    # (past it too, read by the reply check) disputed wrongly: their first
-    # entries filled the context budget and left T1 out silently.
+def _gate(result: ReviewResult) -> tuple[int, Result]:
+    """What a review with *result* ends as, under the default settings."""
+    report = RunReport()
+    cli._note_incomplete(result, logging.getLogger("test"), report)
+    return decide_exit(cli._exit_inputs("review", None, report, result))
+
+
+@pytest.mark.parametrize("puppets", ["on-another-thread", "on-the-first-flood-thread"])
+def test_threads_with_disputes_past_the_budget_never_push_the_reviewers_out(puppets: str) -> None:
+    # Nine finding-shaped threads someone else started, each with one long
+    # dispute by someone past the review run's budget, come before T1, on
+    # which lead (past it too, read by the reply check) disputed wrongly.
+    # Those disputes alone bring the threads in (X5), and their first
+    # entries filled the context budget and left T1 out: once the flood was
+    # deleted, the reply check passed T1 on lead's wrong dispute.  Past the
+    # budget the reviewer's threads go first, so T1 is judged and rejected,
+    # and the flood's disputes left out fail the review (m2-reg2-trust-1).
     node = _node(("lead", SHORT))
     host = _host(node)
-    junk = [_risk_thread(i, f"q{i}", by=f"j{i}") for i in range(9)]
-    host.get_pr_review_threads.return_value = [_fifty_fixed(), *junk, node]
+    junk = [_risk_thread(i, "sock", by="atk") for i in range(9)]
+    threads: list[dict[str, Any]] = [*junk, node]
+    if puppets == "on-another-thread":
+        threads.insert(0, _fifty_fixed())
+    else:
+        junk[0]["comments"]["nodes"] += [
+            {"body": "Reopened: still", "author": _author(f"p{k}")} for k in range(MAX_PERMISSION_LOOKUPS)
+        ]
+    host.get_pr_review_threads.return_value = threads
     host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
-    result, _, prompt = _run(host, *_unsure_then_wrong(9), finding=BUG)
-    assert SHORT not in prompt
+    unsure = ({"id": i, "verdict": "unsure", "reason": ""} for i in range(1, 10))
+    result, posted, prompt = _run(host, WRONG, *unsure, finding=BUG)
+    assert prompt.index(_shown(SHORT, 0)) < prompt.index("### Thread 1\n")
+    assert [e.dispute for e in result.rejected] == [SHORT]
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
     assert result.incomplete == ["dispute check"]
+    assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
+    host.get_pr_review_threads.return_value = [node]  # the flood is deleted
+    assert "code contradicts it" in (_why(host) or "")
+
+
+def test_the_reviewers_threads_crowded_by_disputes_past_the_budget_fail_the_review() -> None:
+    # Nine older threads of the reviewer's, each answered by a writer and
+    # then disputed at length by someone past the budget, push T1 out
+    # whatever the order, and lead's wrong dispute there stands unjudged
+    # while the reply check counts it: the review fails, not only with
+    # fail-on-incomplete (X5; m2-reg2-trust-1).
+    node = _node(("lead", SHORT))
+    host = _host(node)
+    older = [_risk_thread(i, "sock") for i in range(9)]
+    for thread in older:
+        thread["comments"]["nodes"].insert(1, {"body": "Fixed in 1a2b3c4d5e.", "author": _author("lead")})
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), *older, node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    unsure = ({"id": i, "verdict": "unsure", "reason": ""} for i in range(10))
+    result, posted, prompt = _run(host, *unsure, finding=BUG)
+    assert SHORT not in prompt
+    assert result.rejected == [] and posted.rejected == []
+    assert result.incomplete == ["dispute check"]
+    assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
 
 
 @pytest.mark.parametrize("past", [False, True], ids=["read", "past-the-budget"])
 def test_a_busy_fix_check_leaves_disputes_out_silently_only_within_the_budget(past: bool) -> None:
     # Twelve threads, each with lead's long dispute, overflow the context
     # budget.  With everyone read, as in 0.3.0, the ones left out stand
-    # unjudged and the review is complete.  With lead past the budget the
-    # same cut makes it incomplete: the budget may be why they were left out.
+    # unjudged and the review is complete and passes.  With lead past the
+    # budget the same cut makes it incomplete and fails it: the budget may
+    # be why they were left out.
     threads = [_risk_thread(i, "lead") for i in range(12)]
     host = _host(threads[0])
     host.get_pr_review_threads.return_value = [_fifty_fixed(), *threads] if past else threads
@@ -1503,6 +1555,7 @@ def test_a_busy_fix_check_leaves_disputes_out_silently_only_within_the_budget(pa
     assert "### Thread 0\n" in prompt and "### Thread 11\n" not in prompt
     assert result.rejected == []
     assert result.incomplete == (["dispute check"] if past else [])
+    assert _gate(result) == ((1, Result.FAILED_INCOMPLETE) if past else (0, Result.PASSED))
 
 
 # ------------------------------------------------------------------

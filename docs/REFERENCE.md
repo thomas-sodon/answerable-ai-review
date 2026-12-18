@@ -355,7 +355,7 @@ answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also 
 | `--fail-on-new-findings`, `--no-fail-on-new-findings` | on | `--no-fail-on-new-findings` lets the review pass after it posts blocking findings |
 | `--observe`, `--no-observe` | off | Never fail on findings or an incomplete review; the result says `observe-would-fail`. Errors, and a fork's pull request at the same head commit as one from this repository, still fail |
 | `--on-error` | `fail` | `warn` lets a review pass when a credential, credit or quota error, or GitHub failing while the pull request is read, kept it from running |
-| `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff, whose later pass stopped at a cap, or whose fix check left a dispute unchecked past the permission budget |
+| `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff or whose later pass stopped at a cap. One whose fix check left a dispute unchecked past the permission budget fails anyway |
 | `--resolvers` | `can-answer` | `can-answer`: a finding thread counts as [answered](#what-counts-as-answered) when someone who can answer resolves it. `has-reply`: it also needs a stated answer on it. Outdated threads are never exempt |
 | `--trusted-bots LOGINS` | none | Comma-separated [bots whose answers count](#who-can-answer), such as `my-app[bot]` |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
@@ -1003,10 +1003,12 @@ candidate.
   `unsure`, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
-  open, and their disputes stand unchecked; once someone is past the
-  [50-person budget](#who-can-answer) this run, a dispute left out that way
-  also makes the review incomplete (`dispute check` in `incomplete_passes`),
-  as their disputes, checked too, may be what filled it.
+  open, and their disputes stand unchecked. Once someone is past the
+  [50-person budget](#who-can-answer) this run, the threads the reviewer
+  started go first, and a dispute left out that way makes the review
+  incomplete (`dispute check` in `incomplete_passes`) and fails it, whatever
+  `fail-on-incomplete` says: their disputes, checked too, may be what filled
+  it, and the one left out still answers its thread.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
   matched by a finding in the same way (unless disputed), or has
@@ -1084,10 +1086,11 @@ replies, notes, resolves and links on the thread are passed over, and a dispute
 of theirs is checked, though never accepted, and so is the dispute before it,
 as the reply check may count either: if the code contradicts any of them, the
 thread gets *Dispute not accepted*. Each further one is shown to the check as
-an entry of its own, after every thread's first; if the 60,000-character
-context budget leaves out any dispute while someone is past the 50, the review
-is incomplete (`dispute check`), which fails it with
-[`fail-on-incomplete: true`](#gate-policy). A disputed thread is checked even
+an entry of its own, after every thread's first, and the threads the reviewer
+started come before anyone else's, which a dispute of theirs can bring in. If
+the 60,000-character context budget leaves out any dispute while someone is
+past the 50, the review is incomplete (`dispute check`) and fails, even
+without [`fail-on-incomplete`](#gate-policy). A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -1785,11 +1788,13 @@ error.
   commit* below).
 - `fail_on_incomplete` (`fail-on-incomplete`): `true` fails the review
   (result `failed-incomplete`) when it did not read the whole diff
-  ([What the review covered](#what-the-review-covered)), a pass after it
-  stopped at a [session cap](#models-effort-and-caps), or the fix check left a
+  ([What the review covered](#what-the-review-covered)) or a pass after it
+  stopped at a [session cap](#models-effort-and-caps). The default is
+  `false`: such a review only warns. A review whose fix check left a
   [dispute](#disputed-threads) unchecked while someone was past the
-  [50-person budget](#who-can-answer). The default is
-  `false`: such a review only warns.
+  [50-person budget](#who-can-answer) (`dispute check`) fails either way,
+  with `failed-incomplete`: that dispute still answers its thread, and the
+  budget never relaxes the gate.
 - `resolvers` (`resolvers`): `can-answer` (the default) counts a resolved
   finding thread as answered when the reviewer, or someone who
   [can answer](#who-can-answer), resolved it. `has-reply` also needs a stated
@@ -1904,8 +1909,8 @@ its own ([What the review covered](#what-the-review-covered)).
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched one of the reviewer's own threads at its place that is still open and gates no less strictly (or was resolved with an [issue link](#issue-links) that holds it, or a dispute the reviewer accepted). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when GitHub refuses the reviewed commit after a force-push ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
-| `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
+| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched one of the reviewer's own threads at its place that is still open and gates no less strictly (or was resolved with an [issue link](#issue-links) that holds it, or a dispute the reviewer accepted). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when GitHub refuses the reviewed commit after a force-push ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete; **or** the fix check left a [dispute](#disputed-threads) unchecked while someone was past the [50-person budget](#who-can-answer) (`dispute check`) |
+| `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, or it is incomplete in a way that fails a review, as above |
 | `--mode replies` | Every blocking reviewer finding has been [answered](#what-counts-as-answered), and no other open pull request at the same head commit has a blocking unanswered finding (or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork). With `observe`, unanswered findings, and other pull requests' unanswered findings, never fail it; a pull request from a fork beside one from this repository still does | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork ([Same head commit](#gate-policy)); **or** the audit could not read the PR in full, every review thread and reply included, or the permission of someone whose answer it needs (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
 | `--mode command` | The command ran, was refused (not a person with push access, the reviewer itself, a fork), or had nothing to do (not a command, no such check, a skipped check, the head moved) | The event is not `issue_comment` or its payload cannot be read; a GitHub read or write failed; or the check's workflow run did not finish within 40 minutes ([Comment commands](#comment-commands)) |
@@ -2041,7 +2046,7 @@ would itself let a finding through, it goes the other way. Nothing of theirs
 keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
 accepted* from being posted, and a dispute of theirs is checked too, beside the
 one before it (if the check's context budget leaves any dispute out then, the
-review is incomplete); but no dispute is accepted after anything of theirs, and their reply or note keeps a
+review fails); but no dispute is accepted after anything of theirs, and their reply or note keeps a
 *Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
 a bug found again there is raised again.
 
@@ -2200,8 +2205,8 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork; `observe` never relaxes the last two), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both, and `unusable_passes` still names the passes |
+| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`, or a `dispute check` left out past the permission budget), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork; `observe` never relaxes the last two), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, a `dispute check`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both, and `unusable_passes` still names the passes |
 | `unusable_passes` | Passes after the review whose answer was [unusable twice](#claude-sessions): any of `verification`, `dedupe` and `fix check`, or empty. `null` in `replies` mode, for a review whose verdict was carried forward, or if the review failed first |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
@@ -2226,7 +2231,7 @@ review:
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
 | `fallback_sessions` | Sessions the configured model didn't serve, or `fallback_model` served in part |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
-| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out while someone was [past the 50-person budget](#who-can-answer) |
+| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out while someone was [past the 50-person budget](#who-can-answer), which fails the review |
 | `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |
@@ -2946,8 +2951,8 @@ where 0.3.0 passed them:
   still counts. The budget never relaxes the gate: in a review, nothing by
   someone past it keeps a dispute from being checked or its *Dispute not
   accepted* from being posted (a thread they resolved is unresolved after it;
-  a dispute the fix check's context budget leaves out makes the review
-  incomplete), their dispute is checked but never accepted, and their reply or note keeps a
+  a dispute the fix check's context budget leaves out fails the review), their
+  dispute is checked but never accepted, and their reply or note keeps a
   *Could not prove* from being escalated, so the bug found again is raised
   again.
 - **Threads someone else started hold nothing back.** An open thread by a
