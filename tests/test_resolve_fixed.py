@@ -10,9 +10,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fencing import fenced
+from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, comment_node, trusted, with_authors
 
 from answerable import cli
 from answerable.github import GitHubClient, GitHubError
+from answerable.identity import Actor
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
 from answerable.review import (
     DuplicateFinding,
@@ -49,23 +52,34 @@ AUTO = f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread was resolved.
 def _node(
     thread_id: str = "PRRT_1", body: str = AI_ROOT, *, resolved: bool = False,
     outdated: bool = False, path: str = "app/a.py", comment_id: int = 100,
-    replies: tuple[str, ...] = (),
+    replies: tuple[str | dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
+    """A thread whose root is the reviewer's (``github-actions``).  A reply
+    given as a string has no author, so :func:`hosts.with_authors` gives it
+    one: the reviewer for its own replies, else the maintainer.  One made with
+    :func:`_by_alice` is alice's, who may write.  Resolved by alice."""
     root = {"databaseId": comment_id, "path": path, "body": body, "line": 2,
-            "author": {"__typename": "Bot", "login": "github-actions"}}
+            "author": {"login": "github-actions"}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
         "resolvedBy": {"__typename": "User", "login": "alice"} if resolved else None,
-        "comments": {"nodes": [root, *(
-            {"body": r, "author": {"__typename": "User", "login": "alice"}}
-            for r in replies
-        )]},
+        "comments": {"nodes": [root, *(r if isinstance(r, dict) else {"body": r} for r in replies)]},
     }
 
 
+def _by_alice(body: str) -> dict[str, Any]:
+    """A reply by alice."""
+    return {"body": body, "author": {"__typename": "User", "login": "alice"}}
+
+
 def _thread(node: dict[str, Any]) -> ReviewThread:
-    (thread,) = PRReviewer._parse_review_threads([node])
+    (thread,) = PRReviewer._parse_review_threads([with_authors(node)])
     return thread
+
+
+def _candidate(thread: ReviewThread, host: MagicMock | None = None) -> bool:
+    reviewer = PRReviewer("owner/repo", code_host=trusted(host))
+    return reviewer._is_fix_candidate(thread, reviewer._trust_context(1))
 
 
 def _host(nodes: list[dict[str, Any]]) -> MagicMock:
@@ -77,8 +91,9 @@ def _host(nodes: list[dict[str, Any]]) -> MagicMock:
     host.get_pr_comment_bodies.return_value = []
     host.list_issues.return_value = []
     host.resolve_review_thread.return_value = True
-    host.get_permission.return_value = "write"
-    return host
+    # Everyone may write (0.3.0's get_permission "write"), through the bridge
+    # from get_push_permission.
+    return trusted(host)
 
 
 def _result(data: object, tokens: int = 1000, cost: float | None = 0.05) -> QueryResult:
@@ -238,7 +253,41 @@ class TestReplyToReviewComment:
     (_node(thread_id=""), False),  # cannot be resolved without an id
 ])
 def test_is_fix_candidate(node: dict[str, Any], expected: bool) -> None:
-    assert PRReviewer("o/r", code_host=_host([node]))._is_fix_candidate(_thread(node)) is expected
+    assert _candidate(_thread(node)) is expected
+
+
+def _authored(root_by: Actor, *, edited_by: Actor | None = None, replies: tuple[tuple[str, Actor], ...] = (),
+              body: str = AI_ROOT) -> dict[str, Any]:
+    root = comment_node(body, by=root_by, edited_by=edited_by, databaseId=100, path="app/a.py", line=2)
+    return {
+        "id": "PRRT_1", "isResolved": False, "isOutdated": False,
+        "comments": {"nodes": [root, *(comment_node(r, by=who) for r, who in replies)]},
+    }
+
+
+@pytest.mark.parametrize("node", [
+    _authored(PR_AUTHOR),  # looks like a finding, written by the PR's author
+    _authored(MAINTAINER),  # a person's comment in the finding shape
+    _authored(REVIEWER, edited_by=PR_AUTHOR),  # the reviewer's, edited by someone else
+    _authored(MAINTAINER, body=HUMAN_ROOT, replies=((PERSISTS, PR_AUTHOR),)),  # forged reopen
+    _authored(REVIEWER, replies=((AUTO, REVIEWER), (PERSISTS, PR_AUTHOR))),  # forged reopen
+])
+def test_only_the_reviewers_own_threads_may_be_resolved(node: dict[str, Any]) -> None:
+    """A thread is resolved as fixed only when the reviewer wrote its root, or
+    reopened it with its own reply; nobody else's text can make it so (C1)."""
+    assert _candidate(_thread(node)) is False
+
+
+def test_the_reviewers_own_thread_may_be_resolved() -> None:
+    assert _candidate(_thread(_authored(REVIEWER))) is True
+    reopened = _authored(MAINTAINER, body=HUMAN_ROOT, replies=((PERSISTS, REVIEWER),))
+    assert _candidate(_thread(reopened)) is True
+
+
+def test_no_thread_may_be_resolved_when_the_reviewer_is_unknown() -> None:
+    host = MagicMock()
+    host.get_viewer.side_effect = GitHubError("viewer")
+    assert _candidate(_thread(_authored(REVIEWER)), host) is False
 
 
 # ------------------------------------------------------------------
@@ -257,9 +306,16 @@ async def test_fixed_thread_is_recorded_even_without_new_findings() -> None:
     assert ft.reason == "x is checked before the division"
 
     prompt = mock_query.await_args_list[1].kwargs["prompt"]
-    assert "### Thread 0 — app/a.py:2 (outdated)" in prompt
+    # The heading is Answerable's; the thread's place is the PR's, in the fence.
+    assert "### Thread 0 (outdated)\n" in prompt
+    assert any(
+        source == "review thread 0" and text.startswith("On app/a.py:2\n\n")
+        for source, text in fenced(prompt)
+    )
     assert "**Division by zero**" in prompt
     assert "y = x / 1" in prompt  # the diff is included
+    # No pull-request title or description (rule S4).
+    assert "Guard y" not in prompt and "## PR Information" not in prompt
 
 
 @pytest.mark.asyncio
@@ -365,6 +421,47 @@ async def test_thread_the_dedupe_matched_is_not_checked() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_disputed_thread_the_dedupe_matched_is_not_checked() -> None:
+    """The finding posting escalates still says its thread's defect is present.
+    Its dispute is still judged, as 0.3.0 judges every standing dispute (D9),
+    but the thread is not up to be called fixed."""
+    reworded = {**BUG, "title": "Zero denominator in ratio"}
+    host = _host([_node(replies=("Could not prove this defect.",))])
+    dedupe = _result({"duplicates": [{"id": 0, "existing": "T0", "reason": "same"}]})
+    check = _result({"verdicts": [_fixed()]})
+    result, mock_query = await _run(host, _review([reworded]), dedupe, check, dedupe=True)
+
+    assert mock_query.await_count == 3  # review + dedupe + the dispute's judging
+    prompt = mock_query.await_args_list[2].kwargs["prompt"]
+    assert "#### Dispute of thread 0 [" in prompt
+    assert [d.thread.thread_id for d in result.disputed_matches if d.thread] == ["PRRT_1"]
+    assert result.fixed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [True, False])
+async def test_thread_a_bug_posted_anyway_repeats_is_not_checked(duplicate: bool) -> None:
+    """A bug the dedupe session ties to someone else's thread the reviewer
+    reopened is posted, not dropped, and still keeps that thread open."""
+    reworded = {**BUG, "title": "Zero denominator in ratio"}
+    node = _node(body=HUMAN_ROOT, replies=(PERSISTS,))
+    node["comments"]["nodes"][0]["author"] = {"login": "alice"}
+    host = _host([node])
+    dedupe = _result({"duplicates": (
+        [{"id": 0, "existing": "T0", "reason": "same"}] if duplicate else []
+    )})
+    fix_check = _result({"verdicts": [_fixed()]})
+    result, mock_query = await _run(host, _review([reworded]), dedupe, fix_check, dedupe=True)
+
+    assert [f.title for f in result.findings] == ["Zero denominator in ratio"]
+    assert result.duplicates == []
+    # Without the match the thread is a candidate: the control asks about it.
+    assert mock_query.await_count == (2 if duplicate else 3)
+    if duplicate:
+        assert result.fixed == []
+
+
+@pytest.mark.asyncio
 async def test_disabled_runs_no_session() -> None:
     reviewer = PRReviewer(
         "owner/repo", code_host=_host([_node()]), verify_findings=False,
@@ -393,8 +490,8 @@ def test_prompt_budget_leaves_overflowing_threads_out() -> None:
     threads = [_thread(_node(f"PRRT_{i}", big)) for i in range(40)]
     text, shown = reviewer._format_fix_candidates(threads)
     assert 0 < len(shown) < 40
-    assert f"### Thread {len(shown) - 1} " in text
-    assert f"### Thread {len(shown)} " not in text
+    assert f"### Thread {len(shown) - 1}\n" in text
+    assert f"### Thread {len(shown)}\n" not in text
 
 
 # ------------------------------------------------------------------
@@ -467,7 +564,7 @@ def test_reply_failure_unresolves_the_thread_again(
     assert "unresolved it again" in caplog.text
     # The thread is back where it was: still a candidate for the next run.
     (fresh,) = PRReviewer._parse_review_threads(host.get_pr_review_threads(1))
-    assert reviewer._is_fix_candidate(fresh)
+    assert reviewer._is_fix_candidate(fresh, reviewer._trust_context(1))
 
 
 def test_reply_and_unresolve_failure_is_logged(caplog: pytest.LogCaptureFixture) -> None:
@@ -551,7 +648,7 @@ def test_resolves_alongside_new_findings() -> None:
     (_node(resolved=True, replies=(AUTO,)), False),  # resolved: answered
     (_node(replies=(AUTO,)), True),  # someone reopened it without a word
     (_node(replies=(AUTO, "It is still broken because ...")), True),  # says why, answers nothing
-    (_node(replies=(AUTO, "Tracked in #12")), False),
+    (_node(replies=(AUTO, _by_alice("Tracked in #12"))), False),
 ])
 def test_gate_does_not_count_the_auto_resolve_reply(
     node: dict[str, Any], unreplied: bool,
@@ -605,6 +702,28 @@ def test_cli_passes_fixed_and_resolving_does_not_fail_the_run(
     assert "Resolved 1 review thread(s)" in caplog.text
 
 
+def test_cli_counts_a_thread_with_several_disputes_judged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The fix check judges each dispute that may count on a thread (X5), as an
+    # entry of its own; the run still found one thread.
+    ft = _fixed_entry(_node())
+    entries = [ft, replace(ft, disputed=True, dispute="Disputed: a b"), replace(ft, disputed=True, dispute="Disputed: c d")]
+    with (
+        patch.object(sys, "argv", ARGV),
+        patch("answerable.cli.PRReviewer") as mock_cls,
+        patch("answerable.cli.asyncio") as mock_asyncio,
+        caplog.at_level(logging.INFO),
+    ):
+        mock_asyncio.run.return_value = _Result(entries)
+        mock_cls.return_value.post_review.return_value = PostReviewResult(
+            posted=[], reopened=[], filtered=[], skipped=[], resolved=[ft.thread],
+        )
+        cli.main()  # no SystemExit: exit 0
+
+    assert "Fix check found 1 open thread(s) fixed" in caplog.text
+
+
 @pytest.mark.parametrize("in_actions", [True, False])
 def test_cli_reports_threads_it_could_not_resolve(
     in_actions: bool,
@@ -647,7 +766,7 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
         patch("answerable.cli.asyncio") as mock_asyncio,
     ):
         mock_asyncio.run.return_value = _Result([ft, replace(ft, disputed=True)], rejected=[ft])
-        mock_cls.return_value._filter_tracked_findings.side_effect = lambda f: f
+        mock_cls.return_value._filter_tracked_findings.side_effect = lambda f, _pr=None: f
         with pytest.raises(SystemExit) as exc:
             cli.main()
 

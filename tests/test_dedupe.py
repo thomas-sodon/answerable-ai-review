@@ -8,11 +8,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fencing import nonce_of
+from hosts import trusted
 
 from answerable.review import (
     _DEDUPE_ITEM_CHARS,
+    _OVERFLOW_SENTINEL_CLOSE,
+    _OVERFLOW_SENTINEL_OPEN,
     DuplicateFinding,
     PRReviewer,
+    ReviewFinding,
+    _overflow_fingerprint,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
 
@@ -44,7 +50,8 @@ def _thread(
 ) -> dict[str, Any]:
     root: dict[str, Any] = {"databaseId": 1, "path": path, "body": body, "line": line}
     if author is not None:
-        root["author"] = {"__typename": "User", "login": author}
+        # Without __typename, "github-actions" stands for the reviewer (hosts.with_authors).
+        root["author"] = {"login": author}
     return {
         "id": "T", "isResolved": resolved, "isOutdated": outdated,
         "comments": {"nodes": [root, *({"body": r} for r in replies)]},
@@ -62,8 +69,8 @@ def _host(
     host.get_pr_review_threads.return_value = threads or []
     host.get_pr_review_bodies.return_value = reviews or []
     host.get_pr_comment_bodies.return_value = comments or []
-    host.get_permission.return_value = "write"
-    return host
+    # Everyone may write (0.3.0's get_permission "write"), through the bridge.
+    return trusted(host)
 
 
 def _result(data: object, tokens: int = 1000, cost: float | None = 0.05) -> QueryResult:
@@ -92,14 +99,19 @@ async def _run(
 
 
 HUMAN_THREAD = _thread("Careful: x / 0 will raise here.", author="alice")
+# The login the host doubles read as the reviewer's (tests/hosts.py).
+REVIEWER_LOGIN = "github-actions"
 
 
 @pytest.mark.asyncio
 async def test_duplicate_of_human_thread_is_dropped() -> None:
+    suggestion = _result({"summary": "s", "findings": [
+        {**FINDINGS[0], "severity": "suggestion"}, FINDINGS[1],
+    ]})
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "T0", "reason": "alice already flagged the zero division"},
     ]})
-    result, mock_query = await _run(_host(threads=[HUMAN_THREAD]), _review(), dedupe)
+    result, mock_query = await _run(_host(threads=[HUMAN_THREAD]), suggestion, dedupe)
 
     assert mock_query.await_count == 2
     assert [f.title for f in result.findings] == ["Lock never acquired"]
@@ -109,6 +121,23 @@ async def test_duplicate_of_human_thread_is_dropped() -> None:
     assert dup.finding.title == "Division by zero"
     assert dup.existing == "T0 (review thread on app/a.py:2 by @alice (open))"
     assert dup.reason == "alice already flagged the zero division"
+
+
+@pytest.mark.asyncio
+async def test_a_bug_repeating_a_human_thread_is_posted_anyway() -> None:
+    """A person's open thread does not gate the merge, so a verified bug that
+    repeats it is posted rather than dropped."""
+    dedupe = _result({"duplicates": [
+        {"id": 0, "existing": "T0", "reason": "alice already flagged the zero division"},
+    ]})
+    result, _ = await _run(_host(threads=[HUMAN_THREAD]), _review(), dedupe)
+
+    assert [f.title for f in result.findings] == ["Division by zero", "Lock never acquired"]
+    assert result.duplicates == []
+    (reposted,) = result.reposted
+    assert reposted.finding.title == "Division by zero"
+    assert reposted.existing == "T0 (review thread on app/a.py:2 by @alice (open))"
+    assert reposted.reason == "alice already flagged the zero division"
 
 
 @pytest.mark.asyncio
@@ -131,13 +160,23 @@ async def test_dedupe_is_a_separate_session_seeing_all_feedback_kinds() -> None:
     # Both candidate findings, as claims.
     assert "### Finding 0" in prompt and "### Finding 1" in prompt
     assert "Lock never acquired" in prompt
-    # Every kind of existing feedback, with ids, authors, locations, state.
-    assert "### T0 — review thread on app/a.py:2 by @alice (open)" in prompt
-    assert "### T1 — review thread on app/a.py (resolved, outdated)" in prompt
-    assert "Reply: fixed in abc123" in prompt
-    assert "### R1 — review summary\nOther-bot summary" in prompt
+    # Every kind of existing feedback, with ids and state in Answerable's
+    # heading, and the place and author, which are the PR's, in the fence.
+    fence = f"<untrusted-{nonce_of(prompt)} source="
+    assert "### T0 — review thread (open)\n" + fence + '"existing item t0">\nOn app/a.py:2 by @alice\n' in prompt
+    # The host double reads a root without an author as the reviewer's.
+    assert "### T1 — review thread (resolved, outdated)\n" in prompt
+    assert "On app/a.py by @answerable-reviewer[bot]\n" in prompt
+    # Someone else's reply on a thread is an item of its own (the host double
+    # reads a reply without an author as a maintainer's).
+    assert (
+        "### P1.0 — reply on review thread T1\n" + fence
+        + '"existing item p1.0">\nOn app/a.py by @maintainer\n\nfixed in abc123' in prompt
+    )
+    assert "Reply: fixed in abc123" not in prompt
+    assert "### R1 — review summary\n" + fence + '"existing item r1">\nOther-bot summary' in prompt
     assert "### R0" not in prompt  # empty review body skipped
-    assert "### C0 — conversation comment\nLGTM once the lock is fixed" in prompt
+    assert "### C0 — conversation comment\n" + fence + '"existing item c0">\nLGTM once the lock is fixed' in prompt
 
     options = dedupe_call.kwargs["options"]
     for attr in ("resume", "continue_conversation", "session_id", "fork_session"):
@@ -149,7 +188,7 @@ async def test_thread_matched_findings_bypass_dedupe() -> None:
     """A finding the title matcher ties to a thread stays on the deterministic
     skip / defect-persists / dispute path in post_review, so it is neither sent
     to the dedupe session nor dropped by it."""
-    own_thread = _thread("\U0001f41b **Division by zero**\n\ny divides by zero")
+    own_thread = _thread("\U0001f41b **Division by zero**\n\ny divides by zero", author=REVIEWER_LOGIN)
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "T0", "reason": "same thread"},
     ]})
@@ -166,8 +205,8 @@ async def test_thread_matched_findings_bypass_dedupe() -> None:
 @pytest.mark.asyncio
 async def test_all_findings_thread_matched_skips_session() -> None:
     threads = [
-        _thread("\U0001f41b **Division by zero**"),
-        _thread("\U0001f41b **Lock never acquired**", line=3),
+        _thread("\U0001f41b **Division by zero**", author=REVIEWER_LOGIN),
+        _thread("\U0001f41b **Lock never acquired**", line=3, author=REVIEWER_LOGIN),
     ]
     result, mock_query = await _run(_host(threads=threads), _review())
 
@@ -261,18 +300,31 @@ async def test_usage_summed() -> None:
 @pytest.mark.asyncio
 async def test_runs_after_verification_on_its_output() -> None:
     """Verify first, then dedupe what survived (with revisions applied)."""
+    # Reported as a suggestion, which a match to the reviewer's own review
+    # body may drop while that body's *Additional findings* line for it
+    # blocks (a bug matching one would still be posted, even one the
+    # verifier revised down).
+    review = _result({"summary": "s", "findings": [
+        FINDINGS[0], {**FINDINGS[1], "severity": "suggestion"},
+    ]})
     verify = _result({"verdicts": [
         {"id": 0, "verdict": "refuted", "reason": "x is never 0"},
-        # Downgraded to a suggestion, which a review-summary match may drop
-        # (a bug matching one would still be posted).
         {"id": 1, "verdict": "revised",
-         "revised": {"title": "Lock is None", "severity": "suggestion"}},
+         "revised": {"title": "Lock is None", "severity": "nit"}},
     ]})
     dedupe = _result({"duplicates": [
         {"id": 0, "existing": "R0", "reason": "other bot said so"},
     ]})
-    host = _host(reviews=["lock is never initialised"])
-    result, mock_query = await _run(host, _review(), verify, dedupe, verify=True)
+    earlier = ReviewFinding(
+        file="app/a.py", line=3, severity="suggestion", title="Lock never acquired",
+        description="lock is never initialised", fix_plan="",
+    )
+    line = (
+        f"- {_overflow_fingerprint(earlier)} **app/a.py:3** [suggestion] — "
+        "Lock never acquired: lock is never initialised"
+    )
+    host = _host(reviews=[f"s\n\n{_OVERFLOW_SENTINEL_OPEN}\n{line}\n{_OVERFLOW_SENTINEL_CLOSE}"])
+    result, mock_query = await _run(host, review, verify, dedupe, verify=True)
 
     assert mock_query.await_count == 3
     prompt = mock_query.await_args_list[2].kwargs["prompt"]
@@ -281,6 +333,27 @@ async def test_runs_after_verification_on_its_output() -> None:
     assert [r.finding.title for r in result.refuted] == ["Division by zero"]
     assert [d.finding.title for d in result.duplicates] == ["Lock is None"]
     assert result.duplicates[0].existing == "R0 (review summary)"
+
+
+@pytest.mark.asyncio
+async def test_bug_the_verifier_revised_down_survives_a_summary_match() -> None:
+    """A bug the verifier revised to a suggestion still blocks as a bug
+    (gate_severity), so repeating a review summary does not drop it."""
+    verify = _result({"verdicts": [
+        {"id": 0, "verdict": "refuted", "reason": "x is never 0"},
+        {"id": 1, "verdict": "revised",
+         "revised": {"title": "Lock is None", "severity": "suggestion"}},
+    ]})
+    dedupe = _result({"duplicates": [
+        {"id": 0, "existing": "R0", "reason": "other bot said so"},
+    ]})
+    host = _host(reviews=["lock is never initialised"])
+    result, _ = await _run(host, _review(), verify, dedupe, verify=True)
+
+    assert [(f.title, f.severity, f.reported_severity) for f in result.findings] == [
+        ("Lock is None", "suggestion", "bug"),
+    ]
+    assert result.duplicates == []
 
 
 @pytest.mark.asyncio

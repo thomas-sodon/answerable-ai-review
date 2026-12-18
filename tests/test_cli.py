@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import claude_agent_sdk
 import pytest
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
 
@@ -21,6 +22,7 @@ from answerable import __version__
 from answerable import cli as review_pr_mod
 from answerable.github import GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.report import RunReport
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
@@ -35,7 +37,9 @@ from answerable.review import (
     UnrepliedComments,
     _parse_overflow_ack,
 )
+from answerable.scope import Coverage
 from answerable.sdk import QueryResult, QueryUsage, RunStats
+from answerable.settings import Settings
 from answerable.shard import Unreviewed
 
 # ---------------------------------------------------------------------------
@@ -57,7 +61,9 @@ class FakeResult:
     fixed: list[object] = field(default_factory=list)
     rejected: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    incomplete: list[str] = field(default_factory=list)
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
+    coverage: object = None
 
 
 @dataclass
@@ -73,6 +79,20 @@ BUG_FINDING = FakeFinding(severity="bug")
 SUGGESTION_FINDING = FakeFinding(severity="suggestion")
 
 BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
+
+
+def _assert_reviewer_kwargs(mock_cls: MagicMock, **expected: object) -> None:
+    """PRReviewer was built once with *expected* among its keyword arguments,
+    and with settings that agree with them."""
+    mock_cls.assert_called_once()
+    kwargs = mock_cls.call_args.kwargs
+    assert {key: kwargs[key] for key in expected} == expected
+    settings = kwargs["settings"]
+    assert isinstance(settings, Settings)
+    names = {"resolve_fixed": "resolve_fixed_threads"}
+    for key, value in expected.items():
+        if key != "github_repo":
+            assert settings.get(names.get(key, key)) == value, key
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +398,7 @@ class TestDryRun:
             assert exc.value.code == 1
             # Threads are matched against every finding, as in a real run.
             reviewer._categorize_by_thread_state.assert_called_once_with(1, result.findings)
-            reviewer._filter_tracked_findings.assert_called_once_with([BUG_FINDING])
+            reviewer._filter_tracked_findings.assert_called_once_with([BUG_FINDING], 1)
             reviewer.post_review.assert_not_called()
 
     def test_dry_run_all_tracked_passes(self) -> None:
@@ -401,7 +421,7 @@ class TestDryRun:
             # No findings actioned → exit 0 even though the raw result had a bug.
             assert exc.value.code == 0
             reviewer._filter_tracked_findings.assert_called_once_with(
-                result.findings,
+                result.findings, 1,
             )
 
 
@@ -509,7 +529,7 @@ class TestTomlConfigIntegration:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
@@ -534,7 +554,7 @@ class TestTomlConfigIntegration:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=review_pr_mod._DEFAULT_MAX_DIFF_CHARS,
                 max_files=review_pr_mod._DEFAULT_MAX_FILES,
@@ -868,7 +888,7 @@ class TestTomlDefaultsNotFrozenAtImport:
             mock_cls.return_value.post_review.return_value = _post_result()
             review_pr_mod.main()
 
-            mock_cls.assert_called_once_with(
+            _assert_reviewer_kwargs(mock_cls,
                 github_repo="owner/repo",
                 max_diff_chars=12345,
                 max_files=7,
@@ -1055,6 +1075,98 @@ class TestMaxShards:
         assert self._run([*BASE_ARGV, "--max-shards", "4"], {"max_shards": 3}) == 4
 
 
+# The v0.2.0 flags, each with the arguments it takes and the value it sets.
+_V020_FLAGS: dict[str, tuple[list[str], str, object]] = {
+    "--repo": (["o/r"], "repo", "o/r"),
+    "--pr": (["7"], "pr", 7),
+    "--max-diff-chars": (["5"], "max_diff_chars", 5),
+    "--max-files": (["5"], "max_files", 5),
+    "--max-shards": (["5"], "max_shards", 5),
+    "--gh-timeout": (["5"], "gh_timeout", 5),
+    "--dry-run": ([], "dry_run", True),
+    "--require-comment-replies": ([], "require_comment_replies", True),
+    "--skip-verification": ([], "verify_findings", False),
+    "--skip-dedupe": ([], "dedupe_findings", False),
+    "--skip-resolve-fixed": ([], "resolve_fixed_threads", False),
+    "--run-record": (["out.json"], "run_record", "out.json"),
+}
+
+
+def _v020_prefixes() -> list[tuple[str, str]]:
+    """Every shortened form v0.2.0 accepted: a prefix of exactly one of its flags."""
+    return [
+        (flag[:n], flag)
+        for flag in _V020_FLAGS
+        for n in range(3, len(flag))
+        if [other for other in _V020_FLAGS if other.startswith(flag[:n])] == [flag]
+    ]
+
+
+class TestV020FlagAbbreviations:
+    """A shortened flag v0.2.0 accepted still names the same flag."""
+
+    @pytest.mark.parametrize(("prefix", "flag"), _v020_prefixes())
+    def test_v020_prefix_names_its_flag(self, prefix: str, flag: str) -> None:
+        extra, dest, value = _V020_FLAGS[flag]
+        args = review_pr_mod._build_parser().parse_args([prefix, *extra])
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize(
+        ("argv", "dest", "value"),
+        [
+            (["--max-f", "5"], "max_files", 5),
+            (["--max-f=5"], "max_files", 5),
+            (["--skip-d"], "dedupe_findings", False),
+            (["--require"], "require_comment_replies", True),
+            (["--rep", "o/r"], "repo", "o/r"),
+            (["--p", "7"], "pr", 7),
+            (["--g", "9"], "gh_timeout", 9),
+            (["--d"], "dry_run", True),
+        ],
+    )
+    def test_prefix_newer_flags_share(self, argv: list[str], dest: str, value: object) -> None:
+        args = review_pr_mod._build_parser().parse_args(argv)
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize(
+        ("argv", "dest", "value"),
+        [
+            (["--max-fin", "3"], "max_findings", 3),
+            (["--skip-dr"], "skip_drafts", True),
+            (["--require-l", "x"], "require_labels", "x"),
+            (["--repl", "c"], "replies_check_name", "c"),
+        ],
+    )
+    def test_newer_flags_keep_their_prefixes(
+        self, argv: list[str], dest: str, value: object,
+    ) -> None:
+        args = review_pr_mod._build_parser().parse_args(argv)
+        assert getattr(args, dest) == value
+
+    @pytest.mark.parametrize("prefix", ["--re", "--de"])
+    def test_other_ambiguous_prefixes_stay_ambiguous(
+        self, prefix: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        with pytest.raises(SystemExit) as exc:
+            review_pr_mod._build_parser().parse_args([prefix, "x"])
+        assert exc.value.code == 2
+        assert "ambiguous option" in capsys.readouterr().err
+
+    def test_shortened_flag_reaches_the_review(self) -> None:
+        result = FakeResult(summary="clean", findings=[])
+        with (
+            patch.object(sys, "argv", ["answerable", "--rep", "owner/repo", "--p", "1",
+                                       "--max-f", "5"]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.cli.PRReviewer") as mock_cls,
+            patch("answerable.cli.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.run.return_value = result
+            mock_cls.return_value.post_review.return_value = _post_result()
+            review_pr_mod.main()
+        assert mock_cls.call_args.kwargs["max_files"] == 5
+
+
 class TestActionMaxShards:
     """action.yml declares max-shards and passes it through like max-files."""
 
@@ -1073,20 +1185,22 @@ class TestActionIgnoresTheCheckout:
     TEXT = TestActionMaxShards.ACTION.read_text(encoding="utf-8")
 
     def test_install_step_does_not_run_a_pip_package_from_the_checkout(self, tmp_path: Path) -> None:
-        match = re.search(r"run: (python .*-m pip install) ", self.TEXT)
-        assert match is not None
+        step = self.TEXT[self.TEXT.index("    - name: Install answerable\n"):self.TEXT.index("    - name: Run answerable\n")]
+        commands = re.findall(r"^ *(?:run: )?(python .*-m pip install) ", step, re.MULTILINE)
+        assert commands
         (tmp_path / "pip").mkdir()
         for name in ("pip/__init__.py", "pip/__main__.py", "runpy.py"):
             (tmp_path / name).write_text("open('ran-hostile', 'w').close()\n")
 
         python = f'python() {{ "{sys.executable}" "$@"; }}\n'
-        done = subprocess.run(
-            ["bash", "-ec", f"{python}{match[1]} --help"],  # --help: nothing is installed
-            cwd=tmp_path, capture_output=True, text=True, check=False,
-        )
+        for command in commands:
+            done = subprocess.run(
+                ["bash", "-ec", f"{python}{command} --help"],  # --help: nothing is installed
+                cwd=tmp_path, capture_output=True, text=True, check=False,
+            )
 
-        assert not (tmp_path / "ran-hostile").exists()
-        assert "--requirement" in done.stdout  # the real pip's help
+            assert not (tmp_path / "ran-hostile").exists()
+            assert "--requirement" in done.stdout  # the real pip's help
 
     def test_answerable_toml_in_the_checkout_cannot_switch_the_review_off(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -1168,11 +1282,23 @@ class TestRunRecord:
         record = json.loads(path.read_text())
         assert datetime.fromisoformat(record.pop("time")).tzinfo is not None
         assert record.pop("duration_seconds") >= 0
+        assert record.pop("sdk_version") == claude_agent_sdk.__version__
+        assert isinstance(record.pop("claude_code_version"), str | None)
         assert record == {
             "repo": "owner/repo", "pr": 1, "mode": "review", "version": __version__,
-            "outcome": "passed", "failure_reason": None, "sessions": 2,
+            "outcome": "passed", "result": "passed", "failure_reason": None, "sessions": 2,
+            "error_allowed": None, "non_blocking_unanswered": 0, "withheld": 0,
             "tool_counts": {"Read": 3, "Grep": 1}, "findings": 0, "estimated_cost_usd": 0.5,
+            "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
+            "excluded_files": None, "truncated_files": None, "not_reviewed": {},
+            "coverage_complete": None,
             "files_left_out": 0, "files_cut_short": 0, "unusable_passes": [],
+            "skipped_reason": None, "config_source": "none", "provider": "anthropic",
+            "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
+            "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0, "hold_audit": {},
+            "context_dirs": 0, "linked_issues": None, "event": None,
+            "carried_forward_from": None, "command": None, "command_result": None,
+            "exports": [], "transcript_files": 0,
         }
 
     def test_findings_are_counted_but_not_quoted(self, tmp_path: Path) -> None:
@@ -1259,7 +1385,7 @@ class TestRunRecord:
     @pytest.mark.parametrize(("argv", "result", "reviewer", "reason", "findings"), [
         ([], FakeResult("s", [BUG_FINDING]), {"post_review.side_effect": GitHubError("x")}, "GitHubError", 1),
         (["--dry-run"], FakeResult("s", [BUG_FINDING]), {
-            "_filter_tracked_findings.side_effect": lambda found: found,
+            "_filter_tracked_findings.side_effect": lambda found, _pr=None: found,
             "_categorize_by_thread_state.side_effect": lambda _pr, found: (found, [], []),
         }, "findings", 1),
         (["--require-comment-replies"], None, {
@@ -1320,6 +1446,76 @@ class TestFilesNotFullyReviewed:
         assert self.summary.read_text().startswith("Earlier step\n")
         assert (record["files_left_out"], record["files_cut_short"]) == (1, 1)
 
+    @pytest.mark.parametrize("argv", [(), ("--dry-run",)])
+    def test_the_size_limits_are_warned_about_once(
+        self, argv: tuple[str, ...], tmp_path: Path,
+        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The *Not fully reviewed* note names the files the size limits left
+        # out or cut short (integration design 2.6); the coverage warning
+        # would say the same again, so it is left out.  The record still
+        # counts them.
+        path = tmp_path / "run.json"
+        coverage = Coverage(files=3, omitted=[("big.py", "size")], truncated=["huge.py"])
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=coverage)
+        code = TestRunRecord._main(path, *argv, result=result)  # type: ignore[arg-type]
+
+        assert code == 0
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::Not fully reviewed") == 1
+        summary = self.summary.read_text()
+        assert summary.count("Left out: `big.py`. Cut short: `huge.py`.") == 1
+        for text in (out, caplog.text, summary):
+            assert "did not read every changed file" not in text
+        record = json.loads(path.read_text())
+        assert record["not_reviewed"] == {"size": 1}
+        assert (record["omitted_files"], record["truncated_files"]) == (1, 1)
+        assert (record["files_left_out"], record["files_cut_short"]) == (1, 1)
+        assert record["coverage_complete"] is False
+
+    def test_the_coverage_warning_names_only_the_other_reasons(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        path = tmp_path / "run.json"
+        coverage = Coverage(
+            files=4, omitted=[("big.py", "size"), ("bin.dat", "no-patch")], truncated=["huge.py"],
+        )
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=coverage)
+        TestRunRecord._main(path, result=result)  # type: ignore[arg-type]
+
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::Not fully reviewed") == 1
+        (line,) = [ln for ln in out.splitlines() if "did not read every changed file" in ln]
+        assert "(no diff from GitHub: 1)." in line
+        assert "GitHub gave no diff for some files" in line
+        assert "size limits" not in line and "reviewed in part" not in line and "max-diff-chars" not in line
+        assert caplog.text.count("did not read every changed file") == 1
+        assert json.loads(path.read_text())["not_reviewed"] == {"size": 1, "no-patch": 1}
+
+    def test_the_coverage_warning_names_the_size_limits_without_the_note(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Without 0.3.0's note (the result's Unreviewed names no file), the
+        # coverage warning names the size limits itself.
+        coverage = Coverage(files=2, omitted=[("big.py", "size")])
+        TestRunRecord._main(tmp_path / "run.json", result=FakeResult("s", [], coverage=coverage))  # type: ignore[arg-type]
+
+        out = capsys.readouterr().out
+        assert "Not fully reviewed" not in out
+        (line,) = [ln for ln in out.splitlines() if "did not read every changed file" in ln]
+        assert "(over the size limits: 1)." in line and "max-diff-chars" in line
+
+    def test_a_local_review_still_names_the_size_limits(self, caplog: pytest.LogCaptureFixture) -> None:
+        # _finish_local prints no *Not fully reviewed* note, so its coverage
+        # warning (size_reported left False) still says the size limits.
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=Coverage(
+            files=2, omitted=[("big.py", "size")], truncated=["huge.py"],
+        ))
+        with caplog.at_level(logging.WARNING):
+            review_pr_mod._note_coverage(result, logging.getLogger("t"), RunReport(mode="local"))
+        assert "(over the size limits: 1, reviewed in part: 1)" in caplog.text
+        assert "max-diff-chars" in caplog.text
+
     def test_clean_run_posts_nothing(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """From the diff to the exit code, with only GitHub and Claude faked."""
         def file(name: str, size: int) -> str:
@@ -1342,7 +1538,12 @@ class TestFilesNotFullyReviewed:
         out = capsys.readouterr().out
         assert "::warning title=Answerable::Not fully reviewed" in out
         assert "`big.py`" in out
-        assert "yarn.lock" not in out
+        # The note names no noise file.  (The always-on warning about edits to
+        # files that steer CI names yarn.lock on its own line: C1.)
+        (note,) = [line for line in out.splitlines() if "Not fully reviewed" in line]
+        assert "yarn.lock" not in note
+        # Said once: the coverage warning does not repeat it (2.6).
+        assert "did not read every changed file" not in out
 
     def test_passed_on_for_the_review_body(self) -> None:
         with (
@@ -1360,7 +1561,10 @@ class TestFilesNotFullyReviewed:
     ) -> None:
         _, record = self._run(tmp_path, Unreviewed())
         assert "::warning" not in capsys.readouterr().out
-        assert self.summary.read_text() == "Earlier step\n"
+        # The job summary is always written (C1); it says nothing of coverage.
+        summary = self.summary.read_text()
+        assert summary.startswith("Earlier step\n")
+        assert "Not fully reviewed" not in summary
         assert (record["files_left_out"], record["files_cut_short"]) == (0, 0)
 
     def test_no_annotation_outside_actions(

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+import sys
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hosts import REVIEWER, pr_meta
 
-from answerable.github import GitHubClient, GitHubError
-from answerable.markers import _DEFECT_PERSISTS_MARKER
+from answerable.fences import Fence
+from answerable.github import DiffTooLargeError, GitHubClient, GitHubError
+from answerable.markers import _DEFECT_PERSISTS_MARKER, diff_hash
 from answerable.review import PRReviewer
 
 
@@ -126,6 +132,56 @@ class TestGetPrDiff:
         with patch.object(client, "_run", return_value=MagicMock(stdout="")):
             assert client.get_pr_diff(42) == ""
 
+    def test_get_pr_diff_keeps_every_byte_of_a_line(self) -> None:
+        """A carriage return is part of a line to git, and the diff hash."""
+        diff = (
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x\n"
+            "+y = 2\rindex = 1\r\n+caf\u00e9\n"
+        )
+        real_run = subprocess.run
+
+        def gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+            assert cmd[:3] == ["gh", "pr", "diff"]
+            # Stands in for gh, writing the diff's bytes.
+            script = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+            return real_run([sys.executable, "-c", script, diff.encode().hex()], **kwargs)
+
+        with patch("answerable.github.subprocess.run", side_effect=gh):
+            assert GitHubClient(repo="owner/repo").get_pr_diff(42) == diff
+
+    def test_get_pr_diff_keeps_bytes_that_are_not_utf8(self) -> None:
+        """A Latin-1 file in the diff neither ends the run nor blurs the diff hash."""
+        head = b"diff --git a/m.properties b/m.properties\n@@ -1 +1 @@\n-name=cafe\n+name=caf"
+        real_run = subprocess.run
+
+        def read(raw: bytes) -> str:
+            def gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+                script = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+                return real_run([sys.executable, "-c", script, raw.hex()], **kwargs)
+
+            with patch("answerable.github.subprocess.run", side_effect=gh):
+                return GitHubClient(repo="owner/repo").get_pr_diff(42)
+
+        e_acute, e_grave = read(head + b"\xe9\n"), read(head + b"\xe8\n")
+        assert e_acute.endswith("+name=caf\udce9\n")
+        assert e_acute.encode("utf-8", "surrogateescape") == head + b"\xe9\n"
+        assert diff_hash(e_acute) != diff_hash(e_grave)
+        # The prompt shows the byte and holds only text that can be sent.
+        shown = Fence("0" * 16).wrap("diff", e_acute, reveal=True)
+        assert "+name=caf<U+DCE9>" in shown
+        shown.encode("utf-8")
+
+    def test_get_pr_diff_read_as_bytes_still_names_a_refused_diff(self) -> None:
+        error = subprocess.CalledProcessError(
+            1, ["gh", "pr", "diff", "42"], output=b"", stderr=b"HTTP 406: Sorry, the diff exceeded the maximum",
+        )
+        with (
+            patch("answerable.github.subprocess.run", side_effect=error),
+            pytest.raises(DiffTooLargeError) as caught,
+        ):
+            GitHubClient(repo="owner/repo").get_pr_diff(42)
+        assert caught.value.status == 406 and "the diff exceeded" in str(caught.value)
+
     def test_get_pr_diff_no_repo_omits_flag(self) -> None:
         """get_pr_diff omits --repo when no repo is configured."""
         client = GitHubClient(repo=None)
@@ -210,10 +266,37 @@ class TestGetPrReviewThreads:
             if v == "-f" and cmd[i + 1].startswith("query=")
         )
         for fragment in (
-            "line", "originalLine", "author{__typename login}",
+            "line", "originalLine", "author{__typename login}", "lastEditedAt",
+            "editor{__typename login}", "pageInfo{hasNextPage endCursor}",
             "resolvedBy{__typename login}",
         ):
             assert fragment in query_arg
+
+    def test_both_queries_ask_for_the_union_of_main_and_the_branch_fields(self) -> None:
+        """0.3.0's fields and the branch's edit fields, on the first page of a
+        thread's comments and on every later one (D12)."""
+        client = GitHubClient(repo="owner/repo")
+        more = {"id": "T1", "isResolved": False, "comments": _page([], "c1")}
+        first = MagicMock(stdout=json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page([more])}}},
+        }))
+        rest = MagicMock(stdout=json.dumps({"data": {"node": {"comments": _page([])}}}))
+
+        with patch.object(client, "_run", side_effect=[first, rest]) as mock_run:
+            client.get_pr_review_threads(1)
+
+        queries = [
+            next(arg for arg in call.args[0] if arg.startswith("query=")) for call in mock_run.call_args_list
+        ]
+        assert len(queries) == 2
+        thread_fields = re.search(r"nodes\{(id isResolved isOutdated resolvedBy\{__typename login\}) ", queries[0])
+        assert thread_fields is not None
+        comment_fields = (
+            "databaseId path body line originalLine createdAt "
+            "author{__typename login} lastEditedAt editor{__typename login}"
+        )
+        for query in queries:
+            assert f"nodes{{{comment_fields}}}" in query
 
     def test_success_returns_nodes(self) -> None:
         """get_pr_review_threads returns thread nodes on success."""
@@ -367,6 +450,9 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         with (
             patch.object(client, "check_connectivity"),
+            # Who the reviewer and the PR's author are is read first.
+            patch.object(client, "get_viewer", return_value=REVIEWER),
+            patch.object(client, "get_pr_meta", return_value=pr_meta()),
             patch.object(client, "_run", side_effect=[
                 MagicMock(stdout=json.dumps({"data": self._thread_page([], "CUR")})),
                 GitHubError("HTTP 502"),

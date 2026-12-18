@@ -548,6 +548,22 @@ class TestSessionLimits:
         assert sdk_options.mcp_servers == {}
         assert sdk_options.skills == []
         assert sdk_options.verbatim_prompts is True
+        assert sdk_options.add_dirs == []
+
+    @pytest.mark.asyncio
+    async def test_context_dirs_are_added_and_the_limits_stay(self) -> None:
+        options = QueryOptions(add_dirs=("/opt/lib", "/srv/shared"))
+        sdk_options = (await self._query(options=options))["options"]
+        assert [str(d) for d in sdk_options.add_dirs] == ["/opt/lib", "/srv/shared"]
+        # Their CLAUDE.md files stay unloaded whatever the job's environment says.
+        assert sdk_options.env == {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "0"}
+        with_env = QueryOptions(add_dirs=("/opt/lib",), env={"CLAUDE_CODE_USE_BEDROCK": "1"})
+        env = (await self._query(options=with_env))["options"].env
+        assert env == {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "0"}
+        assert sdk_options.tools == ["Read", "Glob", "Grep"]
+        assert sdk_options.allowed_tools == []
+        assert sdk_options.setting_sources == []
+        assert sdk_options.skills == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("block", [
@@ -579,6 +595,14 @@ class TestSessionLimits:
         assert "error" not in captured
         assert ("which it was not given" in caplog.text) is (output_format is None)
         assert stats.tool_counts == {"StructuredOutput": 1}
+
+    @pytest.mark.asyncio
+    async def test_structured_output_tool_is_expected_with_an_output_format(self) -> None:
+        captured = await self._query(
+            ToolUseBlock(id="1", name="StructuredOutput", input={}),
+            options=QueryOptions(output_format={"type": "json_schema"}),
+        )
+        assert "error" not in captured
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("calls", "fails"), [(3, False), (4, True)])

@@ -11,6 +11,14 @@ its text made it into any shard.  A file split at hunk boundaries whose
 later pieces did not fit is *truncated*, not omitted: it is not counted, and
 the last shard, which ends with that file's last included piece, carries a
 ``[truncated]`` marker right after it.  :class:`Unreviewed` names both kinds.
+
+Noise: a file is left out as noise only by a name *and* a content signature
+(:func:`noise_reason`), so a name alone never hides code from the review.  A
+lockfile is one of the exact file names in :data:`NOISE_LOCKFILES`, at any
+depth.  A generated file has a generated-code name (:data:`GENERATED_NAME_RE`)
+and adds a "generated ... do not edit" header in its first lines.  A minified
+file is ``*.min.js``, ``*.min.css`` or ``*.map`` whose added lines average more
+than :data:`MINIFIED_LINE_CHARS` characters.
 """
 
 from __future__ import annotations
@@ -20,12 +28,6 @@ from dataclasses import dataclass, field
 
 from answerable.gitattributes import unquote_c
 from answerable.sanitize import has_hidden
-
-# File patterns to skip when truncating or sharding large diffs.
-_SKIP_PATTERNS = re.compile(
-    r"(^package-lock\.json$|^yarn\.lock$|^Pipfile\.lock$|^poetry\.lock$"
-    r"|\.min\.js$|\.min\.css$|\.generated\.|\.lock$)",
-)
 
 # Lockfiles left out as noise, by exact file name: the package managers' own
 # lock files, whose changes the review can't judge line by line.
@@ -56,7 +58,7 @@ _FILE_BOUNDARY_RE = re.compile(r"(?=^diff --git )", re.MULTILINE)
 _HUNK_BOUNDARY_RE = re.compile(r"(?=^@@ )", re.MULTILINE)
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _GIT_LINE = "diff --git "
-_CHUNK_PATH_RE = re.compile(r" b/(.+)$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _TRUNCATED_MARKER = "\n[truncated]\n"
 
@@ -175,9 +177,10 @@ def file_paths(chunk: str) -> tuple[str | None, str | None]:
 
 
 def chunk_path(chunk: str) -> str | None:
-    """Return the ``b/`` path from a chunk's ``diff --git`` line, if any."""
-    match = _CHUNK_PATH_RE.search(chunk.split("\n", 1)[0])
-    return match.group(1) if match else None
+    """The path of the file *chunk* changes (:func:`file_paths`): its new
+    path, or for a deleted file its old one; ``None`` when it has none."""
+    new, old = file_paths(chunk)
+    return new or old
 
 
 def chunk_paths(chunk: str) -> tuple[str, ...]:
@@ -235,16 +238,10 @@ def is_minified(chunk: str) -> bool:
 def noise_reason(chunk: str) -> str | None:
     """Why *chunk* is noise (``lockfile``, ``generated`` or ``minified``), or ``None``.
 
-    Decided from the file's paths and what the diff adds to it: a lockfile
-    by its exact name (:data:`NOISE_LOCKFILES`), at any depth; a generated
-    file by its name (:data:`GENERATED_NAME_RE`) and a "generated ... do not
-    edit" header in its first lines; a minified file (``*.min.js``,
-    ``*.min.css`` or ``*.map``) by added lines that average more than
-    :data:`MINIFIED_LINE_CHARS` characters.  Every path must have the name: a
-    file renamed from ``auth.py`` to ``yarn.lock`` is reviewed.  A chunk
-    without a ``diff --git`` path is never noise.  :func:`is_noise_chunk`,
-    which :func:`truncate_diff` and :func:`plan_shards` use, does not ask it:
-    it goes by the name alone (:data:`_SKIP_PATTERNS`).
+    Decided from the file's paths and what the diff adds to it; see the
+    module docstring.  Every path must have the name: a file renamed from
+    ``auth.py`` to ``yarn.lock`` is reviewed.  A chunk without a
+    ``diff --git`` path is never noise.
     """
     paths = chunk_paths(chunk)
     if not paths:
@@ -260,16 +257,15 @@ def noise_reason(chunk: str) -> str | None:
 
 
 def is_noise_chunk(chunk: str) -> bool:
-    """Return ``True`` if *chunk* is a lockfile or generated/minified file."""
-    path = chunk_path(chunk)
-    return bool(path and _SKIP_PATTERNS.search(path))
+    """Return ``True`` if *chunk* is a lockfile, or a generated or minified file (:func:`noise_reason`)."""
+    return noise_reason(chunk) is not None
 
 
 def file_name(chunk: str) -> str:
     """Name a chunk's file for people: :func:`chunk_path`, else its header.
 
-    Git quotes a path holding non-ASCII or special characters, and
-    :func:`chunk_path` doesn't read those, so the ``diff --git`` line stands in.
+    :func:`chunk_path` reads a path git quotes (non-ASCII or special
+    characters); where it reads none, the ``diff --git`` line stands in.
     """
     first_line = chunk.split("\n", 1)[0]
     if not first_line.startswith("diff --git "):
@@ -377,8 +373,8 @@ def truncate_diff(
 ) -> Truncation:
     """Cut *diff* to at most *max_files* files and about *max_diff_chars* characters.
 
-    Noise files (:data:`_SKIP_PATTERNS`) are dropped first unless
-    *skip_noise* is false.  Files past *max_files* are dropped, then the largest file,
+    Noise files (:func:`noise_reason`) are dropped first unless *skip_noise*
+    is false.  Files past *max_files* are dropped, then the largest file,
     one at a time, until the rest fit; a single file still over budget is
     hard-cut with ``[truncated]``.  The text ends with the
     :func:`omitted_note` when any file was dropped.  A non-positive
@@ -470,7 +466,7 @@ def plan_shards(
 ) -> ShardPlan:
     """Pack *diff* into at most *max_shards* shards.
 
-    Noise files (:data:`_SKIP_PATTERNS`) are skipped unless *skip_noise* is
+    Noise files (:func:`noise_reason`) are skipped unless *skip_noise* is
     false.  The remaining file
     chunks are split by :func:`_split_file` and packed next-fit, in original
     diff order, each shard holding at most *max_diff_chars* characters and
@@ -554,13 +550,16 @@ def shard_header(plan: ShardPlan, index: int) -> str:
 
     Lists, in shard order, the files covered by the *other* shards (a file
     split across shards appears there too), capped at
-    :data:`_HEADER_FILE_CAP` names.
+    :data:`_HEADER_FILE_CAP` names.  A control character in a name (git
+    quotes and so allows one) is shown as U+FFFD, so the header stays one line.
     """
     others: list[str] = []
     for i, files in enumerate(plan.files):
         if i != index:
             others.extend(f for f in sorted(files) if f not in others)
-    shown = ", ".join(others[:_HEADER_FILE_CAP]) or "(none)"
+    shown = ", ".join(
+        _CONTROL_RE.sub("\ufffd", name) for name in others[:_HEADER_FILE_CAP]
+    ) or "(none)"
     if len(others) > _HEADER_FILE_CAP:
         shown += f", … (+{len(others) - _HEADER_FILE_CAP} more)"
     return (

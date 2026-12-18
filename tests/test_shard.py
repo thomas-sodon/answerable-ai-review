@@ -12,8 +12,10 @@ from answerable.shard import (
     ShardPlan,
     Unreviewed,
     chunk_path,
+    chunk_paths,
     display_name,
     file_name,
+    file_paths,
     is_noise_chunk,
     omitted_note,
     plan_shards,
@@ -50,6 +52,88 @@ def test_helpers() -> None:
     assert is_noise_chunk(chunk) is False
     assert is_noise_chunk("preamble\n") is False
     assert omitted_note(2) == "\n[2 file(s) omitted due to size limits]\n"
+
+
+# File headers as git writes them (core.quotePath on), with the names a pull
+# request may choose: a directory ending in " b", spaces, quotes, non-ASCII.
+_HEADERS = {
+    "mode only": (
+        "diff --git a/.github/actions/run/entry.sh b/.github/actions/run/entry.sh\n"
+        "old mode 100644\nnew mode 100755\n",
+        (".github/actions/run/entry.sh", ".github/actions/run/entry.sh"),
+    ),
+    "new binary": (
+        "diff --git a/tools b/vendor/blob.bin b/tools b/vendor/blob.bin\nnew file mode 100644\n"
+        "index 0000000..207d0f5\nBinary files /dev/null and b/tools b/vendor/blob.bin differ\n",
+        ("tools b/vendor/blob.bin", None),
+    ),
+    "new empty": (
+        "diff --git a/tools b/empty.py b/tools b/empty.py\nnew file mode 100644\n"
+        "index 0000000..e69de29\n",
+        ("tools b/empty.py", None),
+    ),
+    "changed binary": (
+        "diff --git a/bun.lockb b/bun.lockb\nindex b51ee0e..c4853ad 100644\n"
+        "Binary files a/bun.lockb and b/bun.lockb differ\n",
+        ("bun.lockb", "bun.lockb"),
+    ),
+    "deleted": (
+        "diff --git a/x b/CODEOWNERS b/x b/CODEOWNERS\ndeleted file mode 100644\n"
+        "index 7898192..0000000\n--- a/x b/CODEOWNERS\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+        (None, "x b/CODEOWNERS"),
+    ),
+    "new with a space": (
+        "diff --git a/src/lib b/evil.js b/src/lib b/evil.js\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/src/lib b/evil.js\t\n@@ -0,0 +1 @@\n+evil()\n",
+        ("src/lib b/evil.js", None),
+    ),
+    "quoted": (
+        'diff --git "a/src/qu\\"ote.py" "b/src/qu\\"ote.py"\nnew file mode 100644\n'
+        '--- /dev/null\n+++ "b/src/qu\\"ote.py"\n@@ -0,0 +1 @@\n+q\n',
+        ('src/qu"ote.py', None),
+    ),
+    "quoted with a space": (
+        'diff --git "a/caf \\303\\251.py" b/a b/new name.py\nsimilarity index 89%\n'
+        'rename from "caf \\303\\251.py"\nrename to a b/new name.py\nindex 0ff3bbb..6e28705 100644\n'
+        '--- "a/caf \\303\\251.py"\t\n+++ b/a b/new name.py\t\n@@ -18,3 +18,4 @@\n+extra\n',
+        ("a b/new name.py", "caf é.py"),
+    ),
+    "pure rename": (
+        "diff --git a/x b/y.py b/x b/y2 b/x b/y.py\nsimilarity index 100%\n"
+        "rename from x b/y.py\nrename to x b/y2 b/x b/y.py\n",
+        ("x b/y2 b/x b/y.py", "x b/y.py"),
+    ),
+    "pure rename to a quoted name": (
+        'diff --git a/a b/old name.py "b/caf \\303\\2512.py"\nsimilarity index 100%\n'
+        'rename from a b/old name.py\nrename to "caf \\303\\2512.py"\n',
+        ("caf é2.py", "a b/old name.py"),
+    ),
+    "copy": (
+        "diff --git a/src.py b/copy b/dst.py\nsimilarity index 100%\n"
+        "copy from src.py\ncopy to copy b/dst.py\n",
+        ("copy b/dst.py", "src.py"),
+    ),
+    "unequal names and nothing else": (
+        "diff --git a/x b/vendor/a.py b/y b/vendor/a.py\nold mode 100644\nnew mode 100755\n",
+        (None, None),
+    ),
+    "not a git header": ("--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n+x\n", (None, None)),
+    "unclosed quote": ('diff --git "a/x.py b/x.py\n', (None, None)),
+}
+
+
+@pytest.mark.parametrize("name", list(_HEADERS))
+def test_file_paths_read_the_header_as_git_writes_it(name: str) -> None:
+    chunk, paths = _HEADERS[name]
+    assert file_paths(chunk) == paths
+    new, old = paths
+    assert chunk_path(chunk) == (new or old)
+    assert chunk_paths(chunk) == tuple(dict.fromkeys(p for p in paths if p))
+
+
+def test_a_header_line_inside_a_hunk_names_no_file() -> None:
+    chunk = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n x\n+++ b/evil\n"
+    assert file_paths(chunk) == ("a.py", "a.py")
 
 
 def test_plan_is_frozen() -> None:
@@ -105,11 +189,25 @@ def test_max_files_per_shard() -> None:
 
 
 def test_noise_files_skipped() -> None:
+    # A minified name is noise only with long added lines (up to 0.2.0 the name sufficed).
     real = _file("app.py")
-    diff = _file("package-lock.json") + real + _file("x.min.js")
+    minified = _file("x.min.js", tag="x" * 400)
+    diff = _file("package-lock.json") + real + minified
     plan = plan_shards(diff, max_diff_chars=len(real), max_files=50, max_shards=3)
     assert plan.shards == (real,)
     assert plan.omitted == 0
+
+
+def test_noise_files_kept_when_asked() -> None:
+    real, lock = _file("app.py"), _file("yarn.lock")
+    plan = plan_shards(lock + real, max_diff_chars=10_000, max_files=50, max_shards=3, skip_noise=False)
+    assert plan.shards == (lock + real,)
+
+
+def test_short_minified_name_is_reviewed() -> None:
+    real, short = _file("app.py"), _file("x.min.js")
+    plan = plan_shards(real + short, max_diff_chars=10_000, max_files=50, max_shards=3)
+    assert plan.shards == (real + short,)
 
 
 def test_omitted_files_noted_on_last_shard() -> None:
@@ -240,6 +338,19 @@ def test_shard_header_lists_other_files() -> None:
     )
 
 
+def test_shard_header_lists_a_quoted_name_on_one_line() -> None:
+    named = (
+        'diff --git "a/x\\n+++ b/auth.py" "b/x\\n+++ b/auth.py"\n--- "a/x\\n+++ b/auth.py"\n'
+        '+++ "b/x\\n+++ b/auth.py"\n@@ -1 +1 @@\n+y\n'
+    )
+    plan = plan_shards(_file("a.py") + named, max_diff_chars=200, max_files=1, max_shards=2)
+    assert plan.files == (frozenset({"a.py"}), frozenset({"x\n+++ b/auth.py"}))
+    assert shard_header(plan, 0) == (
+        "[Diff part 1 of 2. Other parts of this PR are reviewed separately; "
+        "files in other parts: x\ufffd+++ b/auth.py]\n"
+    )
+
+
 def test_shard_header_caps_file_list() -> None:
     names = [f"f{i:02d}.py" for i in range(25)]
     plan = ShardPlan(shards=("x", "y"), files=(frozenset(), frozenset(names)), omitted=0)
@@ -252,10 +363,12 @@ def test_plan_names_omitted_files_but_not_noise() -> None:
     files = [_file(f"f{i}.py", 10) for i in range(4)]
     diff = _file("yarn.lock") + "".join(files) + _file("x.min.js")
     plan = plan_shards(diff, max_diff_chars=len(files[0]), max_files=50, max_shards=2)
-    assert plan.omitted_files == ("f2.py", "f3.py")
+    # x.min.js adds short lines, so it is not minified: a name alone never
+    # makes a file noise (noise_reason; stricter than 0.3.0, P1).
+    assert plan.omitted_files == ("f2.py", "f3.py", "x.min.js")
     assert plan.cut_files == ()
     none = plan_shards(diff, max_diff_chars=0, max_files=50, max_shards=2)
-    assert none.omitted_files == ("f0.py", "f1.py", "f2.py", "f3.py")
+    assert none.omitted_files == ("f0.py", "f1.py", "f2.py", "f3.py", "x.min.js")
 
 
 def test_plan_names_files_cut_short() -> None:
@@ -271,7 +384,8 @@ def test_plan_names_files_cut_short() -> None:
 
 @pytest.mark.parametrize(("header", "name"), [
     ("diff --git a/a.py b/a.py", "a.py"),
-    (r'diff --git "a/\303\251.py" "b/\303\251.py"', r'"a/\303\251.py" "b/\303\251.py"'),
+    # A quoted name is read (chunk_path unquotes it), not shown as the header.
+    (r'diff --git "a/\303\251.py" "b/\303\251.py"', "\u00e9.py"),
     ("diff --git ", "(unnamed file)"),
     ("--- a/a.py", "(unnamed file)"),
 ])

@@ -9,8 +9,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fencing import nonce_of
+from hosts import trusted
 
-from answerable.prompt import CODE_REVIEW_PROMPT, FIX_CHECK_PROMPT, VERIFY_FINDINGS_PROMPT
+from answerable.fences import Fence
+from answerable.prompt import CODE_REVIEW_PROMPT, FIX_CHECK_PROMPT, VERIFY_FINDINGS_PROMPT, review_prompt
 from answerable.review import AnswerError, PRReviewer, ReviewResult
 from answerable.sdk import QueryResult, QueryUsage
 from answerable.shard import Unreviewed
@@ -66,7 +69,7 @@ def _host(diff: str = DIFF, threads: list[dict[str, Any]] | None = None) -> Magi
     host.get_pr_info.return_value = {"title": "T", "body": ""}
     host.get_pr_review_threads.return_value = threads or []
     host.list_issues.return_value = []
-    return host
+    return trusted(host)
 
 
 def _node(thread_id: str, path: str, line: int = 2) -> dict[str, Any]:
@@ -126,11 +129,13 @@ async def test_max_shards_one_keeps_single_truncated_query() -> None:
         lambda kind, p: _result({"summary": "s", "findings": []}), max_shards=1,
     )
     reviewer = PRReviewer("o/r", code_host=_host(), max_diff_chars=BUDGET)
-    expected = CODE_REVIEW_PROMPT.format(
-        pr_title="T", pr_body="(no description)", diff=reviewer._truncate_diff(DIFF),
+    prompt = mock_query.call_args.kwargs["prompt"]
+    expected = review_prompt(
+        fence=Fence(nonce_of(prompt)), context=reviewer.context,
+        title="T", body="", diff=reviewer._truncate_diff(DIFF),
     )
     assert mock_query.call_count == 1
-    assert mock_query.call_args.kwargs["prompt"] == expected
+    assert prompt == expected
     assert "[1 file(s) omitted due to size limits]" in expected
     assert result.summary == "s"
 
@@ -146,8 +151,8 @@ async def test_diff_fitting_one_shard_makes_one_query() -> None:
         mock_query.return_value = reply
         result = await reviewer.review(7)
     assert mock_query.call_count == 1
-    assert mock_query.call_args.kwargs["prompt"] == CODE_REVIEW_PROMPT.format(
-        pr_title="T", pr_body="(no description)", diff=DIFF,
+    assert mock_query.call_args.kwargs["prompt"] == review_prompt(
+        fence=reviewer.fence, context=reviewer.context, title="T", body="", diff=DIFF,
     )
     assert result.summary == "s"
 

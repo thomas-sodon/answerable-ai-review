@@ -8,8 +8,10 @@ from dataclasses import FrozenInstanceError
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import REVIEWER, issue_record, trusted, written
 
 from answerable.github import GitHubError
+from answerable.identity import Actor
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER, _FIXED_LOCALLY_MARKER
 from answerable.review import (
     _AI_FINDING_RE,
@@ -134,6 +136,7 @@ def _reviewer(host: MagicMock | None = None) -> PRReviewer:
         # Defaults so filtering is a no-op unless a test configures them.
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
+    trusted(host)
     host.get_permission.return_value = "write"
     # Verification and dedupe off: these tests cover the single review call;
     # the follow-up sessions are covered in test_verification.py / test_dedupe.py.
@@ -1803,9 +1806,53 @@ def test_escalated_issue_matches_on_the_next_run() -> None:
     finding = _make_finding(file="src/my file.py", title="`x` may be None (when unset)")
     reviewer._create_issue_for_disputed_finding(3, finding)
     (title, body), kwargs = host.create_issue.call_args
-    host.list_issues.return_value = [_issue(title, body, *kwargs["labels"])]
+    # Listed as the reviewer's own issue (D5 provenance), on that pull request.
+    host.list_open_issues.side_effect = lambda *, labels=(): [
+        issue_record(9, title, body, by=written(REVIEWER), labels=tuple(kwargs["labels"])),
+    ]
 
-    assert reviewer._filter_tracked_findings([finding]) == []
+    assert reviewer._filter_tracked_findings([finding], 3) == []
+
+
+# Direction controls (the Arabic letter mark among them), zero-width
+# characters, a tag, a word joiner, a byte order mark and a lone surrogate.
+@pytest.mark.parametrize("hidden", [
+    "\u061c", "\u200b", "\u200f", "\u202e", "\u2066", "\U000e0041", "\u2060", "\ufeff", "\ud800",
+])
+def test_escalated_issue_shows_hidden_characters_in_its_file_as_replacements(hidden: str) -> None:
+    """The issue is opened, its File line safe to post, and the next run finds it."""
+    host = MagicMock()
+    host.create_issue.return_value = 9
+    reviewer = _reviewer(host)
+    finding = _make_finding(file=f"src/a{hidden}b.py", title="`x` may be None (when unset)")
+
+    assert reviewer._create_issue_for_disputed_finding(3, finding) == 9
+    (title, body), kwargs = host.create_issue.call_args
+    assert "- **File:** `src/a\ufffdb.py`\n" in body
+    host.list_open_issues.side_effect = lambda *, labels=(): [
+        issue_record(9, title, body, by=written(REVIEWER), labels=tuple(kwargs["labels"])),
+    ]
+    assert reviewer._filter_tracked_findings([finding], 3) == []
+
+
+def test_escalated_issue_with_the_file_name_as_written_still_matches() -> None:
+    """An issue opened before hidden characters were replaced names the file as it is."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _make_finding(file="src/a\u2060b.py", title="`x` may be None (when unset)")
+    body = (
+        "## Review Finding (PR #3)\n\n- **File:** `src/a\u2060b.py`\n- **Line:** 10\n"
+        "- **Severity:** suggestion\n\n**Description:** desc\n\n**Fix plan:** fix\n\n"
+        "*Escalated by Answerable: a reply on the review thread disputed this finding, "
+        "and a later review raised it again.*"
+    )
+    host.list_open_issues.side_effect = lambda *, labels=(): [
+        issue_record(
+            9, "AI Review: `x` may be None (when unset)", body,
+            by=written(REVIEWER), labels=("ai-review", "suggestion"),
+        ),
+    ]
+    assert reviewer._filter_tracked_findings([finding], 3) == []
 
 
 # ------------------------------------------------------------------
@@ -1830,7 +1877,7 @@ def test_filter_tracked_findings_removes_matched_bug() -> None:
         bug_finding,
         _make_finding(file="app/agent.py", title="Missing null check"),
     ]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert len(result) == 1
     assert result[0].file == "app/agent.py"
@@ -1847,7 +1894,7 @@ def test_filter_tracked_findings_all_severities_filtered() -> None:
 
     # _make_finding defaults to severity="suggestion"
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == []  # suggestions are also filtered when tracked
 
@@ -1864,7 +1911,7 @@ def test_filter_tracked_findings_all_bugs_tracked() -> None:
         file="app/review.py", line=10, severity="bug",
         title="Unused import detected", description="desc", fix_plan="fix",
     )
-    result = reviewer._filter_tracked_findings([bug])
+    result = reviewer._filter_tracked_findings([bug], 10)
 
     assert result == []
 
@@ -1877,7 +1924,7 @@ def test_filter_tracked_findings_none_tracked() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -1889,7 +1936,7 @@ def test_filter_tracked_findings_api_failure() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -1901,7 +1948,7 @@ def test_filter_tracked_findings_no_issues() -> None:
     reviewer = _reviewer(host)
 
     findings = [_make_finding()]
-    result = reviewer._filter_tracked_findings(findings)
+    result = reviewer._filter_tracked_findings(findings, 10)
 
     assert result == findings
 
@@ -1921,6 +1968,8 @@ def _make_thread(
     author: str = "github-actions[bot]",
     replies: tuple[str, ...] = (),
 ) -> ReviewThread:
+    # "github-actions[bot]" stands for the reviewer, as in hosts.with_authors.
+    root_by = REVIEWER if author == "github-actions[bot]" else Actor(author, author.endswith("[bot]"))
     return ReviewThread(
         thread_id=thread_id,
         comment_id=comment_id,
@@ -1930,6 +1979,7 @@ def _make_thread(
         reply_bodies=list(replies),
         reply_authors=["dev"] * len(replies),
         is_resolved=is_resolved,
+        root_by=written(root_by),
     )
 
 
@@ -2118,7 +2168,7 @@ def test_post_review_posts_a_different_bug_with_a_similar_title(
         "comments": {"nodes": [
             {"databaseId": 1, "path": "a.py", "line": 10,
              "body": "\U0001f41b **Missing error handling in parse_config**\n\nd",
-                 "author": {"__typename": "Bot", "login": "github-actions"}},
+                 "author": {"login": "github-actions"}},
             {"databaseId": 2, "path": "a.py", "body": "ok"},
         ]},
     }]
@@ -2375,7 +2425,8 @@ def _graphql_thread_node(
 ) -> dict[str, object]:
     """Build a raw GraphQL thread node dict; replies are by a person unless they say."""
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body, "author": {"__typename": "Bot", "login": "github-actions"}},
+        # Without __typename, "github-actions" stands for the reviewer (hosts.with_authors).
+        {"databaseId": comment_id, "path": path, "body": body, "author": {"login": "github-actions"}},
     ]
     if extra_comments:
         comments.extend({"author": {"__typename": "User", "login": "dev"}, **c} for c in extra_comments)
