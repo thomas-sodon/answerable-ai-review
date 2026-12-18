@@ -2087,12 +2087,19 @@ _DISPLACED_HELP = (
 )
 
 # Why the replies check of a pull request from this repository fails while a
-# fork's is open at its head commit (PRReviewer._same_head_origins).
+# fork's is open at its head commit (PRReviewer._same_head_origins). The guard
+# reads only origins, so a fork's pull request whose workflow never ran here
+# counts too, and anyone who can open a pull request can open one.
 _FORKS_HELP = (
     "This pull request comes from this repository, and pull requests from forks are open at "
     "its head commit: {numbers}. A check belongs to a commit and branch protection reads only "
     "the newest run of a workflow on it, so a review job skipped for a fork would pass this "
     "pull request's review check. This check fails while they are open at this commit. "
+    "Anyone who can open a pull request, with no rights in this repository, can open one from "
+    "a fork at this commit, and it counts whether or not its workflow ran at this commit: "
+    "close it (block the user if it happens again), then re-run this pull request's replies "
+    "job, or push a commit to it. Where a fork's workflow did run here, its skipped review may "
+    "be this commit's review check. "
     + _RESTORE_REVIEW_HELP
 )
 

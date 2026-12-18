@@ -1697,8 +1697,18 @@ it can't tell. Before merging the pull request from this repository, push a
 commit to it, or re-run its own review job from the Actions tab; a
 replies-only run, `/answerable recheck` and `/answerable review` (which takes
 the newest `review` check on the commit, the fork's, and re-runs nothing when
-it was skipped) do not restore it. An origin that can't be read counts as
-differing from the other's: as a fork's and as this repository's alike.
+it was skipped) do not restore it. Only the origin counts, so a pull request
+from a fork fails the check whether or not its workflow ran at that commit (it
+may wait for approval, or target a branch the workflow does not run on):
+telling would take the commit's checks, which the replies job's permissions do
+not read. Anyone who can open a pull request, with no rights in the
+repository, can open one from a fork at the head commit of a pull request from
+this repository. Close that pull request (block the user if it happens again),
+then get a fresh replies run: re-run the replies job of the pull request from
+this repository, or push a commit to it. If the fork's workflow did run at
+that commit, restore that pull request's `review` check as above too. An
+origin that can't be read counts as differing from the other's: as a fork's
+and as this repository's alike.
 A read that fails, an event payload that cannot be read or names no
 head commit, more than 5,000 open pull requests to read, or more than 10
 other pull requests at the commit, fails the check too (`failed-error`).

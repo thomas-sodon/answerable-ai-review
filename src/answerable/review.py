@@ -6374,6 +6374,12 @@ class PRReviewer:
         as a fork's and as this repository's alike.  A failed read raises
         :class:`~answerable.github.GitHubError`.
 
+        Only the origin is read, so a fork's pull request counts whether or
+        not its workflow ran at the commit (a run waiting for approval, a
+        base branch the workflow does not run on), and anyone who can open a
+        pull request can open one there.  The docs and ``_FORKS_HELP`` say to
+        close it and then get a fresh replies run.
+
         Once the fork's pull request is closed, or moves off the commit,
         nothing here sees it, while its skipped review may still be the
         commit's review check: the docs say to push a commit to the other

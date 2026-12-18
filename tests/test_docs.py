@@ -736,6 +736,23 @@ class TestForkRecipe:
             assert "count again once its workflow runs again" not in flat, name
             assert "a commit that makes the heads differ ends it" not in flat, name
 
+    def test_anyone_can_open_a_fork_pr_at_the_head_and_the_docs_say_what_clears_it(self) -> None:
+        # The guard reads only the other pull request's origin, never whether
+        # the fork's workflow ran at the commit (tests/test_gate_policy.py), so
+        # a stranger's pull request from a fork fails the replies check too.
+        readme = " ".join(DOCS["README.md"].split())
+        recipe = readme[readme.index("**Pull requests from forks.**"):readme.index("**Sign the markers.**")]
+        reference = " ".join(DOCS["docs/REFERENCE.md"].split())
+        policy = reference[reference.index("**Same head commit.**"):]
+        policy = policy[:policy.index("This is always on.")]
+        for name, text in {"README.md": recipe, "docs/REFERENCE.md": policy}.items():
+            assert "with no rights in the repository" in text, name
+            assert "whether or not its workflow ran at that commit" in text, name
+            assert "Close that pull request (block the user if it happens again)" in text, name
+            assert "then get a fresh replies run" in text, name
+        assert "re-run your pull request's replies job, or push a commit to it" in recipe
+        assert "re-run the replies job of the pull request from this repository, or push a commit to it" in policy
+
     def test_observe_does_not_relax_a_fork_beside_a_pr_from_this_repository(self) -> None:
         reference = " ".join(DOCS["docs/REFERENCE.md"].split())
         bullet = reference[reference.index("- `observe` (`observe`):"):reference.index("- `on_error` (`on-error`):")]

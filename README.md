@@ -225,7 +225,15 @@ from the Actions tab; a replies-only run, `/answerable recheck` and
 `/answerable review` (which takes the newest `review` check on the commit, the
 fork's) do not restore it. Don't open a pull request from your repository at a
 fork's head commit (to review it with secrets, say) while the fork's is open:
-add a commit so the heads differ.
+add a commit so the heads differ. Anyone who can open a pull request, with no
+rights in the repository, can also open one from a fork at your pull request's
+head commit, and it fails your replies check the same way whether or not its
+workflow ran at that commit (it may wait for your approval, or target a branch
+the workflow doesn't run on): the replies job doesn't read the commit's other
+checks. Close that pull request (block the user if it happens again), then get
+a fresh replies run: re-run your pull request's replies job, or push a commit
+to it. If the fork's workflow did run at that commit, restore your `review`
+check as above too.
 
 **Sign the markers.** Set `marker-key` from a secret in both jobs. It signs the
 hidden marker on each review, which lets a review on an unchanged diff carry

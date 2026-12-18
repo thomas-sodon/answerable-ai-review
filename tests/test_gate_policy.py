@@ -2299,6 +2299,24 @@ class TestCliReplies:
         assert "Closing them does not restore that review check" in summary
         assert "This pull request comes from a fork" not in summary
 
+    def test_the_forks_help_says_anyone_can_open_one_and_what_clears_this_check(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # A fork's pull request counts whether or not its workflow ran at the
+        # commit, and anyone who can open a pull request can open one there.
+        run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(forks=[7]))
+        log = " ".join(caplog.text.split())
+        summary = " ".join(run.summary.split())
+        for name, text in {"log": log, "summary": summary}.items():
+            assert "with no rights in this repository" in text, name
+            assert "whether or not its workflow ran at this commit" in text, name
+            assert "close it (block the user if it happens again)" in text, name
+            assert "re-run this pull request's replies job, or push a commit to it" in text, name
+        # The fork's own help is about pull requests from this repository.
+        caplog.clear()
+        _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(displaced=[7]))
+        assert "with no rights in this repository" not in " ".join(caplog.text.split())
+
     def test_the_forks_help_says_no_replies_run_restores_the_review_check(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
     ) -> None:
