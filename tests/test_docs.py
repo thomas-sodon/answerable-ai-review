@@ -443,6 +443,69 @@ class TestTrackingDocs:
             assert claim not in " ".join(text.split()), name
 
 
+def _upgrade_item(start: str) -> tuple[str, str]:
+    """The From 0.3.0 upgrade notes' item that starts with *start*, on one
+    line, and which of its two lists holds it: ``"red"`` for *Pull requests
+    can turn red where 0.3.0 passed them*, ``"wider"`` for *new or wider*."""
+    upgrade = " ".join(_section(DOCS["docs/REFERENCE.md"], "### From 0.3.0: fewer things hold a finding back").split())
+    wider = upgrade.index("And some things are new or wider:")
+    at = upgrade.index(start)
+    item = upgrade[at:]
+    end = item.find(" - ", 2)
+    return item[:end if end > 0 else len(item)], "red" if at < wider else "wider"
+
+
+class TestOutsiderResolvedDisputeDocs:
+    """A dispute on a thread someone who can't answer resolved is judged by
+    the fix check as on the open thread (6aa5487); 0.3.0's
+    ``_dispute_to_judge`` skipped every resolved thread, so the replies check
+    passed where it now can fail."""
+
+    @pytest.mark.parametrize("dispute", [
+        "Disputed: x is checked two lines above.", "Not a bug: callers pass a list",
+        "Could not prove this defect with a failing test.",
+    ])
+    def test_the_upgrade_notes_say_it_can_turn_a_pr_red(self, dispute: str) -> None:
+        from test_disputes import WRONG, _host, _node, _shown, _why
+        from test_disputes import _run as _review
+
+        node = _node(("dev", dispute))
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "pr-author"})
+        host = _host(node)
+        host.get_permission.side_effect = {"dev": "write", "pr-author": "read"}.__getitem__
+        assert _why(host) is None  # passes before the review, as in 0.3.0
+        _, posted, prompt = _review(host, WRONG)
+        assert _shown(dispute) in prompt
+        assert [t.thread_id for t in posted.rejected] == ["T1"]
+        assert not node["isResolved"]
+        assert _why(host) is not None
+        item, where = _upgrade_item("- **A dispute on a thread someone who can't answer resolved is checked.**")
+        assert where == "red", item
+        for part in (
+            "`disputed: <reason>`, `not a bug: <reason>` and so on, or *Could not prove this defect*",
+            "the [dispute check](#disputed-threads) checks the reason as on the open thread "
+            "(0.3.0 skipped resolved threads)",
+            "*Dispute not accepted* and the thread is unresolved",
+        ):
+            assert part in item, item
+
+    def test_the_escalation_is_listed_as_new_and_only_for_could_not_prove(self) -> None:
+        item, where = _upgrade_item(
+            "- When someone who can't answer resolves the reviewer's own thread after someone who can answer "
+            "replied *Could not prove this defect*",
+        )
+        assert where == "wider", item
+        assert "escalated to an `ai-review` issue" in item, item
+        assert "Dispute not accepted" not in item, item
+
+    def test_the_fix_check_candidates_name_the_resolved_dispute(self) -> None:
+        section = " ".join(_section(DOCS["docs/REFERENCE.md"], "## Resolve fixed threads").split())
+        assert (
+            "A thread is a candidate when it is unresolved (or, for a [dispute to check](#disputed-threads), "
+            "resolved by someone who can't answer while the dispute still stands), has no"
+        ) in section
+
+
 class TestPinnedInstallDocs:
     """What the action's install pins (action.yml, constraints.txt), never said
     more broadly than it is: the interpreter and its pip follow python-version."""

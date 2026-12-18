@@ -959,8 +959,10 @@ reads the code at the PR's head with the same read-only tools and answers one
 verdict per thread: `fixed`, `present` or `unsure`. On a disputed thread it can
 also say whether [the dispute is right](#disputed-threads).
 
-A thread is a candidate when it is unresolved, has no
-[issue link](#issue-links) that keeps it open, and is the reviewer's to close.
+A thread is a candidate when it is unresolved (or, for a [dispute to
+check](#disputed-threads), resolved by someone who can't answer while the
+dispute still stands), has no [issue link](#issue-links) that keeps it open,
+and is the reviewer's to close.
 Any reply that names an issue keeps it open, by anyone, except one posted
 before the reviewer's own latest *defect persists* reply (the reviewer's own
 *Tracked in #N* reply keeps it open wherever it is): the reviewer raised the
@@ -2925,6 +2927,15 @@ where 0.3.0 passed them:
   finds the bug again files an `ai-review` issue for it and replies *Tracked in
   #N*, and the thread stays shut, as in 0.3.0. If the issue can't be filed, the
   thread is reopened.
+- **A dispute on a thread someone who can't answer resolved is checked.** When
+  someone who can answer disputes a finding (`disputed: <reason>`, `not a bug:
+  <reason>` and so on, or *Could not prove this defect*) and someone who can't
+  answer, such as the author of a pull request from a fork, then resolves the
+  thread, the [dispute check](#disputed-threads) checks the reason as on the
+  open thread (0.3.0 skipped resolved threads). A reason the code contradicts
+  gets *Dispute not accepted* and the thread is unresolved, so the reply check
+  fails until it is [answered](#what-counts-as-answered) again. A reason that
+  holds up gets *Dispute accepted* and the reviewer's own resolve.
 - **The reviewer knows itself by its token**, not by the login on a finding.
   A resolve by the bot that posted a finding counts only when that bot is the
   token's account or is in `trusted-bots`, so run the review and replies jobs
@@ -2942,17 +2953,13 @@ And some things are new or wider:
   reviewer's own outdated thread, a bug found again there is escalated to an
   issue.
 - When someone who can't answer resolves the reviewer's own thread after
-  someone who can answer replied *Could not prove this defect*, the thread
-  is treated as the open thread it was (0.3.0 skipped it). The [dispute
-  check](#disputed-threads) checks that reply: a reason that holds up gets
-  *Dispute accepted* and the reviewer's own resolve, and one the code
-  contradicts gets *Dispute not accepted* and the thread is unresolved, so it
-  needs an answer again. When the check leaves the dispute standing, a
-  finding found again there is escalated to an `ai-review` issue (filed, or
-  an open one reused) with a *Tracked in #N* reply, as on the open thread:
-  any severity on a current thread, only a bug on an outdated one. If the
-  issue can't be filed, the finding is held on a current thread, and on an
-  outdated one the bug reopens it.
+  someone who can answer replied *Could not prove this defect*, and the
+  [dispute check](#disputed-threads) leaves the dispute standing, a finding
+  found again there is escalated to an `ai-review` issue (filed, or an open
+  one reused) with a *Tracked in #N* reply, as on the open thread: any
+  severity on a current thread, only a bug on an outdated one (0.3.0 skipped
+  it). If the issue can't be filed, the finding is held on a current thread,
+  and on an outdated one the bug reopens it.
 - `trusted-bots` can also be set with `ANSWERABLE_TRUSTED_BOTS`. It is still
   never read from a settings file.
 - Under [`resolvers: has-reply`](#gate-policy) no hint offers to resolve the
