@@ -21,7 +21,7 @@ import pytest
 from answerable import cli
 from answerable.caps import SessionCapError
 from answerable.github import BranchHead
-from answerable.review import PostReviewResult, ReviewFinding, UnrepliedComments
+from answerable.review import PostReviewResult, ReviewFinding, ReviewResult, UnrepliedComments
 from answerable.sdk import RunStats
 
 BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
@@ -364,6 +364,37 @@ class TestCaps:
             1, "failed-error", "incomplete",
         )
         assert (run.record["blocking"], run.record["unusable_passes"]) == (1, ["dedupe"])
+
+    @pytest.mark.parametrize("unusable", ["verification", "dedupe", "fix check"])
+    def test_an_unusable_answer_beside_a_blocking_finding_is_not_incomplete_under_fail_on_incomplete(
+        self, tmp_path: Path, actions: None, caplog: pytest.LogCaptureFixture, unusable: str,
+    ) -> None:
+        # The review read the whole diff and no pass stopped at a cap; one
+        # answer was unusable twice, which leaves nothing unread.  The run
+        # fails on it whatever fail-on-incomplete says, and findings win over
+        # it as the reason, as they do without fail-on-incomplete: it used
+        # to read the unusable answer as an incomplete review and record
+        # "incomplete" beside the posted bug (b2c-2).
+        bug = ReviewFinding(file="z.py", line=7, severity="bug", title="T", description="D", fix_plan="F")
+        for flags in ((), ("--fail-on-incomplete",)):
+            result = ReviewResult(summary="s", findings=[bug], whole_diff=True, unusable=[unusable])
+            caplog.clear()
+            run = _main(tmp_path, *flags, posted=[bug], result=result)  # type: ignore[arg-type]
+            assert (run.code, run.record["result"], run.record["failure_reason"]) == (
+                1, "failed-error", "findings",
+            ), flags
+            assert run.record["unusable_passes"] == [unusable]
+            assert "The review is incomplete and fail-on-incomplete is on" not in caplog.text
+            alone = _main(tmp_path, *flags, result=ReviewResult(summary="s", whole_diff=True, unusable=[unusable]))  # type: ignore[arg-type]
+            assert (alone.code, alone.record["result"], alone.record["failure_reason"]) == (
+                1, "failed-error", "unusable_answer",
+            ), flags
+        # A cap on the same review is incomplete, and wins over the findings.
+        capped = ReviewResult(
+            summary="s", findings=[bug], whole_diff=True, unusable=[unusable], incomplete=["verification"],
+        )
+        run = _main(tmp_path, "--fail-on-incomplete", posted=[bug], result=capped)  # type: ignore[arg-type]
+        assert (run.code, run.record["result"], run.record["failure_reason"]) == (1, "failed-error", "incomplete")
 
     @pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
     @pytest.mark.parametrize(("complete", "passes"), [

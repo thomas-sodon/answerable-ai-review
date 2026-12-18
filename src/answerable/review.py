@@ -2017,6 +2017,14 @@ class ReviewResult:
         """Whether the whole diff was reviewed and every pass finished."""
         return self.whole_diff and not self.incomplete and not self.unusable
 
+    @property
+    def covered(self) -> bool:
+        """Whether the whole diff was reviewed and no pass stopped at a cap:
+        :attr:`complete`, but an answer unusable twice, which leaves nothing
+        unread and fails the run anyway, does not count against it
+        (``fail-on-incomplete``)."""
+        return self.whole_diff and not self.incomplete
+
 
 @dataclass
 class ReviewThread:

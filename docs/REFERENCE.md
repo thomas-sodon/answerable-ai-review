@@ -1848,6 +1848,9 @@ error.
   `incomplete`, so a workflow that passes the review on `failure_reason`
   `findings`, leaving them to the replies check, still fails it: that
   check holds only the findings posted, never what the review did not read.
+  An answer [unusable twice](#claude-sessions) leaves nothing unread, so it
+  doesn't make the review incomplete: it fails the run anyway (`failed-error`),
+  and beside blocking findings `failure_reason` is still `findings`.
   A review whose fix check left a [dispute](#disputed-threads) unchecked
   while someone was past the [50-person budget](#who-can-answer)
   (`dispute check`) fails either way,

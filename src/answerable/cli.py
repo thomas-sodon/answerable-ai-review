@@ -1750,8 +1750,11 @@ def _exit_inputs(
 ) -> ExitInputs:
     """:class:`ExitInputs` for a review or dry run that finished, with the gate policy."""
     gate = GatePolicy.from_settings(settings)
+    # Incomplete is what the review did not read: the diff, or a pass after
+    # it stopped at a cap.  An answer unusable twice fails the run on its own
+    # (decide_exit), and is not incomplete beside findings.
     incomplete = (
-        getattr(result, "complete", False) is not True
+        getattr(result, "covered", getattr(result, "complete", False)) is not True
         or report.coverage_complete is False or bool(report.incomplete)
     )
     # A dispute the fix check left out past the permission budget still
