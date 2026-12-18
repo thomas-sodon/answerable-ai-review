@@ -211,7 +211,7 @@ inputs:
     required: false
     default: ""
   fail-on-incomplete:
-    description: "'true' fails the review when it did not read the whole diff or a pass after it stopped at a cap. Empty means the settings file decides, else false."
+    description: "'true' fails the review when it did not read the whole diff, a pass after it stopped at a cap, or the fix check left a dispute unchecked past the permission budget. Empty means the settings file decides, else false."
     required: false
     default: ""
   resolvers:

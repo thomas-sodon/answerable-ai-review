@@ -477,6 +477,12 @@ _INCOMPLETE_EFFECTS = {
     "dedupe": "findings were not checked against earlier feedback",
     "fix check": "no thread was resolved",
 }
+# The one pass the review marks incomplete for another reason, and what it kept.
+_DISPUTES_LEFT_OUT = "dispute check"
+_DISPUTES_LEFT_OUT_EFFECT = (
+    "the fix check's context budget left disputes unchecked while someone was past the "
+    "50-person permission budget, so they still answer their threads"
+)
 
 
 # The flags of v0.2.0.  argparse takes any prefix only one flag starts with,
@@ -1319,19 +1325,26 @@ def _note_coverage(
 
 
 def _note_incomplete(result: Any, log: logging.Logger, report: RunReport) -> None:
-    """Warn once about passes that stopped at a session cap."""
+    """Warn once about passes that stopped at a session cap, and about
+    disputes the fix check left unchecked past the permission budget."""
     raw = getattr(result, "incomplete", None)
     passes = [name for name in raw if isinstance(name, str)] if isinstance(raw, list) else []
     if not passes:
         return
     report.incomplete = passes
-    effects = "; ".join(
-        f"{name}: {_INCOMPLETE_EFFECTS.get(name, 'stopped early')}" for name in passes
-    )
-    message = (
-        "The review is incomplete: some passes stopped at a session cap "
-        f"(max-turns, max-cost-usd or session-timeout-minutes). {effects}."
-    )
+    capped = [name for name in passes if name != _DISPUTES_LEFT_OUT]
+    parts = []
+    if capped:
+        effects = "; ".join(
+            f"{name}: {_INCOMPLETE_EFFECTS.get(name, 'stopped early')}" for name in capped
+        )
+        parts.append(
+            "some passes stopped at a session cap "
+            f"(max-turns, max-cost-usd or session-timeout-minutes). {effects}."
+        )
+    if _DISPUTES_LEFT_OUT in passes:
+        parts.append(f"{_DISPUTES_LEFT_OUT}: {_DISPUTES_LEFT_OUT_EFFECT}.")
+    message = "The review is incomplete: " + " ".join(parts)
     log.warning("%s", message)
     report.annotate("warning", "incomplete", message)
 

@@ -355,7 +355,7 @@ answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also 
 | `--fail-on-new-findings`, `--no-fail-on-new-findings` | on | `--no-fail-on-new-findings` lets the review pass after it posts blocking findings |
 | `--observe`, `--no-observe` | off | Never fail on findings or an incomplete review; the result says `observe-would-fail`. Errors, and a fork's pull request at the same head commit as one from this repository, still fail |
 | `--on-error` | `fail` | `warn` lets a review pass when a credential, credit or quota error, or GitHub failing while the pull request is read, kept it from running |
-| `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff or whose later pass stopped at a cap |
+| `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff, whose later pass stopped at a cap, or whose fix check left a dispute unchecked past the permission budget |
 | `--resolvers` | `can-answer` | `can-answer`: a finding thread counts as [answered](#what-counts-as-answered) when someone who can answer resolves it. `has-reply`: it also needs a stated answer on it. Outdated threads are never exempt |
 | `--trusted-bots LOGINS` | none | Comma-separated [bots whose answers count](#who-can-answer), such as `my-app[bot]` |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
@@ -1003,7 +1003,10 @@ candidate.
   `unsure`, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
-  open.
+  open, and their disputes stand unchecked; once someone is past the
+  [50-person budget](#who-can-answer) this run, a dispute left out that way
+  also makes the review incomplete (`dispute check` in `incomplete_passes`),
+  as their disputes, checked too, may be what filled it.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
   matched by a finding in the same way (unless disputed), or has
@@ -1076,11 +1079,15 @@ who can't answer. An answer, reopen, link or resolve by someone whose
 permission couldn't be read keeps it from being posted, as in 0.3.0: they may
 be able to answer. The next run checks the thread again. *Dispute accepted*
 isn't posted after a change by either. Nor does
-anything by someone past the 50 keep a dispute from being checked: their
+anything by someone past the 50 silently keep a dispute from being checked: their
 replies, notes, resolves and links on the thread are passed over, and a dispute
 of theirs is checked, though never accepted, and so is the dispute before it,
 as the reply check may count either: if the code contradicts any of them, the
-thread gets *Dispute not accepted*. A disputed thread is checked even
+thread gets *Dispute not accepted*. Each further one is shown to the check as
+an entry of its own, after every thread's first; if the 60,000-character
+context budget leaves out any dispute while someone is past the 50, the review
+is incomplete (`dispute check`), which fails it with
+[`fail-on-incomplete: true`](#gate-policy). A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -1778,8 +1785,10 @@ error.
   commit* below).
 - `fail_on_incomplete` (`fail-on-incomplete`): `true` fails the review
   (result `failed-incomplete`) when it did not read the whole diff
-  ([What the review covered](#what-the-review-covered)) or a pass after it
-  stopped at a [session cap](#models-effort-and-caps). The default is
+  ([What the review covered](#what-the-review-covered)), a pass after it
+  stopped at a [session cap](#models-effort-and-caps), or the fix check left a
+  [dispute](#disputed-threads) unchecked while someone was past the
+  [50-person budget](#who-can-answer). The default is
   `false`: such a review only warns.
 - `resolvers` (`resolvers`): `can-answer` (the default) counts a resolved
   finding thread as answered when the reviewer, or someone who
@@ -2031,7 +2040,8 @@ found again reopens a thread of the reviewer's that they resolved. Where that
 would itself let a finding through, it goes the other way. Nothing of theirs
 keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
 accepted* from being posted, and a dispute of theirs is checked too, beside the
-one before it; but no dispute is accepted after anything of theirs, and their reply or note keeps a
+one before it (if the check's context budget leaves any dispute out then, the
+review is incomplete); but no dispute is accepted after anything of theirs, and their reply or note keeps a
 *Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
 a bug found again there is raised again.
 
@@ -2216,7 +2226,7 @@ review:
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
 | `fallback_sessions` | Sessions the configured model didn't serve, or `fallback_model` served in part |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
-| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check` |
+| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out while someone was [past the 50-person budget](#who-can-answer) |
 | `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |
@@ -2935,8 +2945,9 @@ where 0.3.0 passed them:
   resolve that would answer doesn't count, and the reason says so; a `reopened`
   still counts. The budget never relaxes the gate: in a review, nothing by
   someone past it keeps a dispute from being checked or its *Dispute not
-  accepted* from being posted (a thread they resolved is unresolved after it),
-  their dispute is checked but never accepted, and their reply or note keeps a
+  accepted* from being posted (a thread they resolved is unresolved after it;
+  a dispute the fix check's context budget leaves out makes the review
+  incomplete), their dispute is checked but never accepted, and their reply or note keeps a
   *Could not prove* from being escalated, so the bug found again is raised
   again.
 - **Threads someone else started hold nothing back.** An open thread by a

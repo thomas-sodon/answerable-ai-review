@@ -160,6 +160,11 @@ class CanAnswer:
             return None
         return self._unread.get(login.lower())
 
+    @property
+    def past_budget(self) -> bool:
+        """Whether anyone's permission is unread this run as they were past the budget."""
+        return "budget" in self._unread.values()
+
     def counts(self, by: object, *, raises: bool = False, budget: bool = False) -> bool:
         """Whether an item written *by* (an :class:`Authorship`) may relax the gate.
 

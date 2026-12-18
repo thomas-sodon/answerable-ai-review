@@ -648,8 +648,9 @@ SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "fail_on_incomplete", "bool", False, input="fail-on-incomplete",
         help=(
-            "Fail the review when it did not read the whole diff or a pass after it "
-            "stopped at a cap"
+            "Fail the review when it did not read the whole diff, a pass after it "
+            "stopped at a cap, or the fix check left a dispute unchecked past the "
+            "permission budget"
         ),
     ),
     SettingSpec(

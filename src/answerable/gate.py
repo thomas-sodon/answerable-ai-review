@@ -58,8 +58,9 @@ class ExitInputs:
     replies mode, which is never skipped.  ``carried_forward`` is set in
     review mode when the verdict of the last review was carried forward
     (:mod:`answerable.carry`) and no session ran.  ``incomplete`` says the review
-    did not read the whole diff or a pass stopped at a cap; it fails only
-    with ``fail_on_incomplete``.  With ``observe`` neither findings nor an
+    did not read the whole diff, a pass stopped at a cap, or the fix check
+    left a dispute out past the permission budget; it fails only with
+    ``fail_on_incomplete``.  With ``observe`` neither findings nor an
     incomplete review fail the run, but ``displaced`` still does; with
     ``fail_on_new_findings`` off, posted findings do not.
     """

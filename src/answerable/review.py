@@ -1944,8 +1944,10 @@ class ReviewResult:
     which fail the run once the findings are posted; ``incomplete`` names
     the passes after the review that stopped at a session cap
     (:mod:`answerable.caps`), whose findings or threads were kept as they
-    were; ``unreviewed`` names the files the size limits left out or cut
-    short.  ``suppressed`` holds the verified findings the noise settings
+    were, and ``dispute check`` when the fix check's context budget left a
+    dispute out while someone was past the permission budget
+    (:meth:`PRReviewer._check_fixed_candidates`); ``unreviewed`` names the
+    files the size limits left out or cut short.  ``suppressed`` holds the verified findings the noise settings
     keep from being posted (:class:`~answerable.noise.NoisePolicy`); they
     still keep the threads they match open.
     """
@@ -5153,7 +5155,10 @@ class PRReviewer:
         note, resolve or issue link ends nothing, and their dispute is judged
         as well as the one before it (:meth:`_disputes_in`,
         :meth:`_effectively_open`), so anyone with 50 accounts can neither
-        keep a dispute from being judged nor void its rejection.  Without
+        keep a dispute from being judged nor void its rejection; nor, with
+        theirs, silently crowd one out of the fix check's context budget, as
+        one left out then makes the review incomplete
+        (:meth:`_check_fixed_candidates`).  Without
         it, the acceptance's reading, anything of theirs stops the dispute
         from being accepted.
         """
@@ -5283,7 +5288,9 @@ class PRReviewer:
         a thread out.  Thread ``n`` in the text is ``shown[n]``.  Each entry
         is clipped to :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; entries past the budget are left out and
-        their threads stay open, their disputes standing.  Each heading is
+        their threads stay open, their disputes standing (which makes the
+        review incomplete once anyone is past the permission budget:
+        :meth:`_check_fixed_candidates`).  Each heading is
         Answerable's; the thread's place and text are in a fence below it.
         """
         key = key or secrets.token_hex(4)
@@ -5391,7 +5398,9 @@ class PRReviewer:
         ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
         dispute stand.  A thread with a dispute by someone past the run's
         budget after the one that answers it has each judged
-        (:meth:`_disputes_to_judge`), as an entry of its own.
+        (:meth:`_disputes_to_judge`), as an entry of its own; once anyone is
+        past that budget, a dispute the context budget leaves out makes the
+        review incomplete (``dispute check``).
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -5480,12 +5489,28 @@ class PRReviewer:
         their disputes in *disputes* only, and so is each entry after a
         thread's first (:meth:`_format_fix_candidates`).  A session cap
         resolves nothing and marks the result incomplete.
+
+        So does a dispute the context budget leaves out once anyone is past
+        the run's permission budget (``dispute check``): their disputes are
+        judged as well (X5), and may be what filled it, so the one left out
+        may be the one the reply check counts.  Within the budget one left
+        out stands unjudged, as in 0.3.0.
         """
         disputes = disputes or {}
         if fixable is None:
             fixable = {t.thread_id for t in candidates}
         key = secrets.token_hex(4)
         thread_text, shown = self._format_fix_candidates(candidates, disputes, key)
+        left_out = sum(len(disputes.get(t.thread_id, ())) for t in candidates) - sum(
+            1 for _, dispute in shown if dispute is not None
+        )
+        if left_out and self._answerers.past_budget:
+            logger.warning(
+                "Someone was past the permission budget, so the %d dispute(s) the "
+                "fix check's context budget left out make the review incomplete",
+                left_out,
+            )
+            result.incomplete.append("dispute check")
         # No title or description: the check needs neither (rule S4).
         prompt = fix_check_prompt(
             fence=self.fence, context=self.context, diff=truncated_diff, threads=thread_text,

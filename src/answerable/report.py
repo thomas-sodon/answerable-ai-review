@@ -183,7 +183,8 @@ class RunReport:
     unusable_passes: list[str] | None = None
     reviewed_sha: str | None = None
     skipped_reason: str | None = None
-    # Passes after the review that stopped at a session cap.
+    # Passes after the review that stopped at a session cap, and "dispute
+    # check" when the fix check left a dispute out past the permission budget.
     incomplete: list[str] = field(default_factory=list)
     finished: float | None = None
     # Labelled counts for the summary table, in insertion order.

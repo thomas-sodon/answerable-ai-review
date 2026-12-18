@@ -267,6 +267,23 @@ class TestCaps:
         assert "verification: findings were posted unverified" in out
         assert "fix check: no thread was resolved" in out
 
+    @pytest.mark.parametrize("passes", [["dispute check"], ["fix check", "dispute check"]])
+    def test_disputes_left_unchecked_past_the_budget_warn_and_fail_only_on_incomplete(
+        self, tmp_path: Path, passes: list[str], actions: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Not a session cap: the warning says what happened instead, and
+        # fail-on-incomplete fails it as it does a cap.
+        run = _main(tmp_path, result=FakeResult(incomplete=passes))
+        assert run.code == 0
+        assert run.record["incomplete_passes"] == passes
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::The review is incomplete") == 1
+        assert ("stopped at a session cap" in out) is ("fix check" in passes)
+        assert "dispute check: the fix check's context budget left disputes unchecked" in out
+        assert "past the 50-person permission budget" in out
+        failed = _main(tmp_path, "--fail-on-incomplete", result=FakeResult(incomplete=passes))
+        assert (failed.code, failed.record["result"]) == (1, "failed-incomplete")
+
     def test_nothing_incomplete_says_nothing(
         self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],
     ) -> None:

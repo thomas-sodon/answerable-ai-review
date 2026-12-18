@@ -1404,6 +1404,108 @@ def test_a_late_dispute_past_the_budget_leaves_a_rejection_standing(judged: str,
 
 
 # ------------------------------------------------------------------
+# X5: the fix check's context budget leaves no dispute out silently once
+# someone is past the permission budget (m2-reg2-correct-1)
+# ------------------------------------------------------------------
+
+
+# Long, but short enough to be judged (_DISPUTE_CHARS): about 8 fill the
+# fix check's 60,000-character context budget, each with its thread.
+RISK = "Disputed: we accept this risk for now. " + "Context. " * 600
+
+
+def _fifty_fixed() -> dict[str, Any]:
+    """T0: a finding thread on which 50 puppets said "fixed" and dev then
+    resolved it: the fix check reads every puppet (so anyone after them is
+    past the review run's budget), the reply check only dev."""
+    return {
+        "id": "T0", "isResolved": True, "isOutdated": False,
+        "resolvedBy": {"__typename": "User", "login": "dev"},
+        "comments": {"nodes": [
+            {"databaseId": 7, "path": "b.py", "line": 9, "body": "\U0001f41b **Other bug**\n\nx",
+             "author": _author("reviewer[bot]")},
+            *({"body": "Fixed in abc1234", "author": _author(f"p{i}")} for i in range(MAX_PERMISSION_LOOKUPS)),
+        ]},
+    }
+
+
+def _risk_thread(i: int, login: str, *, by: str = "reviewer[bot]") -> dict[str, Any]:
+    """An open finding thread with a long root, whose only reply is
+    *login*'s long dispute."""
+    return {
+        "id": f"D{i}", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+        "comments": {"nodes": [
+            {"databaseId": 200 + i, "path": "c.py", "line": i + 1, "body": f"\U0001f41b **Bug {i}**\n\n" + "y" * 1900,
+             "author": _author(by)},
+            {"body": RISK + str(i), "author": _author(login)},
+        ]},
+    }
+
+
+def _unsure_then_wrong(n: int) -> list[dict[str, Any]]:
+    """``unsure`` for the first *n* entries (disputes that accept a risk
+    settle nothing), ``dispute_wrong`` for any after them."""
+    return [{"id": i, "verdict": "unsure", "reason": ""} for i in range(n)] + [
+        dict(WRONG, id=i) for i in range(n, n + 12)
+    ]
+
+
+@pytest.mark.parametrize("k", [1, 9])
+def test_disputes_past_the_budget_never_silently_push_a_later_one_out(k: int) -> None:
+    # T1: k long disputes by puppets past the review run's budget, then
+    # lead's wrong one; lead is past it too, while the reply check reads lead
+    # and counts lead's dispute.  Each is judged (X5), oldest first, so with
+    # k = 9 the context budget left lead's out: nothing was rejected and the
+    # run said nothing.  A dispute that may count and is left out with
+    # someone past the budget makes the review incomplete.
+    node = _node(*((f"q{i}", RISK + str(i)) for i in range(k)), ("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    result, posted, prompt = _run(host, *_unsure_then_wrong(k), finding=BUG)
+    if k == 1:
+        assert _shown(SHORT, 1) in prompt
+        assert [e.dispute for e in result.rejected] == [SHORT]
+        assert [t.thread_id for t in posted.rejected] == ["T1"]
+        assert "code contradicts it" in (_why(host) or "")
+        assert result.incomplete == []
+    else:
+        assert SHORT not in prompt
+        assert result.incomplete == ["dispute check"]
+
+
+def test_threads_with_disputes_past_the_budget_never_silently_push_another_out() -> None:
+    # Nine finding-shaped threads by puppets, each with one long dispute by
+    # someone past the review run's budget, come before T1, on which lead
+    # (past it too, read by the reply check) disputed wrongly: their first
+    # entries filled the context budget and left T1 out silently.
+    node = _node(("lead", SHORT))
+    host = _host(node)
+    junk = [_risk_thread(i, f"q{i}", by=f"j{i}") for i in range(9)]
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), *junk, node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    result, _, prompt = _run(host, *_unsure_then_wrong(9), finding=BUG)
+    assert SHORT not in prompt
+    assert result.incomplete == ["dispute check"]
+
+
+@pytest.mark.parametrize("past", [False, True], ids=["read", "past-the-budget"])
+def test_a_busy_fix_check_leaves_disputes_out_silently_only_within_the_budget(past: bool) -> None:
+    # Twelve threads, each with lead's long dispute, overflow the context
+    # budget.  With everyone read, as in 0.3.0, the ones left out stand
+    # unjudged and the review is complete.  With lead past the budget the
+    # same cut makes it incomplete: the budget may be why they were left out.
+    threads = [_risk_thread(i, "lead") for i in range(12)]
+    host = _host(threads[0])
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), *threads] if past else threads
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    result, _, prompt = _run(host, *_unsure_then_wrong(12))
+    assert "### Thread 0\n" in prompt and "### Thread 11\n" not in prompt
+    assert result.rejected == []
+    assert result.incomplete == (["dispute check"] if past else [])
+
+
+# ------------------------------------------------------------------
 # What a dry run says it would do with a dispute (m2-reg1-trust-3)
 # ------------------------------------------------------------------
 
