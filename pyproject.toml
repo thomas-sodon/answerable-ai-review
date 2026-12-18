@@ -31,8 +31,6 @@ dev = [
     "pytest-timeout>=2.3.0",
     "ruff>=0.4.0",
     "mypy>=1.10.0",
-    # GitHub's Markdown renderer, for tests/test_render_safety.py.
-    "cmarkgfm>=2024.1",
 ]
 
 [project.scripts]
