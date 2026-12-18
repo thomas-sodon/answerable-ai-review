@@ -1945,7 +1945,8 @@ class ReviewResult:
     the passes after the review that stopped at a session cap
     (:mod:`answerable.caps`), whose findings or threads were kept as they
     were, and ``dispute check`` when the fix check's context budget left a
-    dispute out while someone was past the permission budget
+    dispute out, or it stopped at a cap with a dispute shown, while someone
+    was past the permission budget
     (:meth:`PRReviewer._check_fixed_candidates`), which fails the run
     whatever ``fail-on-incomplete`` says; ``unreviewed`` names the
     files the size limits left out or cut short.  ``suppressed`` holds the verified findings the noise settings
@@ -5403,9 +5404,10 @@ class PRReviewer:
         past that budget, the threads whose root is the reviewer's go first
         (a dispute past the budget brings in a thread anyone started, so such
         threads can't crowd the reviewer's out), and a dispute the context
-        budget leaves out makes the review incomplete (``dispute check``),
-        which fails the run (X5; :func:`~answerable.gate.decide_exit`).
-        Within the budget the threads keep their order, as in 0.3.0.
+        budget leaves out, or a session cap with any dispute shown, makes the
+        review incomplete (``dispute check``), which fails the run (X5;
+        :func:`~answerable.gate.decide_exit`).  Within the budget the threads
+        keep their order, as in 0.3.0.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -5497,14 +5499,17 @@ class PRReviewer:
         Those not in *fixable* (by default every candidate is) are there for
         their disputes in *disputes* only, and so is each entry after a
         thread's first (:meth:`_format_fix_candidates`).  A session cap
-        resolves nothing and marks the result incomplete.
+        resolves nothing and marks the result incomplete (``fix check``).
 
-        So does a dispute the context budget leaves out once anyone is past
-        the run's permission budget (``dispute check``): their disputes are
-        judged as well (X5), and may be what filled it, so the one left out
-        may be the one the reply check counts, so the run fails
-        (:func:`~answerable.gate.decide_exit`).  Within the budget one left
-        out stands unjudged, as in 0.3.0.
+        Once anyone is past the run's permission budget, a dispute the
+        context budget leaves out makes it incomplete too (``dispute
+        check``), and so does a session cap with any dispute shown: their
+        disputes are judged as well (X5), each as an entry of its own, and may
+        be what filled the context budget or made the session reach the cap,
+        so a dispute left unjudged may be the one the reply check counts, and
+        the run fails (:func:`~answerable.gate.decide_exit`).  Within the
+        budget a dispute left out stands unjudged, as in 0.3.0, and a cap
+        only warns, as for any pass after the review.
         """
         disputes = disputes or {}
         if fixable is None:
@@ -5539,6 +5544,15 @@ class PRReviewer:
                 exc, len({t.thread_id for t, _ in shown}),
             )
             result.incomplete.append("fix check")
+            if (
+                self._answerers.past_budget and any(d is not None for _, d in shown)
+                and "dispute check" not in result.incomplete
+            ):
+                logger.warning(
+                    "Someone was past the permission budget, so the disputes the fix "
+                    "check stopped before judging make the review incomplete",
+                )
+                result.incomplete.append("dispute check")
             return
         except Exception as exc:
             logger.warning(

@@ -16,6 +16,7 @@ from hosts import trusted
 
 from answerable import cli
 from answerable.answers import MAX_PERMISSION_LOOKUPS
+from answerable.caps import SessionCapError
 from answerable.gate import Result, decide_exit
 from answerable.github import GitHubError
 from answerable.identity import Actor
@@ -1556,6 +1557,50 @@ def test_a_busy_fix_check_leaves_disputes_out_silently_only_within_the_budget(pa
     assert result.rejected == []
     assert result.incomplete == (["dispute check"] if past else [])
     assert _gate(result) == ((1, Result.FAILED_INCOMPLETE) if past else (0, Result.PASSED))
+
+
+@pytest.mark.parametrize("past", [False, True], ids=["read", "past-the-budget"])
+def test_a_fix_check_stopped_at_a_cap_fails_the_review_only_past_the_budget(past: bool) -> None:
+    # T1: lead's wrong dispute, after two long ones by puppets when someone
+    # is past the review run's budget: they are judged too (X5), each as an
+    # entry of its own, so they can make the fix check long or costly.  A
+    # fix check stopped at a session cap judges none, and lead's dispute
+    # still answers T1 in the reply check.  Within the budget only the
+    # disputes that count are shown, and the review only warns, as for any
+    # pass stopped at a cap; past it the review fails (m2-reg3-trust-2).
+    puppets = (("q0", RISK + "0"), ("q1", RISK + "1")) if past else ()
+    node = _node(*puppets, ("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), node] if past else [node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": [BUG]}), SessionCapError("turns", "after 10 turn(s)"),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.past_budget is past
+    assert result.rejected == [] and result.fixed == []
+    assert result.incomplete == (["fix check", "dispute check"] if past else ["fix check"])
+    assert _gate(result) == ((1, Result.FAILED_INCOMPLETE) if past else (0, Result.PASSED))
+    assert _why(host) is None  # lead's dispute, unjudged, answers T1
+
+
+def test_a_fix_check_stopped_at_a_cap_with_no_dispute_shown_only_warns_past_the_budget() -> None:
+    # Past the budget (q0's answer is read after the 50), but no entry shown
+    # carries a dispute: nothing stands unjudged that the reply check
+    # counts, so the cap only warns.
+    node = _node(("q0", "Fixed in abc1234"))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), node]
+    host.get_permission.side_effect = lambda login: "write" if login == "dev" else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), SessionCapError("budget")]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.past_budget
+    assert result.incomplete == ["fix check"]
+    assert _gate(result) == (0, Result.PASSED)
 
 
 # ------------------------------------------------------------------

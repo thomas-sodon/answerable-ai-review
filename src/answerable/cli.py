@@ -481,8 +481,9 @@ _INCOMPLETE_EFFECTS = {
 # It fails the review whatever fail-on-incomplete says (_exit_inputs).
 _DISPUTES_LEFT_OUT = "dispute check"
 _DISPUTES_LEFT_OUT_EFFECT = (
-    "the fix check's context budget left disputes unchecked while someone was past the "
-    "50-person permission budget, so they still answer their threads"
+    "the fix check's context budget left disputes unchecked, or the fix check reached a "
+    "session cap before judging them, while someone was past the 50-person permission "
+    "budget, so they still answer their threads"
 )
 
 

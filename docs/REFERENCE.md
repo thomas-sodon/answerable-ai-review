@@ -166,11 +166,19 @@ counts:
 | The review, or a part of a split review | The run fails (exit `1`, `failure_reason` `cap`), with nothing posted |
 | Verification | Its findings are kept, unverified |
 | Dedupe | Its findings are kept |
-| Fix check | No thread is resolved |
+| Fix check | No thread is resolved, and no dispute is checked |
 
 In the last three the run goes on, warns once that the review is incomplete,
 and lists the passes in the run record's `incomplete_passes`. That fails the
 run only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)).
+
+A fix check stopped at a cap while someone is past the
+[50-person budget](#who-can-answer), with a [dispute](#disputed-threads) among
+the threads it was shown, also adds `dispute check`, as when its context
+budget leaves a dispute out, and that fails the review whatever
+`fail-on-incomplete` says ([Gate policy](#gate-policy)). The disputes of people past the budget are shown
+too, each as an entry of its own, and may be what made the session reach the
+cap, while the disputes it did not check still answer their threads.
 
 ## Providers and gateways
 
@@ -1005,11 +1013,13 @@ candidate.
   Threads past the 60,000-character context budget are not checked and stay
   open, and their disputes stand unchecked. Once someone is past the
   [50-person budget](#who-can-answer) this run, the threads the reviewer
-  started go first, and a dispute left out that way makes the review
-  incomplete (`dispute check` in `incomplete_passes`) and fails it
+  started go first, and a dispute left out that way, or a fix check stopped
+  at a [session cap](#models-effort-and-caps) with a dispute shown, makes the
+  review incomplete (`dispute check` in `incomplete_passes`) and fails it
   (`failed-incomplete`, even beside blocking findings posted), whatever
   `fail-on-incomplete` says: their disputes, checked too, may be what filled
-  it, and the one left out still answers its thread.
+  it or made the session reach the cap, and a dispute left unchecked still
+  answers its thread.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
   matched by a finding in the same way (unless disputed), or has
@@ -1090,8 +1100,10 @@ thread gets *Dispute not accepted*. Each further one is shown to the check as
 an entry of its own, after every thread's first, and the threads the reviewer
 started come before anyone else's, which a dispute of theirs can bring in. If
 the 60,000-character context budget leaves out any dispute while someone is
-past the 50, the review is incomplete (`dispute check`) and fails, even
-without [`fail-on-incomplete`](#gate-policy). A disputed thread is checked even
+past the 50, or the fix check stops at a
+[session cap](#models-effort-and-caps) with any dispute shown, the review is
+incomplete (`dispute check`) and fails, even without
+[`fail-on-incomplete`](#gate-policy). A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -2234,7 +2246,7 @@ review:
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
 | `fallback_sessions` | Sessions the configured model didn't serve, or `fallback_model` served in part |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
-| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out while someone was [past the 50-person budget](#who-can-answer), which fails the review |
+| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out, or the fix check stopped at a cap with a dispute shown, while someone was [past the 50-person budget](#who-can-answer), which fails the review |
 | `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |
