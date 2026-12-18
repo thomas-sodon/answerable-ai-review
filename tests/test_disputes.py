@@ -1669,3 +1669,27 @@ def test_a_dry_run_lists_a_thread_with_several_disputes_judged_once(capsys: pyte
     assert len(result.rejected) == 2
     out = _dry_run(reviewer, result, capsys)
     assert "Wrongly disputed (would reply): 1" in out, out
+
+
+@pytest.mark.parametrize("observe", [False, True], ids=["gated", "observe"])
+def test_a_dry_run_records_a_dispute_left_out_past_the_budget_beside_a_finding_as_incomplete(
+    observe: bool, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # As in a real run, a dispute the fix check left out past the budget wins
+    # over a blocking finding the dry run would post, and under observe the
+    # run record still names it: observe only keeps it from failing.
+    import argparse
+
+    from answerable.settings import Settings
+
+    finding = ReviewFinding(**dict(BUG, file="b.py", title="Leaked file handle"))
+    result = ReviewResult(findings=[finding], incomplete=["dispute check"], whole_diff=True)
+    reviewer = PRReviewer("o/r", code_host=_host(_node()), verify_findings=False, dedupe_findings=False)
+    report = RunReport(mode="dry-run")
+    cli._note_incomplete(result, logging.getLogger("test"), report)
+    with pytest.raises(SystemExit) as stop:
+        cli._finish_dry_run(argparse.Namespace(pr=1), reviewer, report, result, Settings().replace(observe=observe))
+    assert report.blocking == 1
+    expected = (0, Result.OBSERVE_WOULD_FAIL) if observe else (1, Result.FAILED_INCOMPLETE)
+    assert (stop.value.code, report.result, report.failure_reason) == (*expected, "incomplete")
+    capsys.readouterr()

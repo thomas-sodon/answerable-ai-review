@@ -82,6 +82,7 @@ import os
 import sys
 import tomllib
 from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
@@ -1577,11 +1578,12 @@ def _run(
             "pre-existing: non-blocking)",
             len(actioned) - len(blocking),
         )
-    decision = decide_exit(_exit_inputs(
+    inputs = _exit_inputs(
         "review", settings, report, result, unusable=bool(result.unusable),
         blocking_posted=len(blocking),
-    ))
-    _note_failure(report, decision, len(blocking))
+    )
+    decision = decide_exit(inputs)
+    _note_failure(report, inputs, decision)
     if blocking and decision.result is Result.FAILED_FINDINGS:
         log.error(
             "Failing review: %d comment(s) posted on PR #%d",
@@ -1635,21 +1637,24 @@ def _finish_carried_forward(
     _exit(report, decide_exit(ExitInputs(mode="review", carried_forward=True)), always=False)
 
 
-def _note_failure(report: RunReport, decision: ExitDecision, blocking: int) -> None:
+def _note_failure(report: RunReport, inputs: ExitInputs, decision: ExitDecision) -> None:
     """Name why a finished review fails, or would fail under observe.
 
-    Blocking findings win over an unusable answer, as they always have.  A
-    dispute the fix check left out past the permission budget wins over
-    them (:func:`~answerable.gate.decide_exit` gives ``failed-incomplete``):
-    a workflow that passes the review on ``findings`` must still fail it.
+    Under observe the reason is the one the same run fails on without it,
+    so it names what observe kept from failing.  Blocking findings win over
+    an unusable answer, as they always have.  A dispute the fix check left
+    out past the permission budget wins over them
+    (:func:`~answerable.gate.decide_exit` gives ``failed-incomplete``): a
+    workflow that passes the review on ``findings`` must still fail it.
     """
-    if blocking and decision.result in (
-        Result.FAILED_FINDINGS, Result.FAILED_ERROR, Result.OBSERVE_WOULD_FAIL,
-    ):
+    cause = decision.result
+    if cause is Result.OBSERVE_WOULD_FAIL:
+        cause = decide_exit(replace(inputs, observe=False)).result
+    if inputs.blocking_posted and cause in (Result.FAILED_FINDINGS, Result.FAILED_ERROR):
         report.failure_reason = "findings"
     elif report.failure_reason is not None:
         return
-    elif decision.result is Result.FAILED_INCOMPLETE or decision.result is Result.OBSERVE_WOULD_FAIL:
+    elif cause is Result.FAILED_INCOMPLETE:
         report.failure_reason = "incomplete"
 
 
@@ -2137,11 +2142,12 @@ def _finish_dry_run(
     report.posted_items = [ReportItem.of_finding(f) for f in actioned]
     _note_capped(capped, log, report)
     _note_hold_audit(audited, log, report, capped=capped)
-    decision = decide_exit(_exit_inputs(
+    inputs = _exit_inputs(
         "dry-run", settings, report, result, unusable=bool(result.unusable),
         blocking_posted=len(blocking),
-    ))
-    _note_failure(report, decision, len(blocking))
+    )
+    decision = decide_exit(inputs)
+    _note_failure(report, inputs, decision)
     _exit(report, decision, always=True)
 
 
@@ -2702,11 +2708,12 @@ def _finish_local(
     _note_coverage(result, log, report)
     _note_incomplete(result, log, report)
     _note_capped(capped, log, report)
-    decision = decide_exit(_exit_inputs(
+    inputs = _exit_inputs(
         "local", settings, report, result, unusable=bool(result.unusable),
         blocking_posted=len(blocking),
-    ))
-    _note_failure(report, decision, len(blocking))
+    )
+    decision = decide_exit(inputs)
+    _note_failure(report, inputs, decision)
     if args.json:
         print(safe_json(json.dumps(_local_json(diff, result, findings, blocking_ids, capped, decision), indent=2)))
     else:

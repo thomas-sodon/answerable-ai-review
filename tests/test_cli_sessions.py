@@ -337,7 +337,35 @@ class TestCaps:
         observed = _main(
             tmp_path, "--observe", posted=[bug], result=FakeResult(findings=[bug], incomplete=["dispute check"]),
         )
-        assert (observed.code, observed.record["result"]) == (0, "observe-would-fail")
+        assert (observed.code, observed.record["result"], observed.record["failure_reason"]) == (
+            0, "observe-would-fail", "incomplete",
+        )
+
+    @pytest.mark.parametrize(("flags", "incomplete", "reason"), [
+        pytest.param((), ["dispute check"], "incomplete", id="dispute-check"),
+        pytest.param(("--fail-on-incomplete",), ["dispute check"], "incomplete", id="dispute-check-fail-on-incomplete"),
+        pytest.param(("--no-fail-on-new-findings",), ["dispute check"], "incomplete", id="dispute-check-findings-off"),
+        pytest.param(
+            ("--no-fail-on-new-findings", "--fail-on-incomplete"), ["verification"], "incomplete",
+            id="incomplete-findings-off",
+        ),
+        pytest.param(("--fail-on-incomplete",), ["verification"], "findings", id="findings-then-incomplete"),
+        pytest.param((), [], "findings", id="findings"),
+    ])
+    def test_observe_records_the_reason_the_run_would_fail_on(
+        self, tmp_path: Path, actions: None, flags: tuple[str, ...], incomplete: list[str], reason: str,
+    ) -> None:
+        # Under observe failure_reason names what observe kept from failing:
+        # the reason the same run records without observe, never "findings"
+        # just because a blocking finding was posted beside the cause.
+        bug = ReviewFinding(file="z.py", line=7, severity="bug", title="T", description="D", fix_plan="F")
+        result = FakeResult(findings=[bug], incomplete=incomplete)
+        run = _main(tmp_path, *flags, posted=[bug], result=result)
+        assert (run.code, run.record["failure_reason"]) == (1, reason)
+        observed = _main(tmp_path, "--observe", *flags, posted=[bug], result=result)
+        assert (observed.code, observed.record["result"], observed.record["failure_reason"]) == (
+            0, "observe-would-fail", reason,
+        )
 
     def test_nothing_incomplete_says_nothing(
         self, tmp_path: Path, actions: None, capsys: pytest.CaptureFixture[str],

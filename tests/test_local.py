@@ -902,6 +902,20 @@ class TestCli:
         assert json.loads(out)["result"] == "failed-incomplete"
         assert record is not None and record["result"] == "failed-incomplete"
 
+    def test_observe_records_incomplete_beside_a_finding_that_would_not_fail(self, repo: Path) -> None:
+        # With fail-on-new-findings off only the incomplete review fails the
+        # run, so under observe that is the reason recorded, not "findings".
+        (repo / "big.py").write_text("a" * (MAX_UNTRACKED_BYTES + 1))
+        flags = ("--uncommitted", "--no-fail-on-new-findings", "--fail-on-incomplete")
+        code, _, _, record = _main(repo, *flags, findings=[_finding()])
+        assert record is not None and (code, record["result"], record["failure_reason"]) == (
+            1, "failed-incomplete", "incomplete",
+        )
+        code, _, _, record = _main(repo, *flags, "--observe", findings=[_finding()])
+        assert record is not None and (code, record["result"], record["failure_reason"]) == (
+            0, "observe-would-fail", "incomplete",
+        )
+
     def test_an_untracked_nested_repository_makes_the_review_incomplete(
         self, repo: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
