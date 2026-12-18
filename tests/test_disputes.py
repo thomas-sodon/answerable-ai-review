@@ -37,6 +37,7 @@ from answerable.review import (
     _states_dispute,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
 DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n x = 1\n+y = x / 1\n z = 2\n"
 FINDING = "\U0001f41b **Division by zero**\n\ny divides by zero"
@@ -892,6 +893,76 @@ def test_a_copied_rejection_does_not_stop_judging(copier: str) -> None:
     assert host.reply_to_review_comment.call_count == 1
 
 
+def _copied_over(node: dict[str, Any]) -> MagicMock:
+    """:func:`_host` for *node*, where the pull request's author (who can't
+    answer) copied one of the reviewer's notes."""
+    host = _host(node)
+    host.get_permission.side_effect = {"dev": "write", "pr-author": "none"}.__getitem__
+    return host
+
+
+@pytest.mark.parametrize("resolvers", ["can-answer", "has-reply"])
+def test_a_copied_note_does_not_keep_a_dispute_on_an_outsider_resolved_thread_from_being_judged(
+    resolvers: str,
+) -> None:
+    # x5-copy-resolve-hides-dispute: the PR's author resolved the thread a
+    # writer disputed wrongly and posted a copy of one of the reviewer's
+    # notes on it.  Their copy decided the fix check's reading of the
+    # resolved thread (it needed an answer again, so it was not effectively
+    # open), so the dispute was never judged; once they deleted the copy
+    # after the run, the writer's dispute answered the thread and both
+    # checks passed.  Their copy is passed over there, as on the open thread
+    # (above): the dispute is judged, its rejection posted and the resolve
+    # undone, and the reply check fails with the copy gone.
+    settings = Settings({"resolvers": resolvers})
+    node = _node(("dev", DISPUTE), ("pr-author", REJECTED))
+    _resolve(node, "pr-author")
+    host = _copied_over(node)
+    _, posted, prompt = _run(host, WRONG, settings=settings)
+    assert _shown(DISPUTE) in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert node["isResolved"] is False
+    del node["comments"]["nodes"][2]  # the copy
+    assert "code contradicts it" in (_why(host, settings=settings) or "")
+
+
+def test_a_copied_note_and_a_resolve_while_the_review_runs_do_not_void_a_rejection() -> None:
+    # The same with the copy on the open thread, so the fix check judges the
+    # dispute, and the resolve after the check: the posting-time check read
+    # the copy on the resolved thread and voided the rejection.
+    node = _node(("dev", DISPUTE), ("pr-author", REJECTED))
+    host = _copied_over(node)
+    _, posted, prompt = _run(host, WRONG, between=lambda: _resolve(node, "pr-author"))
+    assert _shown(DISPUTE) in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert node["isResolved"] is False
+    del node["comments"]["nodes"][2]  # the copy
+    assert "code contradicts it" in (_why(host) or "")
+
+
+@pytest.mark.parametrize("resolved", [False, True], ids=["open", "outsider-resolved"])
+def test_a_copied_note_by_someone_whose_lookup_failed_stops_judging(resolved: bool) -> None:
+    # 0.3.0's value for a failed lookup (X5): the copy may be a writer's,
+    # after which the thread needs an answer again, so the dispute before it
+    # is not judged, on the open thread as on one someone who can't answer
+    # resolved (0.3.0 judged no resolved thread).
+    node = _node(("dev", DISPUTE), ("dev2", REJECTED))
+    if resolved:
+        _resolve(node, "pr-author")
+    host = _host(node)
+
+    def permission(login: str) -> str:
+        if login == "dev2":
+            raise GitHubError("HTTP 502")
+        return {"dev": "write"}.get(login, "none")
+
+    host.get_permission.side_effect = permission
+    result, posted, prompt = _run(host, WRONG)
+    assert "[key]\n" not in prompt
+    assert (result.rejected, posted.rejected, _notes(host)) == ([], [], [])
+    assert node["isResolved"] is resolved
+
+
 # ------------------------------------------------------------------
 # Part (a'): an accepted dispute holds a bug only with every clause
 # ------------------------------------------------------------------
@@ -1012,11 +1083,12 @@ def test_a_deleted_acceptance_lets_a_bug_found_again_reopen_the_thread() -> None
 
 def _run_spent(
     host: MagicMock, *verdicts: dict[str, Any], read: tuple[str, ...], finding: dict[str, Any] | None = None,
+    **kwargs: Any,
 ) -> tuple[PostReviewResult, str]:
     """:func:`_run`, with *read*'s permissions read first and then other
     people's up to the run's budget, so that anyone else is past it."""
     host.get_permission.side_effect = lambda login: {"dev": "write"}.get(login, "read")
-    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False, **kwargs)
     for login in read:
         reviewer._answerers(login, strict=False)
     for n in range(MAX_PERMISSION_LOOKUPS - len(read)):
@@ -1268,6 +1340,30 @@ def test_past_the_budget_a_resolved_thread_still_has_its_dispute_judged(
     assert [t.thread_id for t in posted.rejected] == ["T1"]
     assert node["isResolved"] is False
     assert "code contradicts it" in (_why(host) or "")
+
+
+@pytest.mark.parametrize("resolvers", ["can-answer", "has-reply"])
+@pytest.mark.parametrize("read", [("dev",), ("dev", "lead")], ids=["past-the-budget", "read"])
+def test_a_resolve_and_a_copied_note_past_the_budget_do_not_keep_a_dispute_from_being_judged(
+    resolvers: str, read: tuple[str, ...],
+) -> None:
+    # x5-copy-resolve-hides-dispute: c9bcd8c had the resolve of someone past
+    # the budget end nothing for the fix check, but under has-reply their
+    # copy of a note after the writer's dispute still made the thread need an
+    # answer again, so it was not effectively open and the dispute was not
+    # judged; deleting the copy after the run then passed the reply check.
+    # Past the budget (or read, as someone who can't answer) their copy is
+    # passed over, as on the open thread, and the dispute judged.
+    settings = Settings({"resolvers": resolvers})
+    node = _node(("dev", DISPUTE), ("lead", REJECTED))
+    _resolve(node, "lead")
+    host = _host(node)
+    posted, prompt = _run_spent(host, WRONG, read=read, settings=settings)
+    assert "#### Dispute of thread 0 [" in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert node["isResolved"] is False
+    del node["comments"]["nodes"][2]  # the copy
+    assert "code contradicts it" in (_why(host, settings=settings) or "")
 
 
 def test_past_the_budget_a_note_brings_a_thread_into_judging_but_not_into_an_acceptance() -> None:

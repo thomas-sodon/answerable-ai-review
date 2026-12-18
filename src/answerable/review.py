@@ -3189,7 +3189,11 @@ class PRReviewer:
         check choosing what to judge and the posting-time check of a
         rejection (:meth:`_dispute_to_judge`), the other way round: such a
         resolver does not count, and their answer does and their "reopened"
-        does not, so the dispute is judged and its rejection posted.
+        does not, so the dispute is judged and its rejection posted.  Nor
+        does a copy of one of the reviewer's notes there by them or by anyone
+        else who can't answer, as on the open thread (:meth:`_disputes_in`):
+        resolving the thread and copying a note onto it keeps no dispute from
+        being judged and voids no rejection.
         """
         if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True, budget=not stands):
             return False
@@ -7647,8 +7651,8 @@ class PRReviewer:
         it right after its own "resolved automatically" or "dispute accepted"
         note (:meth:`_resolved_on_own_note`).  Otherwise the newest reply
         that decides: one that starts like one of the reviewer's notes
-        (:data:`_COPY_RESET_MARKERS`), whoever posted it, after which the
-        thread needs an answer again; an answer (:func:`_read_reply`) that
+        (:data:`_COPY_RESET_MARKERS`), whoever posted it (but see *budget*),
+        after which the thread needs an answer again; an answer (:func:`_read_reply`) that
         counts (:meth:`_reply_answers`); or a "reopened" by someone who can
         answer or whose permission is unread (:meth:`_takes`).  Anything else
         is skipped, so a "thanks" doesn't undo an answer, nor does a reply by
@@ -7662,7 +7666,13 @@ class PRReviewer:
         Someone past the run's budget cannot answer: their resolve and answer
         do not count, and their "reopened" does.  With *budget* the other way
         round; only :meth:`_effectively_open` sets it, for the fix check
-        choosing what to judge, where an answered thread is judged (X5).
+        choosing what to judge and the posting-time check of a rejection,
+        where an answered thread is judged (X5).  There a copy of a note by
+        someone who can't answer, or is past the budget, is passed over, as
+        :meth:`_disputes_in` passes it over on the open thread, so it keeps
+        no dispute from being judged nor voids a rejection; one by someone
+        whose lookup failed raises, so the thread is not judged (0.3.0's
+        value).
         """
         if not self._is_audited(thread):
             return None
@@ -7681,6 +7691,10 @@ class PRReviewer:
             who = f"@{login or 'ghost'}"  # GitHub's name for a deleted account
             if body.startswith(_COPY_RESET_MARKERS):
                 if not (ctx.is_reviewer_item(by) or _is_bot_item(by, login)):
+                    # Judging only tightens: a copy by someone who can't answer
+                    # (or past the budget) decides nothing there (X5).
+                    if budget and not self._takes(by, login, raises=True, budget=False):
+                        continue
                     return why or vague or f"{who} posted a copy of the reviewer's note; answer again."
                 if body.startswith(_DISPUTE_REJECTED_MARKER):
                     return why or vague or self.gate.rejected_reason()

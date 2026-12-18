@@ -317,6 +317,18 @@ class TestThreadFacts:
         reviewer = PRReviewer("o/r", code_host=trusted())
         assert reviewer._thread_facts(_thread(resolved=False, replies=[dispute]), CTX, disputes=False).disputed is False
 
+    def test_a_dispute_under_a_copied_note_on_an_outsider_resolved_thread(self) -> None:
+        # x5-copy-resolve-hides-dispute: the PR's author, who can't answer,
+        # resolved the thread and copied one of the reviewer's notes after a
+        # writer's dispute.  The fix check judges that dispute, so a verdict
+        # is not carried past it.
+        host = trusted()
+        host.get_permission.side_effect = lambda login: "write" if login == MAINTAINER.login else "read"
+        dispute = ("Disputed: the caller never passes zero here.", MAINTAINER)
+        copy = (_DISPUTE_REJECTED_MARKER + ", so this thread needs another answer.", PR_AUTHOR)
+        thread = _thread(replies=[dispute, copy], resolver=PR_AUTHOR, resolved_by=PR_AUTHOR.login)
+        assert PRReviewer("o/r", code_host=host)._thread_facts(thread, CTX).disputed is True
+
 
 # -- The reviewer ------------------------------------------------------------------
 

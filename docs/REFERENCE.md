@@ -1052,7 +1052,10 @@ When a thread's standing [answer](#what-counts-as-answered) is a dispute
 defect`) and the thread is open, the same session checks the reason against the code.
 A thread resolved after the dispute by someone who can't
 [answer](#who-can-answer) counts as open here, as that resolve counts for
-nothing. When the check settles the reason, the reviewer unresolves the
+nothing. Nor does a copy of one of the reviewer's notes by someone who can't
+answer, on an open thread or a resolved one, keep the dispute from being
+checked or its *Dispute not accepted* from being posted, though the reply check
+still reads the copy as making the thread need an answer again. When the check settles the reason, the reviewer unresolves the
 thread and treats it as the open thread it was: a reason that holds up gets
 the reviewer's own resolve (unless the reviewer's identity can't be read; see
 below), and one the code contradicts leaves the thread open.
@@ -3017,7 +3020,8 @@ where 0.3.0 passed them:
   <reason>` and so on, or *Could not prove this defect*) and someone who can't
   answer, such as the author of a pull request from a fork, then resolves the
   thread, the [dispute check](#disputed-threads) checks the reason as on the
-  open thread (0.3.0 skipped resolved threads). A reason the code contradicts
+  open thread (0.3.0 skipped resolved threads), even when they also posted a
+  copy of one of the reviewer's notes there. A reason the code contradicts
   gets *Dispute not accepted* and the thread is unresolved, so the reply check
   fails until it is [answered](#what-counts-as-answered) again. A reason that
   holds up gets *Dispute accepted* and the reviewer's own resolve; when the
