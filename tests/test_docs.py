@@ -498,6 +498,31 @@ class TestOutsiderResolvedDisputeDocs:
         assert "escalated to an `ai-review` issue" in item, item
         assert "Dispute not accepted" not in item, item
 
+    def test_the_upgrade_notes_say_an_unknown_reviewer_leaves_a_right_one_open(self) -> None:
+        # With the reviewer's identity unread, a reason that holds up gets no
+        # resolve: the thread is unresolved and left open with the reply, so
+        # the reply check fails where it passed before the run.
+        from test_disputes import RIGHT, _host, _node, _unknown, _why
+        from test_disputes import _run as _review
+
+        node = _node(("dev", "Disputed: x is checked two lines above."))
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "pr-author"})
+        host = _unknown(_host(node))
+        host.get_permission.side_effect = {"dev": "write", "pr-author": "read"}.__getitem__
+        assert _why(host) is None
+        result, posted, _ = _review(host, RIGHT)
+        assert ([e.thread.thread_id for e in result.fixed], posted.resolved) == (["T1"], [])
+        assert not node["isResolved"]
+        assert _why(host) is not None
+        item, where = _upgrade_item("- **A dispute on a thread someone who can't answer resolved is checked.**")
+        assert where == "red", item
+        assert (
+            "when the reviewer can't tell which account it posts as, the thread is unresolved and left open "
+            "with that reply"
+        ) in item, item
+        section = " ".join(_section(DOCS["docs/REFERENCE.md"], "### Disputed threads").split())
+        assert "the reviewer's own resolve (unless the reviewer's identity can't be read; see below)" in section
+
     def test_the_fix_check_candidates_name_the_resolved_dispute(self) -> None:
         section = " ".join(_section(DOCS["docs/REFERENCE.md"], "## Resolve fixed threads").split())
         assert (

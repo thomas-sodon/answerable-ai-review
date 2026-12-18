@@ -1034,8 +1034,8 @@ A thread resolved after the dispute by someone who can't
 [answer](#who-can-answer) counts as open here, as that resolve counts for
 nothing. When the check settles the reason, the reviewer unresolves the
 thread and treats it as the open thread it was: a reason that holds up gets
-the reviewer's own resolve, and one the code contradicts leaves the thread
-open.
+the reviewer's own resolve (unless the reviewer's identity can't be read; see
+below), and one the code contradicts leaves the thread open.
 
 | The reason | What happens |
 |---|---|
@@ -2947,7 +2947,10 @@ where 0.3.0 passed them:
   open thread (0.3.0 skipped resolved threads). A reason the code contradicts
   gets *Dispute not accepted* and the thread is unresolved, so the reply check
   fails until it is [answered](#what-counts-as-answered) again. A reason that
-  holds up gets *Dispute accepted* and the reviewer's own resolve.
+  holds up gets *Dispute accepted* and the reviewer's own resolve; when the
+  reviewer can't tell which account it posts as, the thread is unresolved and
+  left open with that reply, so the reply check fails until someone who can
+  answer answers it.
 - **The reviewer knows itself by its token**, not by the login on a finding.
   A resolve by the bot that posted a finding counts only when that bot is the
   token's account or is in `trusted-bots`, so run the review and replies jobs
