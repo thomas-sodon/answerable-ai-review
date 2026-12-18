@@ -1814,6 +1814,47 @@ def test_escalated_issue_matches_on_the_next_run() -> None:
     assert reviewer._filter_tracked_findings([finding], 3) == []
 
 
+# Direction controls (the Arabic letter mark among them), zero-width
+# characters, a tag, a word joiner, a byte order mark and a lone surrogate.
+@pytest.mark.parametrize("hidden", [
+    "\u061c", "\u200b", "\u200f", "\u202e", "\u2066", "\U000e0041", "\u2060", "\ufeff", "\ud800",
+])
+def test_escalated_issue_shows_hidden_characters_in_its_file_as_replacements(hidden: str) -> None:
+    """The issue is opened, its File line safe to post, and the next run finds it."""
+    host = MagicMock()
+    host.create_issue.return_value = 9
+    reviewer = _reviewer(host)
+    finding = _make_finding(file=f"src/a{hidden}b.py", title="`x` may be None (when unset)")
+
+    assert reviewer._create_issue_for_disputed_finding(3, finding) == 9
+    (title, body), kwargs = host.create_issue.call_args
+    assert "- **File:** `src/a\ufffdb.py`\n" in body
+    host.list_open_issues.side_effect = lambda *, labels=(): [
+        issue_record(9, title, body, by=written(REVIEWER), labels=tuple(kwargs["labels"])),
+    ]
+    assert reviewer._filter_tracked_findings([finding], 3) == []
+
+
+def test_escalated_issue_with_the_file_name_as_written_still_matches() -> None:
+    """An issue opened before hidden characters were replaced names the file as it is."""
+    host = MagicMock()
+    reviewer = _reviewer(host)
+    finding = _make_finding(file="src/a\u2060b.py", title="`x` may be None (when unset)")
+    body = (
+        "## Review Finding (PR #3)\n\n- **File:** `src/a\u2060b.py`\n- **Line:** 10\n"
+        "- **Severity:** suggestion\n\n**Description:** desc\n\n**Fix plan:** fix\n\n"
+        "*Escalated by Answerable: a reply on the review thread disputed this finding, "
+        "and a later review raised it again.*"
+    )
+    host.list_open_issues.side_effect = lambda *, labels=(): [
+        issue_record(
+            9, "AI Review: `x` may be None (when unset)", body,
+            by=written(REVIEWER), labels=("ai-review", "suggestion"),
+        ),
+    ]
+    assert reviewer._filter_tracked_findings([finding], 3) == []
+
+
 # ------------------------------------------------------------------
 # _filter_tracked_findings
 # ------------------------------------------------------------------
