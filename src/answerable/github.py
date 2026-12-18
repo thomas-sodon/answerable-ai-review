@@ -654,14 +654,19 @@ class GitHubClient:
         )
 
     def get_open_prs_for_commit(self, sha: str) -> list[int]:
-        """The numbers of the open pull requests whose head commit is *sha*.
+        """The numbers of open pull requests into this repository whose head
+        commit is *sha*, from ``commits/{sha}/pulls``.
 
-        From ``commits/{sha}/pulls``, which also lists pull requests that only
-        contain the commit; those are left out.  For a commit already on the
-        default branch GitHub lists only the merged pull request that brought
-        it there, so no open one: :meth:`get_open_prs_at_head` does not
-        depend on that.  A first page that is full (more may follow), and any
-        failed or malformed read, raise :class:`GitHubError`.
+        Never all of them: GitHub lists there only the pull requests whose
+        head branch is in this repository, never one from a fork, and for a
+        commit already on the default branch only the merged pull request
+        that brought it there; :meth:`get_open_prs_at_head` depends on
+        neither.  The list also names pull requests that only contain the
+        commit, and ones from a branch here into another repository, whose
+        numbers are that repository's; both are left out.  A first page
+        that is full (more may follow), and any failed or malformed read,
+        an entry whose base repository is not named included, raise
+        :class:`GitHubError`.
         """
         repo = self._require_repo()
         if not _COMMIT_SHA_RE.fullmatch(sha or ""):
@@ -680,12 +685,16 @@ class GitHubClient:
             number = item.get("number")
             head = item.get("head")
             state = item.get("state")
+            base = item.get("base")
+            base_repo = base.get("repo") if isinstance(base, dict) else None
+            into = base_repo.get("full_name") if isinstance(base_repo, dict) else None
             if (
                 not isinstance(number, int) or isinstance(number, bool) or number <= 0
                 or not isinstance(head, dict) or not isinstance(state, str)
+                or not isinstance(into, str)
             ):
                 raise GitHubError("Could not list the pull requests of a commit: bad entry")
-            if state == "open" and head.get("sha") == sha:
+            if state == "open" and head.get("sha") == sha and into.casefold() == repo.casefold():
                 numbers.append(number)
         return numbers
 

@@ -15,7 +15,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1211,21 +1211,26 @@ class TestSameHeadGuard:
         assert _audit(host).withheld == [2]
         host.get_open_prs_at_head.assert_called_once_with(HEAD_SHA)
 
-    def test_a_list_that_names_the_pr_itself_is_complete(self) -> None:
-        host = _same_head_host({2: [_thread(_root())]}, [1, 2])
+    def test_a_list_that_names_the_pr_itself_is_not_taken_as_complete(self) -> None:
+        # commits/{sha}/pulls on the base repository lists only the pull
+        # requests whose head branch is in it, never a fork's, so naming this
+        # pull request does not make it complete. PR #2, from a fork, has a
+        # blocking unanswered finding at the same head.
+        host = _same_head_host({2: [_thread(_root())]}, [1])
+        host.get_open_prs_at_head.return_value = [1, 2]
         assert _audit(host).withheld == [2]
-        host.get_open_prs_at_head.assert_not_called()
+        host.get_open_prs_at_head.assert_called_once_with(HEAD_SHA)
 
     def test_an_event_head_on_the_default_branch_reads_every_open_pr(self) -> None:
         event_head, moved = "a" * 40, "b" * 40
         host = _same_head_host({1: [_thread(_root())]}, [])
         host.get_pr_meta.return_value = pr_meta(head_sha=moved)
         host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [], moved: [2]}[sha]
-        host.get_open_prs_at_head.side_effect = lambda sha: {event_head: [1]}[sha]
+        host.get_open_prs_at_head.side_effect = lambda sha: {event_head: [1], moved: [2]}[sha]
         reviewer = _reviewer(host)
         reviewer.event_head = event_head
         assert reviewer.find_unreplied_comments(2).withheld == [1]
-        host.get_open_prs_at_head.assert_called_once_with(event_head)
+        assert sorted(c.args[0] for c in host.get_open_prs_at_head.call_args_list) == [event_head, moved]
 
     @pytest.mark.parametrize("value", [MagicMock(), None, [2, "3"], [True], [0]])
     def test_an_odd_complete_list_fails_closed(self, value: object) -> None:
@@ -1244,6 +1249,17 @@ class TestSameHeadGuard:
 def _origins(fork: dict[int, object]) -> Any:
     """``get_pr_meta`` for pull requests whose ``is_cross_repository`` is *fork*'s value (else False)."""
     return lambda pr: pr_meta(is_cross_repository=fork.get(pr, False))
+
+
+def _fork_unlisted_host(by_pr: dict[int, list[dict[str, Any]]] | None = None) -> MagicMock:
+    """#1 from this repository and #2 from a fork, both at HEAD_SHA, listed as
+    GitHub lists them: ``commits/{sha}/pulls`` on the base repository names
+    only the pull requests whose head branch is in it, never a fork's, while
+    the repository's list of open pull requests names both."""
+    host = _same_head_host(by_pr or {}, [1, 2])
+    host.get_open_prs_for_commit.return_value = [1]
+    host.get_pr_meta.side_effect = _origins({2: True})
+    return host
 
 
 class TestForkAtTheHeadOfAPrFromThisRepository:
@@ -1300,6 +1316,37 @@ class TestForkAtTheHeadOfAPrFromThisRepository:
         own = own_run.find_unreplied_comments(1)
         assert (own.inline, own.overflow, own.withheld) == ([], [], [])
         assert (own.displaced, own.forks) == ([], [2])
+
+    def test_a_fork_the_commits_list_leaves_out_fails_a_pr_from_this_repository(self) -> None:
+        # The run for #1 (on a reply or an approval) must still see #2, whose
+        # skipped review is the commit's review check.
+        host = _fork_unlisted_host()
+        own = _reviewer(host)
+        own.event_head = HEAD_SHA
+        audit = own.find_unreplied_comments(1)
+        assert (audit.inline, audit.overflow, audit.withheld) == ([], [], [])
+        assert (audit.displaced, audit.forks) == ([], [2])
+        host.get_open_prs_at_head.assert_called_once_with(HEAD_SHA)
+
+    def test_a_fork_the_commits_list_leaves_out_is_displaced_from_its_own_run(self) -> None:
+        host = _fork_unlisted_host()
+        host.get_open_prs_for_commit.return_value = []
+        assert _reviewer(host).find_unreplied_comments(2).displaced == [1]
+
+    def test_a_fork_the_commits_list_leaves_out_is_withheld_for_its_findings(self) -> None:
+        host = _fork_unlisted_host({2: [_thread(_root())]})
+        audit = _audit(host)
+        assert (audit.withheld, audit.forks) == ([2], [2])
+
+    def test_a_fork_the_commits_list_leaves_out_at_the_commit_the_event_names(self) -> None:
+        event_head, moved = "a" * 40, "b" * 40
+        host = _same_head_host({}, [])
+        host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [1], moved: []}[sha]
+        host.get_open_prs_at_head.side_effect = lambda sha: {event_head: [1, 2], moved: []}[sha]
+        host.get_pr_meta.side_effect = lambda pr: pr_meta(head_sha=moved, is_cross_repository=pr == 2)
+        reviewer = _reviewer(host)
+        reviewer.event_head = event_head
+        assert reviewer.find_unreplied_comments(1).forks == [2]
 
     def test_a_fork_at_the_commit_the_event_names(self) -> None:
         event_head, moved = "a" * 40, "b" * 40
@@ -1378,6 +1425,7 @@ class TestForkAtTheHeadOfAPrFromThisRepository:
 
 class TestOpenPrsForCommit:
     SHA = "0123456789abcdef0123456789abcdef01234567"
+    BASE: ClassVar[dict[str, Any]] = {"repo": {"full_name": "o/r"}}
 
     def _client(self, payload: object) -> tuple[GitHubClient, MagicMock]:
         client = GitHubClient(repo="o/r")
@@ -1390,20 +1438,35 @@ class TestOpenPrsForCommit:
     def test_the_open_prs_whose_head_it_is(self) -> None:
         other = "f" * 40
         client, run = self._client([
-            {"number": 1, "state": "open", "head": {"sha": self.SHA}},
-            {"number": 2, "state": "closed", "head": {"sha": self.SHA}},
-            {"number": 3, "state": "open", "head": {"sha": other}},
-            {"number": 4, "state": "open", "head": {"sha": self.SHA}},
+            {"number": 1, "state": "open", "head": {"sha": self.SHA}, "base": self.BASE},
+            {"number": 2, "state": "closed", "head": {"sha": self.SHA}, "base": self.BASE},
+            {"number": 3, "state": "open", "head": {"sha": other}, "base": self.BASE},
+            {"number": 4, "state": "open", "head": {"sha": self.SHA}, "base": self.BASE},
         ])
         assert client.get_open_prs_for_commit(self.SHA) == [1, 4]
         assert run.call_args.args[0] == ["gh", "api", f"repos/o/r/commits/{self.SHA}/pulls?per_page=100"]
 
+    def test_a_pr_into_another_repository_is_left_out(self) -> None:
+        # The list also names pull requests whose head branch is here and
+        # whose base is another repository (an upstream, say): their numbers
+        # are that repository's, not this one's.
+        client, _ = self._client([
+            {"number": 1, "state": "open", "head": {"sha": self.SHA}, "base": {"repo": {"full_name": "O/R"}}},
+            {"number": 7, "state": "open", "head": {"sha": self.SHA}, "base": {"repo": {"full_name": "up/r"}}},
+            {"number": 8, "state": "open", "head": {"sha": self.SHA}, "base": {"repo": {"full_name": "o/r2"}}},
+        ])
+        assert client.get_open_prs_for_commit(self.SHA) == [1]
+
     @pytest.mark.parametrize("payload", [
         {"number": 1},
-        [{"number": "1", "state": "open", "head": {"sha": SHA}}],
-        [{"number": True, "state": "open", "head": {"sha": SHA}}],
-        [{"number": 1, "state": "open", "head": None}],
-        [{"number": 1, "state": None, "head": {"sha": SHA}}],
+        [{"number": "1", "state": "open", "head": {"sha": SHA}, "base": BASE}],
+        [{"number": True, "state": "open", "head": {"sha": SHA}, "base": BASE}],
+        [{"number": 1, "state": "open", "head": None, "base": BASE}],
+        [{"number": 1, "state": None, "head": {"sha": SHA}, "base": BASE}],
+        [{"number": 1, "state": "open", "head": {"sha": SHA}}],
+        [{"number": 1, "state": "open", "head": {"sha": SHA}, "base": None}],
+        [{"number": 1, "state": "open", "head": {"sha": SHA}, "base": {"repo": None}}],
+        [{"number": 1, "state": "open", "head": {"sha": SHA}, "base": {"repo": {"full_name": 7}}}],
         ["1"],
         [{"number": n, "state": "closed", "head": {}} for n in range(1, 101)],
     ])

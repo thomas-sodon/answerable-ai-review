@@ -753,6 +753,21 @@ class TestForkRecipe:
         assert "re-run your pull request's replies job, or push a commit to it" in recipe
         assert "re-run the replies job of the pull request from this repository, or push a commit to it" in policy
 
+    def test_the_reference_says_every_open_pr_is_read_as_the_commits_list_leaves_forks_out(self) -> None:
+        # On the base repository commits/{sha}/pulls never lists a pull
+        # request from a fork (tests/test_gate_policy.py).
+        reference = " ".join(DOCS["docs/REFERENCE.md"].split())
+        policy = reference[reference.index("**Same head commit.**"):]
+        policy = policy[:policy.index("This is always on.")]
+        assert "It reads the repository's whole list of open pull requests, up to 5,000, on every run" in policy
+        assert "`commits/{sha}/pulls` too, which is never complete" in policy
+        assert "never one from a fork" in policy
+        assert "except one into another repository that `commits/{sha}/pulls` names" in policy
+        assert "a repository with more than 5,000 open pull requests fails every replies check" in policy
+        for name, text in DOCS.items():
+            flat = " ".join(text.split())
+            assert "complete only when it names the pull request itself" not in flat, name
+
     def test_observe_does_not_relax_a_fork_beside_a_pr_from_this_repository(self) -> None:
         reference = " ".join(DOCS["docs/REFERENCE.md"].split())
         bullet = reference[reference.index("- `observe` (`observe`):"):reference.index("- `on_error` (`on-error`):")]

@@ -6295,15 +6295,15 @@ class PRReviewer:
         is no longer the head once the pull request moved on: the pull
         requests at both commits are read.
 
-        A commit's ``commits/{sha}/pulls`` list is complete only when it
-        names *pr_number*, open at that head.  When it does not (the commit
-        is already on the default branch, for which GitHub lists only the
-        merged pull request that brought it there, or it is no longer this
-        pull request's head), the repository's whole list of open pull
-        requests is read instead.  At most :data:`MAX_SAME_HEAD_PRS` others
-        are checked; more, a head commit that cannot be read, an
-        *event_head* that is not a commit, or any failed read raises
-        :class:`~answerable.github.GitHubError`.
+        A commit's ``commits/{sha}/pulls`` list is never complete.  On the
+        base repository GitHub lists there only the pull requests whose head
+        branch is in it, never one from a fork, and for a commit already on
+        the default branch only the merged pull request that brought it
+        there.  So the repository's whole list of open pull requests is
+        always read too, and a pull request either list names counts.  At
+        most :data:`MAX_SAME_HEAD_PRS` others are checked; more, a head
+        commit that cannot be read, an *event_head* that is not a commit, or
+        any failed read raises :class:`~answerable.github.GitHubError`.
         """
         meta = self._host.get_pr_meta(pr_number)
         head = getattr(meta, "head_sha", None)
@@ -6321,10 +6321,8 @@ class PRReviewer:
                 heads.append(event_head)
         numbers: list[int] = []
         for commit in heads:
-            found = _pr_numbers(self._host.get_open_prs_for_commit(commit))
-            if pr_number not in found:
-                found = _pr_numbers(self._host.get_open_prs_at_head(commit))
-            numbers.extend(found)
+            numbers.extend(_pr_numbers(self._host.get_open_prs_for_commit(commit)))
+            numbers.extend(_pr_numbers(self._host.get_open_prs_at_head(commit)))
         others = sorted(set(numbers) - {pr_number})
         if len(others) > MAX_SAME_HEAD_PRS:
             raise GitHubError(

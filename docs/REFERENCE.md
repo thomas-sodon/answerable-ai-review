@@ -1671,12 +1671,16 @@ fail this check*.
 
 **Same head commit.** A check belongs to a commit, so in replies mode
 Answerable also reads the other open pull requests whose head is the same
-commit. It asks `commits/{sha}/pulls` first. That list is complete only
-when it names the pull request itself: for a commit already on the default
-branch (a `develop` to `main` promotion, say), GitHub lists only the merged
-pull request that brought the commit there. When it does not, Answerable
-reads the repository's whole list of open pull requests instead, up to
-5,000. On a `pull_request`, `pull_request_target`,
+commit. It reads the repository's whole list of open pull requests, up to
+5,000, on every run, and `commits/{sha}/pulls` too, which is never
+complete: there GitHub lists only the pull requests whose head branch is in
+your repository, never one from a fork, and for a commit already on the
+default branch (a `develop` to `main` promotion, say) only the merged pull
+request that brought the commit there. A pull request either list names
+counts, except one into another repository that `commits/{sha}/pulls`
+names (from a branch here into an upstream, say). So a repository with more
+than 5,000 open pull requests fails every replies check (below). On a
+`pull_request`, `pull_request_target`,
 `pull_request_review` or `pull_request_review_comment` event it also reads
 those at the head commit the event names (`pull_request.head.sha`), which
 is the commit the check is posted on: the pull request's head may have
