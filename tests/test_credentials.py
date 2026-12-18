@@ -33,6 +33,17 @@ def _repo(root: Path, config: str = CLEAN_CONFIG) -> Path:
     return git
 
 
+def _not_utf8_dir(parent: Path, raw: bytes) -> str:
+    """Make the directory named *raw* (not UTF-8) in *parent*; its name as
+    Python's file system calls take it (skips where no such name can be made)."""
+    name = os.fsdecode(raw)
+    try:
+        (parent / name).mkdir(parents=True)
+    except (OSError, UnicodeEncodeError):
+        pytest.skip("the file system takes no such name")
+    return name
+
+
 def _found(root: Path, environ: dict[str, str] | None = None, *extra: Path) -> list[tuple[str, str]]:
     return [(e.where, e.what) for e in find_exposed_credentials([root, *extra], environ or {})]
 
@@ -144,6 +155,28 @@ class TestGitConfig:
         (real_git / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
         (tmp_path / ".git").write_text("gitdir: store/repo.git\n", encoding="utf-8")
         assert _found(tmp_path) == [("store/repo.git/config", HEADER)]
+
+    # git writes these paths as its bytes: read for show (U+FFFD), a name that
+    # is not UTF-8 named no file, and the credential in it was not found.
+    def test_a_gitdir_whose_name_is_not_utf8(self, tmp_path: Path) -> None:
+        name = _not_utf8_dir(tmp_path / "store", b"caf\xe9.git")
+        (tmp_path / "store" / name / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+        (tmp_path / ".git").write_bytes(b"gitdir: store/caf\xe9.git\n")
+        assert _found(tmp_path) == [(f"store/{name}/config", HEADER)]
+
+    def test_a_commondir_whose_name_is_not_utf8(self, tmp_path: Path) -> None:
+        git = _repo(tmp_path)
+        name = _not_utf8_dir(tmp_path, b"caf\xe9.git")
+        (tmp_path / name / "config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+        (git / "commondir").write_bytes(b"../caf\xe9.git\n")
+        assert _found(tmp_path) == [(f"{name}/config", HEADER)]
+
+    def test_an_include_whose_name_is_not_utf8(self, tmp_path: Path) -> None:
+        git = _repo(tmp_path)
+        name = _not_utf8_dir(git, b"caf\xe9")
+        (git / name / "creds.config").write_text(CHECKOUT_CONFIG, encoding="utf-8")
+        (git / "config").write_bytes(b"[include]\n\tpath = caf\xe9/creds.config\n")
+        assert _found(tmp_path) == [(f".git/{name}/creds.config", HEADER)]
 
     def test_gitdir_outside_every_root_cannot_be_read(self, tmp_path: Path) -> None:
         outside = tmp_path / "outside" / "repo.git"

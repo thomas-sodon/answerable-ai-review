@@ -126,6 +126,13 @@ def _where(path: Path, roots: Sequence[_Root]) -> str | None:
     return None
 
 
+def _fs_path(text: str) -> Path:
+    """A path read from a git file (decoded as UTF-8 with
+    ``"surrogateescape"``), as Python's file system calls take it: git's
+    bytes, in any locale, a name that is not UTF-8 included."""
+    return Path(os.fsdecode(text.encode("utf-8", "surrogateescape")))
+
+
 def _git_dir(root: Path) -> Path | None:
     """The git directory of the repository whose top is *root*, if any.
 
@@ -137,11 +144,11 @@ def _git_dir(root: Path) -> Path | None:
         return dot_git
     if dot_git.is_file():
         try:
-            first = dot_git.read_text(encoding="utf-8", errors="replace")[:4096].splitlines()[:1]
+            first = dot_git.read_text(encoding="utf-8", errors="surrogateescape")[:4096].splitlines()[:1]
         except OSError:
             return None
         if first and first[0].startswith("gitdir:"):
-            target = Path(first[0][len("gitdir:"):].strip())
+            target = _fs_path(first[0][len("gitdir:"):].strip())
             return target if target.is_absolute() else root / target
     return None
 
@@ -153,7 +160,7 @@ def _git_configs(git_dir: Path) -> Iterator[Path]:
     common = git_dir / "commondir"
     if common.is_file():
         try:
-            target = Path(common.read_text(encoding="utf-8", errors="replace").strip())
+            target = _fs_path(common.read_text(encoding="utf-8", errors="surrogateescape").strip())
         except OSError:
             target = Path()
         if target != Path():
@@ -172,7 +179,8 @@ def _git_configs(git_dir: Path) -> Iterator[Path]:
 
 def _read_config(path: Path) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
+        # surrogateescape keeps an included path git's bytes (_includes).
+        with open(path, encoding="utf-8", errors="surrogateescape") as handle:
             return handle.read(_MAX_CONFIG_BYTES)
     except OSError:
         # Unreadable here means unreadable to the session too.
@@ -186,7 +194,7 @@ def _includes(path: Path, text: str) -> Iterator[Path]:
         value = match.group(1).strip()
         if not value:
             continue
-        target = Path(os.path.expanduser(value))
+        target = Path(os.path.expanduser(_fs_path(value)))
         yield target if target.is_absolute() else path.parent / target
 
 
