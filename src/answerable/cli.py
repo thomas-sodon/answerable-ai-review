@@ -2011,7 +2011,9 @@ def _run_replies(
     quiet = _note_non_blocking(unreplied_report, log, report)
     _note_other_marker_writers(unreplied_report, log, report)
     withheld = _items(getattr(unreplied_report, "withheld", []), int)
+    displaced = _items(getattr(unreplied_report, "displaced", []), int)
     report.withheld_prs = withheld
+    report.displaced_prs = displaced
 
     gate = GatePolicy.from_settings(settings)
     unreplied = len(unreplied_report.inline) + len(unreplied_report.overflow)
@@ -2029,13 +2031,18 @@ def _run_replies(
         )
     else:
         log.info("No blocking unreplied comments on PR #%d", args.pr)
+    if (withheld or displaced) and not unreplied:
+        report.failure_reason = "withheld"
     if withheld:
-        if not unreplied:
-            report.failure_reason = "withheld"
         log.log(
             logging.WARNING if gate.observe else logging.ERROR,
             "Other open pull requests at this head commit have blocking unanswered "
             "findings: %s", ", ".join(f"#{n}" for n in withheld),
+        )
+    if displaced:
+        log.log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "%s", _DISPLACED_HELP.format(numbers=", ".join(f"#{n}" for n in displaced)),
         )
     tampered = _note_tampering(getattr(unreplied_report, "tampering", False), log, report)
     fail_on_tamper = (
@@ -2052,8 +2059,19 @@ def _run_replies(
         )
     _exit(report, decide_exit(ExitInputs(
         mode="replies", blocking_unanswered=unreplied, tampered=fail_on_tamper,
-        withheld=len(withheld), observe=gate.observe,
+        withheld=len(set(withheld) | set(displaced)), observe=gate.observe,
     )), always=True)
+
+
+# Why a fork's replies check fails while a pull request from this repository
+# is open at its head commit (PRReviewer._same_head_displaced).
+_DISPLACED_HELP = (
+    "This pull request comes from a fork, and pull requests from this repository are open at "
+    "its head commit: {numbers}. A check belongs to a commit and branch protection reads only "
+    "the newest run of a workflow on it, so a review job skipped for the fork would pass their "
+    "review check. This check fails while they are open at this commit, and their own checks "
+    "count again once their workflow runs again; a commit that makes the heads differ ends it."
+)
 
 
 def _items(value: object, kind: type) -> list[Any]:

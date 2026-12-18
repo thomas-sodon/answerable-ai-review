@@ -1231,6 +1231,75 @@ class TestSameHeadGuard:
             _audit(host)
 
 
+def _origins(fork: dict[int, object]) -> Any:
+    """``get_pr_meta`` for pull requests whose ``is_cross_repository`` is *fork*'s value (else False)."""
+    return lambda pr: pr_meta(is_cross_repository=fork.get(pr, False))
+
+
+class TestForkAtTheHeadOfAPrFromThisRepository:
+    """A fork's run may skip its review job (the README's fork recipe), and a
+    skipped job passes its check. A check run belongs to a commit and branch
+    protection reads only the newest run of a workflow on it, so the fork's
+    passing review check stands in for that of every pull request at the
+    commit: one from this repository whose review failed with nothing posted
+    has nothing unanswered, so only this check can keep it from merging."""
+
+    def test_the_fork_is_withheld(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({1: True})
+        audit = _audit(host)
+        assert (audit.inline, audit.withheld, audit.displaced) == ([], [], [2])
+
+    def test_at_the_commit_the_event_names(self) -> None:
+        event_head, moved = "a" * 40, "b" * 40
+        host = _same_head_host({}, [])
+        host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [1, 2], moved: [2]}[sha]
+        host.get_pr_meta.side_effect = lambda pr: pr_meta(head_sha=moved, is_cross_repository=pr == 2)
+        reviewer = _reviewer(host)
+        reviewer.event_head = event_head
+        assert reviewer.find_unreplied_comments(2).displaced == [1]
+
+    def test_another_fork_is_not_displaced(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({1: True, 2: True})
+        assert _audit(host).displaced == []
+
+    def test_a_pr_from_this_repository_beside_a_fork_is_not_withheld(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({2: True})
+        assert _audit(host).displaced == []
+
+    def test_a_fork_alone_at_its_head(self) -> None:
+        host = _same_head_host({}, [1])
+        host.get_pr_meta.side_effect = _origins({1: True})
+        assert _audit(host).displaced == []
+
+    @pytest.mark.parametrize("origin", [None, "yes", MagicMock()])
+    def test_an_unknown_origin_counts_as_a_fork_here_and_as_this_repository_there(
+        self, origin: object,
+    ) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({1: origin, 2: origin})
+        assert _audit(host).displaced == [2]
+
+    def test_another_pr_whose_origin_cannot_be_read_counts_as_this_repository(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = lambda pr: pr_meta(is_cross_repository=True) if pr == 1 else MagicMock()
+        assert _audit(host).displaced == [2]
+
+    def test_a_failed_read_of_another_prs_origin_fails_closed(self) -> None:
+        host = _same_head_host({}, [1, 2])
+
+        def meta(pr: int) -> object:
+            if pr == 2:
+                raise GitHubError("HTTP 502")
+            return pr_meta(is_cross_repository=True)
+
+        host.get_pr_meta.side_effect = meta
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+
 class TestOpenPrsForCommit:
     SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -2120,6 +2189,33 @@ class TestCliReplies:
         assert _outcome(run) == (1, "withheld", "withheld")
         assert run.record["withheld"] == 1
         assert "Other open pull requests at this commit have blocking unanswered findings: #7." in run.summary
+
+    def test_withheld_for_a_pr_from_this_repository_at_a_forks_head(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(displaced=[7, 9]))
+        assert "pull requests from this repository are open at its head commit: #7, #9." in caplog.text
+        assert _outcome(run) == (1, "withheld", "withheld")
+        assert run.record["withheld"] == 2
+        summary = " ".join(run.summary.split())
+        assert (
+            "This pull request comes from a fork, and pull requests from this repository are open at "
+            "its head commit: #7, #9." in summary
+        )
+        assert "Other open pull requests at this commit have blocking unanswered" not in summary
+
+    def test_withheld_both_ways_counts_each_pr_once(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies",
+                    unreplied=UnrepliedComments(withheld=[7], displaced=[7, 9]))
+        assert _outcome(run) == (1, "withheld", "withheld")
+        assert run.record["withheld"] == 2
+
+    def test_observe_with_a_displaced_pr(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", "--observe",
+                    unreplied=UnrepliedComments(displaced=[7]))
+        assert (run.code, run.record["result"]) == (0, "observe-would-fail")
 
     def test_observe(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         run = _main(tmp_path, capsys, "--mode", "replies", "--observe",

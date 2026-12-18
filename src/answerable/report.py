@@ -190,6 +190,9 @@ class RunReport:
     # other open PRs at the same head commit with blocking unanswered ones.
     non_blocking_items: list[ReportItem] = field(default_factory=list)
     withheld_prs: list[int] = field(default_factory=list)
+    # For a pull request from a fork, the open ones from this repository at
+    # the same head commit, whose review check its skipped review would pass.
+    displaced_prs: list[int] = field(default_factory=list)
     # Which error on-error: warn allowed (answerable.onerror kinds, or
     # "credential"), when the run passed with one.
     error_allowed: str | None = None
@@ -299,7 +302,7 @@ class RunReport:
             "blocking": self.blocking,
             "unanswered": self.unanswered,
             "non_blocking_unanswered": len(self.non_blocking_items),
-            "withheld": len(self.withheld_prs),
+            "withheld": len(set(self.withheld_prs) | set(self.displaced_prs)),
             "omitted_files": self.omitted_files,
             "excluded_files": self.excluded_files,
             "truncated_files": self.truncated_files,
@@ -421,6 +424,13 @@ class RunReport:
             lines += [
                 "", f"Other open pull requests at this commit have blocking unanswered "
                 f"findings: {numbers}.",
+            ]
+        if result is Result.WITHHELD and self.displaced_prs:
+            numbers = ", ".join(f"#{n}" for n in self.displaced_prs[:limit])
+            lines += [
+                "", f"This pull request comes from a fork, and pull requests from this repository "
+                f"are open at its head commit: {numbers}. A review skipped for the fork would pass "
+                "their review check, so this check fails while they are open at this commit.",
             ]
         if result is Result.SKIPPED and self.skipped_reason:
             lines += ["", f"The review was skipped: {md_code(self.skipped_reason, 40)}."]
