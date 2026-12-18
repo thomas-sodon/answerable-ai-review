@@ -1907,11 +1907,14 @@ class FixedThread:
     In :attr:`ReviewResult.rejected` that answer is wrong instead.  Nothing is
     posted yet: :meth:`PRReviewer.post_review` re-checks it against the threads
     as they are at posting time, resolves it unless rejected, and replies why.
+    *dispute* is the dispute that was judged (:meth:`PRReviewer._dispute_to_judge`);
+    ``None`` when not recorded, and then read again from *thread*.
     """
 
     thread: ReviewThread
     reason: str
     disputed: bool = False
+    dispute: str | None = None
 
 
 @dataclass
@@ -5433,7 +5436,10 @@ class PRReviewer:
                 continue
             logger.info("Fix check found '%s' in %s %s: %s", title, where, verdict, reason)
             settled = result.rejected if verdict == "dispute_wrong" else result.fixed
-            settled.append(FixedThread(thread=thread, reason=reason, disputed=disputed))
+            settled.append(FixedThread(
+                thread=thread, reason=reason, disputed=disputed,
+                dispute=disputes[thread.thread_id] if disputed else None,
+            ))
 
     def _resolve_fixed_threads(
         self,
@@ -5448,8 +5454,11 @@ class PRReviewer:
         entry is looked up again by ID in the freshly fetched *threads* and
         skipped if it is gone, no longer :meth:`_is_fix_candidate` (resolved,
         issue-linked, or reopened after an earlier automatic resolve), matched
-        by one of *findings* (unless its dispute was found right), or has replies
-        it did not have when it was checked — someone may have said it is not fixed.
+        by one of *findings*, or has replies it did not have when it was
+        checked — someone may have said it is not fixed.  A rightly disputed
+        one is skipped instead if it is gone or the dispute judged no longer
+        stands (:meth:`_judged_dispute_stands`), whether a finding matches it
+        or not.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -5479,10 +5488,12 @@ class PRReviewer:
                 thread is None
                 or thread.thread_id in resolved_ids
                 or not (
-                    self._dispute_to_judge(thread, ctx) if entry.disputed
-                    else thread.thread_id not in claimed and self._is_fix_candidate(thread, ctx)
+                    self._judged_dispute_stands(entry, thread, ctx) if entry.disputed
+                    else (
+                        thread.thread_id not in claimed and self._is_fix_candidate(thread, ctx)
+                        and thread.reply_bodies == entry.thread.reply_bodies
+                    )
                 )
-                or thread.reply_bodies != entry.thread.reply_bodies
             ):
                 logger.info(
                     "Not resolving thread for '%s' in %s — it changed since "
@@ -5576,6 +5587,23 @@ class PRReviewer:
             resolved.append(thread)
         return resolved, unresolvable
 
+    def _judged_dispute_stands(self, entry: FixedThread, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether the dispute the fix check judged on *entry* still stands on
+        *thread*, the same thread fetched at posting time.
+
+        It does while :meth:`_dispute_to_judge` returns the same dispute, so
+        only what changes that voids the verdict: an answer, reopen or
+        resolve by someone who can answer, a note of the reviewer's, an issue
+        link that counts (:meth:`_thread_has_issue_link`), or the dispute
+        edited or deleted.  A reply that answers nothing, or one by someone
+        who can't answer, and an edit to one, do not: the thread counts as
+        judged this run (:attr:`_judged_threads`), so nothing else would act
+        on it, and anyone who can comment could otherwise void the verdict.
+        """
+        judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
+        now = self._dispute_to_judge(thread, ctx)
+        return now is not None and now == judged
+
     def _reject_disputes(
         self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],
     ) -> list[ReviewThread]:
@@ -5583,10 +5611,12 @@ class PRReviewer:
         after which that no longer counts as an answer (:meth:`_unanswered_reason`).
 
         Each is looked up again in the freshly fetched *threads*, as in
-        :meth:`_resolve_fixed_threads`.  Returns the threads replied on; after a
-        failed reply the dispute stands until the next run.  One that someone
-        who can't answer resolved (:meth:`_dispute_to_judge`) is unresolved
-        after the reply, as the open thread it was.
+        :meth:`_resolve_fixed_threads`, and skipped if it is gone or the
+        dispute judged no longer stands (:meth:`_judged_dispute_stands`).
+        Returns the threads replied on; after a failed reply the dispute
+        stands until the next run.  One that someone who can't answer
+        resolved (:meth:`_dispute_to_judge`) is unresolved after the reply,
+        as the open thread it was.
         """
         if not rejected:
             return []
@@ -5596,11 +5626,7 @@ class PRReviewer:
         for entry in rejected:
             thread = by_id.get(entry.thread.thread_id)
             title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
-            if (
-                thread is None
-                or not self._dispute_to_judge(thread, ctx)
-                or thread.reply_bodies != entry.thread.reply_bodies
-            ):
+            if thread is None or not self._judged_dispute_stands(entry, thread, ctx):
                 logger.info(
                     "Not replying to the dispute of '%s' in %s — the thread changed since",
                     title, entry.thread.path,

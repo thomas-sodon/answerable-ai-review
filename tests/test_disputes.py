@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -94,15 +96,21 @@ def _answer(data: object) -> QueryResult:
 
 
 def _run(
-    host: MagicMock, *verdicts: dict[str, Any], finding: dict[str, Any] | None = None, **kwargs: Any,
+    host: MagicMock, *verdicts: dict[str, Any], finding: dict[str, Any] | None = None,
+    between: Callable[[], None] | None = None, **kwargs: Any,
 ) -> tuple[ReviewResult, PostReviewResult, str]:
-    """Review the PR and post; also return the fix-check prompt, if there was one."""
+    """Review the PR and post; also return the fix-check prompt, if there was one.
+
+    *between* runs after the review and before posting, as a comment made
+    while the review runs would land."""
     reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False, **kwargs)
     with patch("answerable.review.query", new_callable=AsyncMock) as query:
         query.side_effect = [
             _answer({"summary": "s", "findings": [finding] if finding else []}), _answer({"verdicts": list(verdicts)}),
         ]
         result = asyncio.run(reviewer.review(1))
+    if between is not None:
+        between()
     posted = reviewer.post_review(
         1, result.findings, result.summary, diff=DIFF, fixed=result.fixed, rejected=result.rejected,
     )
@@ -357,7 +365,7 @@ def test_a_thread_unresolved_after_an_accepted_dispute_stays_open() -> None:
     assert not node["isResolved"]
 
 
-@pytest.mark.parametrize("change", ["reply", "resolved", "gone", "failed"])
+@pytest.mark.parametrize("change", ["reply", "edited", "resolved", "gone", "failed"])
 def test_a_dispute_that_changed_since_the_check_gets_no_reply(change: str) -> None:
     node = _node(("dev", DISPUTE))
     host = _host(node)
@@ -368,6 +376,8 @@ def test_a_dispute_that_changed_since_the_check_gets_no_reply(change: str) -> No
     assert len(result.rejected) == 1
     if change == "reply":
         node["comments"]["nodes"].append({"body": "Fixed in abc1234", "author": _author("dev")})
+    elif change == "edited":  # the check judged another reason
+        node["comments"]["nodes"][1]["body"] = "Disputed: the type checker forbids None there."
     elif change == "resolved":
         node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "dev"})
     elif change == "gone":
@@ -377,6 +387,65 @@ def test_a_dispute_that_changed_since_the_check_gets_no_reply(change: str) -> No
     posted = reviewer.post_review(1, [], "s", diff=DIFF, rejected=result.rejected)
     assert posted.rejected == []
     assert _why(host) is None
+
+
+@pytest.mark.parametrize("verdict", [WRONG, RIGHT], ids=["wrong", "right"])
+@pytest.mark.parametrize("resolver", [None, "pr-author"], ids=["open", "outsider-resolved"])
+@pytest.mark.parametrize(("who", "change"), [
+    *((who, change) for who in ("stranger", "pr-author") for change in ("thanks", "Fixed in abc1234", "edit")),
+    ("dev", "thanks"), ("dev", "edit"),
+])
+def test_a_reply_that_leaves_the_dispute_standing_keeps_the_verdict(
+    who: str, change: str, resolver: str | None, verdict: dict[str, Any],
+) -> None:
+    # Posted, or an earlier reply of theirs edited, while the review runs.  It
+    # answers nothing, or comes from someone who can't answer, so the dispute
+    # the fix check judged still stands, and so does its verdict: anyone who
+    # can comment must not be able to void it (the thread counts as judged
+    # this run, so nothing else would act on it).
+    node, host = _disputed(False, resolved_by=resolver)
+    if change == "edit":
+        node["comments"]["nodes"].append({"body": "Is this right?", "author": _author(who)})
+
+    def comment() -> None:
+        if change == "edit":
+            node["comments"]["nodes"][-1]["body"] = "Is this right? (edited)"
+        else:
+            node["comments"]["nodes"].append({"body": change, "author": _author(who)})
+
+    _, posted, _ = _run(host, verdict, finding=BUG, between=comment)
+    host.create_issue.assert_not_called()
+    assert (len(posted.skipped), posted.reopened, posted.posted, posted.disputed) == (1, [], [], [])
+    if verdict is WRONG:
+        assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
+        assert [t.thread_id for t in posted.rejected] == ["T1"]
+        assert not node["isResolved"]
+        assert _why(host) is not None
+    else:
+        assert _notes(host) == [_DISPUTE_ACCEPTED_MARKER]
+        assert [t.thread_id for t in posted.resolved] == ["T1"]
+        assert node["resolvedBy"]["login"] == "reviewer[bot]"
+        assert _why(host) is None
+
+
+@pytest.mark.parametrize(("change", "replied"), [("thanks", True), ("edited", False)])
+def test_a_verdict_without_its_dispute_recorded_reads_it_from_the_thread_it_judged(
+    change: str, replied: bool,
+) -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": [WRONG]})]
+        result = asyncio.run(reviewer.review(1))
+    assert [e.dispute for e in result.rejected] == [DISPUTE]
+    if change == "thanks":
+        node["comments"]["nodes"].append({"body": "thanks", "author": _author("stranger")})
+    else:
+        node["comments"]["nodes"][1]["body"] = "Disputed: the type checker forbids None there."
+    rejected = [replace(e, dispute=None) for e in result.rejected]
+    posted = reviewer.post_review(1, [], "s", diff=DIFF, rejected=rejected)
+    assert [t.thread_id for t in posted.rejected] == (["T1"] if replied else [])
 
 
 def test_switched_off_judges_nothing() -> None:

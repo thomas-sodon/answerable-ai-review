@@ -1007,7 +1007,9 @@ candidate.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
   matched by a finding in the same way (unless disputed), or has
-  new replies since the check (someone may have said it is not fixed). Otherwise
+  new replies since the check (someone may have said it is not fixed; for a
+  disputed one only a change to the dispute counts, see
+  [Disputed threads](#disputed-threads)). Otherwise
   it is resolved, and once GitHub confirms that, it gets a reply starting
   *"Resolved automatically: this defect is no longer present"* with the
   session's reason. If resolving fails, nothing is posted and the next run
@@ -1058,7 +1060,11 @@ the issue can't be filed is the thread reopened. A new dispute is checked again.
 
 This happens when the review runs, on a push or a re-run, not when the reply is
 posted. Until then the dispute counts, so a pull request can be merged before its
-last disputes are checked. A disputed thread is checked even if a finding from this
+last disputes are checked. The check's verdict is acted on unless the dispute
+changed while the review ran: someone who can answer answered, reopened or
+resolved the thread, or the dispute was edited or deleted. Any other reply,
+such as a thank-you or anything from someone who can't answer, doesn't stop it.
+A disputed thread is checked even if a finding from this
 run matches it, as the review may not have known the reason. A dispute of a
 [finding without a thread](#findings-without-a-thread) isn't checked.
 
