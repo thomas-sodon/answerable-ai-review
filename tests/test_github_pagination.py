@@ -299,3 +299,21 @@ class TestOpenIssues:
         client = GitHubClient(repo="o/r")
         with patch.object(client, "_run", side_effect=GitHubError("down")), pytest.raises(GitHubError):
             client.list_open_issues()
+
+    def test_the_label_filter_is_sent_with_the_query(self) -> None:
+        # D5: issues are listed by label server-side, so a large repository
+        # costs a page of its ai-review issues, not of all of them.
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run", return_value=_issues([])) as run:
+            client.list_open_issues(labels=("ai-review",))
+            client.list_open_issues()
+        labelled, everything = (_arg(call.args[0], "query") or "" for call in run.call_args_list)
+        assert 'issues(states:OPEN,labels:["ai-review"],' in labelled
+        assert "labels:[" not in everything
+
+    @pytest.mark.parametrize("label", ['x"]){evil}', "", "-flag", "a" * 51])
+    def test_a_label_that_is_not_plain_text_is_refused(self, label: str) -> None:
+        client = GitHubClient(repo="o/r")
+        with patch.object(client, "_run") as run, pytest.raises(ValueError):
+            client.list_open_issues(labels=(label,))
+        run.assert_not_called()

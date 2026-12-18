@@ -25,7 +25,7 @@ from hosts import (
 )
 
 from answerable.cli import _blocking
-from answerable.github import CommentRecord, GitHubError, ReviewRecord
+from answerable.github import MAX_ISSUE_PAGES, CommentRecord, GitHubClient, GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
@@ -642,6 +642,80 @@ class TestTrackedIssues:
         host.get_push_permission.side_effect = lambda login: login == "maintainer"
         kept = _reviewer(host)._filter_tracked_findings([_finding()], 1)
         assert (kept == []) is tracked
+
+    @pytest.mark.parametrize(("issue", "tracked"), [
+        # The one predicate (D5): label, title key, provenance, file.
+        pytest.param(issue_record(7, TITLE, "a.py", labels=("AI-Review",)), True, id="label-in-any-case"),
+        pytest.param(issue_record(7, f"AI Review: {TITLE}", "a.py", labels=("ai-review",)), True, id="prefixed"),
+        pytest.param(issue_record(7, TITLE, "a.py", labels=("bug",)), False, id="another-label"),
+        pytest.param(issue_record(7, f"{TITLE} again", "a.py", labels=("ai-review",)), False, id="longer-title"),
+        pytest.param(issue_record(7, "Parser divides by zero", "a.py", labels=("ai-review",)), False, id="reworded"),
+        pytest.param(issue_record(7, TITLE, "b.py", labels=("ai-review",)), False, id="another-file"),
+        pytest.param(issue_record(7, TITLE, "data.py", labels=("ai-review",)), False, id="file-not-on-a-boundary"),
+        pytest.param(
+            issue_record(7, TITLE, "a.py", labels=("ai-review",), by=written(MAINTAINER, edited_by=OUTSIDER)),
+            False, id="body-edited-by-someone-else",
+        ),
+        pytest.param(
+            issue_record(7, TITLE, "a.py", labels=("ai-review",), title_by=PR_AUTHOR), False,
+            id="retitled-by-the-pr-author",
+        ),
+        pytest.param(
+            issue_record(7, TITLE, "a.py", labels=("ai-review",), by=written(Actor("helper[bot]", True))),
+            False, id="opened-by-another-bot",
+        ),
+    ])
+    def test_what_tracks_a_finding(self, issue: Any, tracked: bool) -> None:
+        host = _host(issues=[issue])
+        host.get_push_permission.side_effect = lambda login: login == "maintainer"
+        kept = _reviewer(host)._filter_tracked_findings([_finding()], 1)
+        assert (kept == []) is tracked
+
+    def test_a_reviewer_opened_issue_naming_another_file_in_its_body_holds_nothing_there(self) -> None:
+        # Its File line names a.py; the description names b.py.  A finding of
+        # the same title in b.py is not the one it was filed for (D5 4).
+        filed = _finding(description="b.py divides by zero too")
+        host = _host(issues=[self._escalation(filed)])
+        there = _finding(file="b.py")
+        assert _reviewer(host)._filter_tracked_findings([there], 9) == [there]
+        assert _reviewer(host)._filter_tracked_findings([filed], 9) == []
+
+    def test_the_issues_read_before_the_page_cap_still_hold(self) -> None:
+        """More than 1,000 open ai-review issues: those read hold, as each
+        passes the predicate on its own; those past the cap hold nothing."""
+        client = GitHubClient(repo="o/r")
+        user = {"__typename": "User", "login": "maintainer"}
+
+        def node(number: int, title: str) -> dict[str, Any]:
+            return {
+                "number": number, "title": title, "body": "a.py", "author": user, "lastEditedAt": None,
+                "labels": {"nodes": [{"name": "ai-review"}]}, "timelineItems": {"nodes": []},
+            }
+
+        def page(start: int, *, last: bool, more: bool = True) -> MagicMock:
+            nodes = [node(start + i, f"Unrelated issue {start + i}") for i in range(100)]
+            if last:
+                nodes[-1] = node(start + 99, TITLE)
+            result = MagicMock()
+            result.stdout = json.dumps({"data": {"repository": {"issues": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": f"p{start}"},
+            }}}})
+            return result
+
+        pages = [page(100 * p, last=p == MAX_ISSUE_PAGES - 1) for p in range(MAX_ISSUE_PAGES)]
+        late = page(100 * MAX_ISSUE_PAGES, last=False, more=False)
+        late_nodes = json.loads(late.stdout)
+        late_nodes["data"]["repository"]["issues"]["nodes"][0]["title"] = "Leaked file handle in parser"
+        late.stdout = json.dumps(late_nodes)
+        host = _host()
+        with patch.object(client, "_run", side_effect=[*pages, late]) as run:
+            host.list_open_issues.side_effect = lambda *, labels=(): client.list_open_issues(labels=labels)
+            held, unread = _finding(), _finding("Leaked file handle in parser", line=9)
+            kept = _reviewer(host)._filter_tracked_findings([held, unread], 1)
+        assert kept == [unread]
+        assert run.call_count == MAX_ISSUE_PAGES
+        cmd = run.call_args_list[0].args[0]
+        assert any(arg.startswith("query=") and 'labels:["ai-review"]' in arg for arg in cmd)
 
     def test_nothing_is_tracked_without_a_pr_number(self) -> None:
         host = _host(issues=[issue_record(7, TITLE, "a.py")])

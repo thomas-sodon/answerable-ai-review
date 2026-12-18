@@ -20,6 +20,7 @@ import pytest
 from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, comment_node, issue_record, trusted, written
 
 from answerable import cli
+from answerable.github import GitHubError
 from answerable.holds import RANK, REASONS, further
 from answerable.identity import Actor, Authorship
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER, finding_marker
@@ -731,6 +732,14 @@ class TestTrackedAndEscalated:
         bug = _bug("Leaked file handle", file="app/b.py", line=40)
         result = _post(host, duplicates=[_dup(bug, node=_node())])
         assert result.posted == [] and result.audited == []
+
+    def test_a_restored_finding_is_posted_when_the_issues_cannot_be_read(self) -> None:
+        # A failed list holds nothing (S3, S7): the same issue as above, unread.
+        host = _host([_node()])
+        host.list_open_issues.side_effect = GitHubError("HTTP 502")
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
 
     def test_a_restored_finding_an_unlabelled_issue_names_is_posted(self) -> None:
         # Without the ai-review label and the finding's own title, a person's

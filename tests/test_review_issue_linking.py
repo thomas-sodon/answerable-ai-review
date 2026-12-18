@@ -621,6 +621,41 @@ class TestHandleDisagreements:
         assert "Tracked in #55" in body
         assert "#77" not in body
 
+    @pytest.mark.parametrize(("by", "reused"), [
+        pytest.param(written(MAINTAINER), True, id="a-maintainers"),
+        pytest.param(written(PR_AUTHOR), False, id="the-pr-authors-with-write-access"),
+        pytest.param(written(OUTSIDER), False, id="an-outsiders"),
+        pytest.param(written(MAINTAINER, edited_by=OUTSIDER), False, id="edited-by-an-outsider"),
+        pytest.param(written(Actor("helper[bot]", True)), False, id="another-bots"),
+    ])
+    def test_a_look_alike_issue_is_reused_only_with_provenance(self, by: Authorship, reused: bool) -> None:
+        """The one predicate decides reuse and holding (D5): a labelled
+        issue with the finding's exact title and file is reused only when it
+        may track the finding; otherwise a new issue is filed."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]),
+        ]
+        host.create_issue.return_value = 55
+        reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda **_: [issue_record(
+            77, "AI Review: Unused import detected", "app/review.py has an unused import", by=by,
+            labels=("ai-review",),
+        )]
+        host.get_push_permission.side_effect = lambda login: login in (MAINTAINER.login, PR_AUTHOR.login)
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = reviewer._handle_disagreements(10, [finding])
+
+        assert (remaining, escalated) == ([], [finding])
+        body = host.reply_to_review_comment.call_args[0][2]
+        if reused:
+            host.create_issue.assert_not_called()
+            assert body.startswith("Tracked in #77 ")
+        else:
+            host.create_issue.assert_called_once()
+            assert body.startswith("Tracked in #55 ") and "#77" not in body
+
     def test_matching_issue_without_number_falls_through_to_creation(self) -> None:
         """If `_find_matching_issue` returns a dict missing 'number', the handler
         falls through to creating a fresh issue rather than posting 'Tracked in #None'."""
