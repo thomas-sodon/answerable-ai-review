@@ -496,13 +496,18 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   already raises under the same title near the same line, and drops one that
   an open issue labelled `ai-review`, opened by Answerable or by a person with
   write access who isn't the PR's author, tracks: it names the file and has
-  the same title. It replies on and unresolves its own resolved thread whose
-  bug is still there, unless a dispute it accepted, or a `tracked in` reply by
-  someone who can answer, keeps it shut, and says the same on its own outdated
-  thread. It opens such an issue when the last reply on its own open thread,
-  by someone who can answer, starts with *Could not prove this defect* (or
-  *bug*) and a later review finds it again under the same title, or when
-  someone who can answer resolved its thread over *Dispute not accepted*.
+  the same title, and, when a person opened it, holds two words of that title
+  that aren't words of the file's path. It replies on and unresolves its own
+  resolved thread whose bug is still there, unless a dispute it accepted keeps
+  it shut, or a `tracked in` reply does: Answerable's own *Tracked in #N*, or
+  one by someone else who can answer (not the PR's author) that nobody else
+  edited, posted after Answerable's latest *defect persists* reply there (see
+  [Issue links](docs/REFERENCE.md#issue-links)). It says the same on its own
+  outdated thread, unless such a reply is there. It opens an `ai-review`
+  issue when the last reply on its own open thread, by someone who can
+  answer, starts with *Could not prove this defect* (or *bug*) and a later
+  review finds it again under the same title, or when someone who can answer
+  resolved its thread over *Dispute not accepted*.
   Other replies, such as "disputed: by design", don't open one. A bug that
   matches a thread someone else started is posted as a new finding: that
   thread's author could delete it.

@@ -813,10 +813,10 @@ different severity, folded into a broader comment, or already resolved.
   thread's defect was never fixed. At posting time the thread is re-checked —
   still there, still resolved, no [issue link](#issue-links) that holds a bug
   (the reviewer's own *Tracked in #N* reply, or a `tracked in` reply by
-  someone who can answer posted after the reviewer's latest *defect persists*
-  reply), no dispute the reviewer accepted, no open issue tracking the
-  finding — and then gets a reply that the defect persists and is
-  unresolved. One reply per thread. `--dry-run` prints these under *Still
+  someone else who can answer, not the pull request's author, that nobody else
+  edited, posted after the reviewer's latest *defect persists* reply), no
+  dispute the reviewer accepted, no open issue tracking the finding — and
+  then gets a reply that the defect persists and is unresolved. One reply per thread. `--dry-run` prints these under *Still
   broken on resolved threads (would reopen)*; they fail the run like a newly
   posted finding. A thread whose *Dispute not accepted* someone who can
   answer overruled by resolving it is not reopened: the bug is escalated to
@@ -1026,7 +1026,7 @@ defect`) and the thread is open, the same session checks the reason against the 
 | The reason | What happens |
 |---|---|
 | Holds up | The thread is resolved with a reply starting *"Dispute accepted"* that cites the code. The reviewer doesn't reopen it, even if a later change brings the defect about, unless someone has since replied that it is fixed, tracked or reopened |
-| Is contradicted by the code | The thread stays open and gets a reply starting *"Dispute not accepted"* that says why. The dispute no longer counts, so the reply check fails until someone answers again or resolves the thread |
+| Is contradicted by the code | The thread stays open and gets a reply starting *"Dispute not accepted"* that says why. The dispute no longer counts, so the reply check fails until someone answers again or, under the default [`resolvers: can-answer`](#gate-policy), resolves the thread (under `has-reply` a resolve also needs a new answer) |
 | Can't be settled | Nothing. The dispute stands as an answer |
 
 An accepted dispute keeps a bug found again on the reviewer's own thread from
@@ -1423,8 +1423,9 @@ Nor does it when either identity can't be read.
   about that one defect, and they may name other files. A finding found again
   with a title that no longer matches is posted. An issue a person opened must
   also name the finding's file and hold two words of its title. Words of the
-  file's own path don't count, and neither do the words Answerable writes into
-  an escalation issue (the `AI Review:` title prefix, the heading, the *File*,
+  file's own path don't count, nor do words of fewer than three letters or a
+  few common ones such as *the*, *and* or *with*, nor the words Answerable
+  writes into an escalation issue (the `AI Review:` title prefix, the heading, the *File*,
   *Line* and *Severity* lines, the *Description* and *Fix plan* labels, the
   suggested code and the closing line), should the person have copied one. The
   1,000 newest open issues with the label are read, and a run asks about the
@@ -2689,10 +2690,12 @@ Before posting, the reviewer filters findings against the PR's current state:
   the label `ai-review` and the finding's title (the issue's may start with
   `AI Review:`), names the finding's file, and was opened by the reviewer or
   by a person with write access who isn't the pull request's author, with
-  nobody else editing it ([Trust and markers](#trust-and-markers) has the
-  rest). The line isn't compared. On a public repository anyone can open an
-  issue, and an issue template can apply `ai-review` by itself, so who
-  opened the issue decides, not its label. Up to 1,000 such issues are read;
+  nobody else editing it, and, when a person opened it, holds two words of its
+  title that aren't words of the file's path
+  ([Trust and markers](#trust-and-markers) has the rest). The line isn't
+  compared. On a public repository anyone can open an issue, and an issue
+  template can apply `ai-review` by itself, so who opened the issue decides,
+  not its label. Up to 1,000 such issues are read;
   if they can't be read, the finding is posted;
 - a finding is skipped when one of the reviewer's own open review threads on
   the same file has the same title and is at most 20 lines away. For an
@@ -2885,7 +2888,12 @@ where 0.3.0 passed them:
   finding's title counts only when the reviewer, or a person with write access
   who isn't the pull request's author, opened it and nobody else edited it. An
   issue the reviewer opened must name the finding's file on its *File* line; a
-  file mentioned elsewhere in it no longer counts.
+  file mentioned elsewhere in it no longer counts. An issue a person opened must
+  also hold two words of the finding's title that aren't words of its file's
+  path (words of fewer than three letters, and a few common ones such as
+  *the*, *and* or *with*, don't count), so a finding whose title has fewer than two such words
+  (such as *Typo*, or *Race in cache* in `cache.py`) can be tracked only by an
+  issue the reviewer opened for it.
 - **An overruled rejection is tracked by an issue.** When someone who can
   answer resolves a thread after *Dispute not accepted*, a later review that
   finds the bug again files an `ai-review` issue for it and replies *Tracked in

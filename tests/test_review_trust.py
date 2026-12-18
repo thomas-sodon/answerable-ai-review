@@ -879,6 +879,26 @@ class TestTrackedIssues:
             host = _host(issues=[issue])
             assert (_reviewer(host)._filter_tracked_findings([bug], 9) == []) is tracked
 
+    @pytest.mark.parametrize(("title", "path", "tracked"), [
+        ("Typo", "a.py", False),
+        ("Unused import", "src/unused.py", False),
+        ("Race in cache", "cache.py", False),
+        ("Unused import", "src/foo.py", True),
+        ("Race in cache", "store.py", True),
+    ])
+    def test_a_maintainers_issue_needs_two_title_words_beyond_the_path(
+        self, title: str, path: str, tracked: bool,
+    ) -> None:
+        # 0.3.0 tracked all of these (label, title and file). A person's
+        # issue now also needs two words of the title (three letters or more,
+        # not stop words) that are not words of the file's path, as the
+        # upgrade notes in docs/REFERENCE.md say.
+        finding = _finding(title=title, file=path)
+        issue = issue_record(7, f"AI Review: {title}", f"Seen in {path}.", labels=("ai-review",))
+        assert PRReviewer._issue_names(finding, issue)
+        host = _host(issues=[issue])
+        assert (_reviewer(host)._filter_tracked_findings([finding], 9) == []) is tracked
+
     def test_an_escalation_on_one_pull_request_hides_no_other_bug_on_another(self) -> None:
         """End to end: a dispute on PR #5 escalates its bug; PR #9's
         unrelated bug in the same file is posted, and fails the review."""

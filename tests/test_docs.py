@@ -359,6 +359,90 @@ class TestWhatHoldsAFindingBackDocs:
             assert claim not in " ".join(text.split()), name
 
 
+def _readme_bullet(start: str) -> str:
+    """The README's bullet that starts with *start*, on one line."""
+    readme = " ".join(DOCS["README.md"].split())
+    bullet = readme[readme.index(start):]
+    return bullet[:bullet.index(" - ", len(start))]
+
+
+class TestTrackingDocs:
+    """What keeps the reviewer's resolved thread shut, and which issue tracks
+    a finding, as the code has it since 0.3.0 was merged in."""
+
+    def test_the_readme_says_whose_tracked_in_keeps_a_resolved_thread_shut(self) -> None:
+        # Rule (b') (PRReviewer._tracked_by_writer, X2): someone else who can
+        # answer, not the PR's author, edited by nobody else, after the
+        # reviewer's latest "defect persists" reply. The PR author's link is
+        # reopened over (tests/test_hold_audit.py, TestTrackedInReplyHold).
+        bullet = _readme_bullet("- **De-duplicate:**")
+        (sentence,) = [s for s in _sentences(bullet) if "unresolves its own resolved thread" in s]
+        for part in (
+            "someone else who can answer (not the PR's author)", "nobody else edited",
+            "after Answerable's latest *defect persists* reply there", "(docs/REFERENCE.md#issue-links)",
+        ):
+            assert part in sentence, sentence
+
+    def test_the_reopen_rule_in_the_reference_says_whose_link_holds(self) -> None:
+        dedupe = " ".join(_section(DOCS["docs/REFERENCE.md"], "## Dedupe against existing feedback").split())
+        bullet = dedupe[dedupe.index("- **A bug that repeats one of the reviewer's own resolved threads**"):]
+        assert (
+            "a `tracked in` reply by someone else who can answer, not the pull request's author, that "
+            "nobody else edited, posted after the reviewer's latest *defect persists* reply"
+        ) in bullet, bullet
+
+    @pytest.mark.parametrize("title, path", [("Typo", "a.py"), ("Race in cache", "cache.py")])
+    def test_the_upgrade_notes_name_the_title_words_a_persons_issue_needs(self, title: str, path: str) -> None:
+        # 0.3.0's matcher (_issue_names) took such an issue; the merged one
+        # also needs two words of the title beyond its path's (_issue_matches).
+        from answerable.review import PRReviewer, ReviewFinding
+
+        finding = ReviewFinding(file=path, line=1, severity="bug", title=title, description="d", fix_plan="f")
+        issue = {"title": f"AI Review: {title}", "body": f"Seen in {path}.", "labels": [{"name": "ai-review"}]}
+        assert PRReviewer._issue_names(finding, issue)
+        assert not PRReviewer._issue_matches(finding, issue)
+        upgrade = " ".join(_section(DOCS["docs/REFERENCE.md"], "### From 0.3.0: fewer things hold a finding back").split())
+        item = upgrade[upgrade.index("- **Tracking issues need who opened them.**"):]
+        item = item[:item.index(" - ", 2)]
+        assert "An issue a person opened must also hold two words of the finding's title" in item, item
+        assert "*Typo*, or *Race in cache* in `cache.py`" in item, item
+        assert "can be tracked only by an issue the reviewer opened for it" in item, item
+
+    def test_every_summary_of_the_issue_rule_names_the_title_words(self) -> None:
+        readme = _readme_bullet("- **De-duplicate:**")
+        assert (
+            "it names the file and has the same title, and, when a person opened it, holds two words "
+            "of that title that aren't words of the file's path"
+        ) in readme, readme
+        rules = " ".join(_section(DOCS["docs/REFERENCE.md"], "## De-duplication rules").split())
+        first = rules[rules.index("- a finding is dropped when an open GitHub issue tracks it"):]
+        first = first[:first.index(" - ", 2)]
+        assert "when a person opened it, holds two words of its title that aren't words of the file's path" in first
+
+    def test_the_disputed_threads_table_says_what_a_resolve_does_under_has_reply(self) -> None:
+        # Under has-reply a resolve also needs a stated answer, and the
+        # "Dispute not accepted" reply no longer offers to resolve (policy).
+        from answerable.policy import GatePolicy
+
+        assert "resolve the thread" in GatePolicy().rejected_reply("r")
+        assert "resolve the thread to overrule" not in GatePolicy(resolvers="has-reply").rejected_reply("r")
+        section = _section(DOCS["docs/REFERENCE.md"], "### Disputed threads")
+        (row,) = [line for line in section.splitlines() if line.startswith("| Is contradicted by the code |")]
+        assert (
+            "fails until someone answers again or, under the default [`resolvers: can-answer`](#gate-policy), "
+            "resolves the thread (under `has-reply` a resolve also needs a new answer)"
+        ) in row, row
+
+    @pytest.mark.parametrize("claim", [
+        "or a `tracked in` reply by someone who can answer, keeps it shut",
+        "or a `tracked in` reply by someone who can answer posted after",
+        "the reply check fails until someone answers again or resolves the thread",
+    ])
+    def test_no_doc_says(self, claim: str) -> None:
+        for name, text in DOCS.items():
+            assert claim not in " ".join(text.split()), name
+
+
 class TestPinnedInstallDocs:
     """What the action's install pins (action.yml, constraints.txt), never said
     more broadly than it is: the interpreter and its pip follow python-version."""
