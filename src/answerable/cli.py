@@ -354,20 +354,22 @@ def _report_unanswered(
         _annotate("error", f"{len(messages) - len(shown)} more unanswered finding(s): see the log.")
 
 
-def _report_unreviewed(unreviewed: object, log: logging.Logger, report: RunReport) -> None:
-    """Name the files the size limits kept from a full review.
+def _report_unreviewed(unreviewed: object, log: logging.Logger, report: RunReport) -> bool:
+    """Name the files the size limits kept from a full review; return whether
+    there were any.
 
     A run that finds nothing posts nothing, so this is the only sign that such
     a pull request wasn't read in full: a log line naming every file, and an
     annotation and a job summary line naming the first few.
     """
     if not isinstance(unreviewed, Unreviewed):
-        return
+        return False
     note = unreviewed_note(unreviewed)
     if not note:
-        return
+        return False
     log.warning("%s", unreviewed_note(unreviewed, cap=None))
     report.annotate("warning", "unreviewed", _ascii(note), note=f"**Answerable:** {note}")
+    return True
 
 
 def _log_ignored_files(log: logging.Logger, report: RunReport) -> None:
@@ -1254,12 +1256,18 @@ def _load_gitattributes(
     return GitAttributes.parse(text)
 
 
-def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
+def _note_coverage(
+    result: Any, log: logging.Logger, report: RunReport, *, size_reported: bool = False,
+) -> None:
     """Record what the review did not read, and warn when it is not the whole diff.
 
     Never fails the run.  One warning when ``include_paths`` left out more
     than half of the changed files, another when files were left out or cut
-    short for size or for lack of a diff.
+    short for size or for lack of a diff.  With *size_reported*
+    (:func:`_report_unreviewed` named the files the size limits left out or
+    cut short), that warning names only the other reasons, as the review
+    body's line does (``review._unreviewed_body_note``), and there is none
+    when no other reason is left; the record still counts every file.
     """
     coverage = getattr(result, "coverage", None)
     if not isinstance(coverage, Coverage):
@@ -1285,11 +1293,17 @@ def _note_coverage(result: Any, log: logging.Logger, report: RunReport) -> None:
     if coverage.complete:
         return
     limits = {"size", "max-files"}
+    truncated = coverage.truncated
+    if size_reported:
+        reasons = {reason: n for reason, n in reasons.items() if reason not in limits}
+        truncated = []
     parts = [f"{REASON_TEXT[reason]}: {n}" for reason, n in reasons.items() if reason in OMIT_REASONS]
-    if coverage.truncated:
-        parts.append(f"reviewed in part: {len(coverage.truncated)}")
+    if truncated:
+        parts.append(f"reviewed in part: {len(truncated)}")
+    if not parts:
+        return
     message = f"The review did not read every changed file in full ({', '.join(parts)})."
-    if coverage.truncated or limits & reasons.keys():
+    if truncated or limits & reasons.keys():
         message += " Raise max-diff-chars or max-files, or set max-shards above 1, to review more."
     if {"no-patch", "file-name", "api-limit"} & reasons.keys():
         message += " GitHub gave no diff for some files, so they were not reviewed."
@@ -1374,7 +1388,7 @@ def _run(
     if isinstance(unreviewed, Unreviewed):
         report.files_left_out = len(unreviewed.omitted)
         report.files_cut_short = len(unreviewed.cut)
-    _report_unreviewed(unreviewed, log, report)
+    size_reported = _report_unreviewed(unreviewed, log, report)
     if report.exports is not None and report.exports.wants_findings:
         report.ledger = FindingsLedger.of_review(result)
     disputed_matches = _disputed_matches(result)
@@ -1431,7 +1445,7 @@ def _run(
         log.info("Fix check found %d dispute(s) that the code contradicts", len(rejected))
     _note_trusted_file_edits(result, log, report)
     _note_sensitive_paths(result, settings, log, report)
-    _note_coverage(result, log, report)
+    _note_coverage(result, log, report, size_reported=size_reported)
     _note_incomplete(result, log, report)
     _note_rewritten(reviewer, report)
 

@@ -1136,8 +1136,10 @@ A posted review names the files the size limits left out or cut short in a *Not 
 ([Files not fully reviewed](#files-not-fully-reviewed)), and the others on a line such as
 `**Not reviewed:** 2 files (lockfiles: 1, no diff from GitHub: 1): …`, naming up to 10 files. Without the note,
 that line names the size-limit files too, with a `**Reviewed in part:**` line when files were cut short. The job
-summary lists the files and the reason for each. When files were not reviewed or reviewed in part, the run warns
-once; this fails the run only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)). When the rules leave out
+summary lists the files and the reason for each. When files were not reviewed or reviewed in part, the run warns:
+the *Not fully reviewed* warning names the files the size limits left out or cut short, and one more warning counts
+the files not reviewed for any other reason. Without that note, as in a [local review](#local-review), the one warning
+counts them all. This fails the run only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)). When the rules leave out
 every changed file, no session starts and the summary says so.
 
 GitHub refuses the diff of a pull request over 300 files or 20,000 lines (HTTP 406). The run then builds the diff

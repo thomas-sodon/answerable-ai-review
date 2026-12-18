@@ -22,6 +22,7 @@ from answerable import __version__
 from answerable import cli as review_pr_mod
 from answerable.github import GitHubError
 from answerable.markers import _ALL_COMMENT_TERMINAL_MARKERS
+from answerable.report import RunReport
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
@@ -36,6 +37,7 @@ from answerable.review import (
     UnrepliedComments,
     _parse_overflow_ack,
 )
+from answerable.scope import Coverage
 from answerable.sdk import QueryResult, QueryUsage, RunStats
 from answerable.settings import Settings
 from answerable.shard import Unreviewed
@@ -61,6 +63,7 @@ class FakeResult:
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
+    coverage: object = None
 
 
 @dataclass
@@ -1443,6 +1446,76 @@ class TestFilesNotFullyReviewed:
         assert self.summary.read_text().startswith("Earlier step\n")
         assert (record["files_left_out"], record["files_cut_short"]) == (1, 1)
 
+    @pytest.mark.parametrize("argv", [(), ("--dry-run",)])
+    def test_the_size_limits_are_warned_about_once(
+        self, argv: tuple[str, ...], tmp_path: Path,
+        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # The *Not fully reviewed* note names the files the size limits left
+        # out or cut short (integration design 2.6); the coverage warning
+        # would say the same again, so it is left out.  The record still
+        # counts them.
+        path = tmp_path / "run.json"
+        coverage = Coverage(files=3, omitted=[("big.py", "size")], truncated=["huge.py"])
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=coverage)
+        code = TestRunRecord._main(path, *argv, result=result)  # type: ignore[arg-type]
+
+        assert code == 0
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::Not fully reviewed") == 1
+        summary = self.summary.read_text()
+        assert summary.count("Left out: `big.py`. Cut short: `huge.py`.") == 1
+        for text in (out, caplog.text, summary):
+            assert "did not read every changed file" not in text
+        record = json.loads(path.read_text())
+        assert record["not_reviewed"] == {"size": 1}
+        assert (record["omitted_files"], record["truncated_files"]) == (1, 1)
+        assert (record["files_left_out"], record["files_cut_short"]) == (1, 1)
+        assert record["coverage_complete"] is False
+
+    def test_the_coverage_warning_names_only_the_other_reasons(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        path = tmp_path / "run.json"
+        coverage = Coverage(
+            files=4, omitted=[("big.py", "size"), ("bin.dat", "no-patch")], truncated=["huge.py"],
+        )
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=coverage)
+        TestRunRecord._main(path, result=result)  # type: ignore[arg-type]
+
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::Not fully reviewed") == 1
+        (line,) = [ln for ln in out.splitlines() if "did not read every changed file" in ln]
+        assert "(no diff from GitHub: 1)." in line
+        assert "GitHub gave no diff for some files" in line
+        assert "size limits" not in line and "reviewed in part" not in line and "max-diff-chars" not in line
+        assert caplog.text.count("did not read every changed file") == 1
+        assert json.loads(path.read_text())["not_reviewed"] == {"size": 1, "no-patch": 1}
+
+    def test_the_coverage_warning_names_the_size_limits_without_the_note(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # Without 0.3.0's note (the result's Unreviewed names no file), the
+        # coverage warning names the size limits itself.
+        coverage = Coverage(files=2, omitted=[("big.py", "size")])
+        TestRunRecord._main(tmp_path / "run.json", result=FakeResult("s", [], coverage=coverage))  # type: ignore[arg-type]
+
+        out = capsys.readouterr().out
+        assert "Not fully reviewed" not in out
+        (line,) = [ln for ln in out.splitlines() if "did not read every changed file" in ln]
+        assert "(over the size limits: 1)." in line and "max-diff-chars" in line
+
+    def test_a_local_review_still_names_the_size_limits(self, caplog: pytest.LogCaptureFixture) -> None:
+        # _finish_local prints no *Not fully reviewed* note, so its coverage
+        # warning (size_reported left False) still says the size limits.
+        result = FakeResult("s", [], unreviewed=self.UNREVIEWED, coverage=Coverage(
+            files=2, omitted=[("big.py", "size")], truncated=["huge.py"],
+        ))
+        with caplog.at_level(logging.WARNING):
+            review_pr_mod._note_coverage(result, logging.getLogger("t"), RunReport(mode="local"))
+        assert "(over the size limits: 1, reviewed in part: 1)" in caplog.text
+        assert "max-diff-chars" in caplog.text
+
     def test_clean_run_posts_nothing(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """From the diff to the exit code, with only GitHub and Claude faked."""
         def file(name: str, size: int) -> str:
@@ -1469,6 +1542,8 @@ class TestFilesNotFullyReviewed:
         # files that steer CI names yarn.lock on its own line: C1.)
         (note,) = [line for line in out.splitlines() if "Not fully reviewed" in line]
         assert "yarn.lock" not in note
+        # Said once: the coverage warning does not repeat it (2.6).
+        assert "did not read every changed file" not in out
 
     def test_passed_on_for_the_review_body(self) -> None:
         with (
