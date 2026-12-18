@@ -257,6 +257,97 @@ def test_a_wrong_could_not_prove_gets_a_reply_and_opens_no_issue() -> None:
     assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
 
 
+COULD_NOT_PROVE = "Could not prove this defect with a failing test."
+
+
+def _disputed(outdated: bool, resolved_by: str | None = None) -> tuple[dict[str, Any], MagicMock]:
+    """A writer's "Could not prove" on the reviewer's own thread, resolved by
+    *resolved_by* (the PR's author has read access) or left open."""
+    node = _node(("dev", COULD_NOT_PROVE))
+    node["isOutdated"] = outdated
+    host = _host(node)
+    host.get_permission.side_effect = {"dev": "write", "stranger": "none", "pr-author": "read"}.__getitem__
+    if resolved_by is not None:
+        node.update(isResolved=True, resolvedBy={"__typename": "User", "login": resolved_by})
+    return node, host
+
+
+def _notes(host: MagicMock) -> list[str]:
+    """The markers the reviewer's replies start with, in order."""
+    markers = (_DISPUTE_REJECTED_MARKER, _DISPUTE_ACCEPTED_MARKER, _DEFECT_PERSISTS_MARKER, "Tracked in #")
+    bodies = [c.args[2] for c in host.reply_to_review_comment.call_args_list]
+    return [next((m for m in markers if b.startswith(m)), b[:20]) for b in bodies]
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("resolver", ["pr-author", "stranger"])
+def test_a_wrong_dispute_someone_who_cant_answer_resolved_is_judged_as_on_the_open_thread(
+    resolver: str, outdated: bool,
+) -> None:
+    # Their resolve counts for nothing (D8 case 1), so it doesn't keep the fix
+    # check from judging the dispute (S3): the reviewer says the code
+    # contradicts it, the thread is open and needs an answer again, and the
+    # bug found again opens no issue (D-4: judged this run), as when the
+    # thread was left open.
+    seen = {}
+    for who in (None, resolver):
+        node, host = _disputed(outdated, resolved_by=who)
+        _, posted, prompt = _run(host, WRONG, finding=BUG)
+        assert _shown(COULD_NOT_PROVE) in prompt
+        host.create_issue.assert_not_called()
+        assert [t.thread_id for t in posted.rejected] == ["T1"]
+        assert not node["isResolved"]
+        assert _why(host) is not None
+        seen[who] = (
+            len(posted.skipped), len(posted.reopened), posted.posted, posted.disputed, _notes(host),
+        )
+    rejected = [_DISPUTE_REJECTED_MARKER]
+    assert seen[None] == seen[resolver] == (
+        (0, 1, [], [], [*rejected, _DEFECT_PERSISTS_MARKER]) if outdated else (1, 0, [], [], rejected)
+    )
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("resolver", ["pr-author", "stranger"])
+def test_a_right_dispute_someone_who_cant_answer_resolved_is_accepted_as_on_the_open_thread(
+    resolver: str, outdated: bool,
+) -> None:
+    # The reviewer's own resolve replaces theirs, so its accepted note holds
+    # the bug found again by (a'), on this run and the next; no issue.
+    node, host = _disputed(outdated, resolved_by=resolver)
+    _, posted, prompt = _run(host, RIGHT, finding=BUG)
+    assert _shown(COULD_NOT_PROVE) in prompt
+    assert node["isResolved"]
+    assert node["resolvedBy"]["login"] == "reviewer[bot]"
+    assert _notes(host) == [_DISPUTE_ACCEPTED_MARKER]
+    assert [t.thread_id for t in posted.resolved] == ["T1"]
+    assert (len(posted.skipped), posted.reopened, posted.posted, posted.disputed) == (1, [], [], [])
+    host.create_issue.assert_not_called()
+    assert _why(host) is None
+    _, again, prompt = _run(host, finding=BUG)
+    assert prompt == ""
+    assert (len(again.skipped), again.reopened, again.posted, again.audited) == (1, [], [], [])
+    host.create_issue.assert_not_called()
+
+
+@pytest.mark.parametrize("fails", ["unresolve", "resolve"])
+def test_a_right_dispute_someone_who_cant_answer_resolved_says_nothing_when_github_refuses(fails: str) -> None:
+    node, host = _disputed(False, resolved_by="pr-author")
+    if fails == "unresolve":
+        host.unresolve_review_thread.side_effect = None
+        host.unresolve_review_thread.return_value = False
+    else:
+        host.resolve_review_thread.side_effect = None
+        host.resolve_review_thread.return_value = False
+    _, posted, _ = _run(host, RIGHT, finding=BUG)
+    assert [t.thread_id for t in posted.unresolvable] == ["T1"]
+    assert posted.resolved == []
+    assert _DISPUTE_ACCEPTED_MARKER not in _notes(host)
+    host.create_issue.assert_not_called()
+    # Still resolved by the PR's author, or open again: the dispute stands.
+    assert node["isResolved"] is (fails == "unresolve")
+
+
 def test_a_thread_unresolved_after_an_accepted_dispute_stays_open() -> None:
     node = _node(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED))
     host = _host(node)

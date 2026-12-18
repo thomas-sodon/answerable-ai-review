@@ -506,7 +506,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   outdated thread, unless such a reply is there. It opens an `ai-review`
   issue when the last reply on its own open thread (or one that someone who
   can't answer resolved since), by someone who can answer, starts with
-  *Could not prove this defect* (or *bug*) and a later
+  *Could not prove this defect* (or *bug*), the
+  [dispute check](docs/REFERENCE.md#disputed-threads) left it standing, and a later
   review finds it again under the same title, or when someone who can answer
   resolved its thread over *Dispute not accepted*.
   Other replies, such as "disputed: by design", don't open one. A bug that

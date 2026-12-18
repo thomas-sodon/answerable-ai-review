@@ -716,6 +716,60 @@ async def test_a_bug_the_dedupe_ties_to_a_writers_dispute_an_outsider_resolved_i
     host.unresolve_review_thread.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("verdict", ["dispute_wrong", "dispute_right"])
+async def test_the_fix_check_judges_a_writers_dispute_the_pr_author_resolved_as_on_the_open_thread(
+    verdict: str, outdated: bool,
+) -> None:
+    # The PR's author (read access) resolving the thread skips no judgment
+    # (S3): the fix check judges the dispute as on the open thread (D8 case
+    # 1), so its verdict settles it and nothing is escalated (D-4), on the
+    # dedupe's path as on the title matcher's.
+    async def run(resolved_by: str | None) -> tuple[Any, ...]:
+        node = _node(("dev", DISPUTE), resolved=resolved_by is not None, resolved_by=resolved_by)
+        node["isOutdated"] = outdated
+        host = _live_host(node)
+        host.get_pr_comment_bodies.return_value = []
+        host.get_permission.side_effect = {**PERMISSIONS, "pr-author": "read"}.__getitem__
+
+        def resolve(thread_id: str) -> bool:
+            node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "github-actions[bot]"})
+            return True
+
+        host.resolve_review_thread.side_effect = resolve
+        reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+        result = ReviewResult(findings=[replace(BUG, title="Tenant left out of the cache key")])
+        tied = QueryResult(response='{"duplicates": [{"id": 0, "existing": "T0"}]}', usage=QueryUsage())
+        judged = QueryResult(
+            response=f'{{"verdicts": [{{"id": 0, "verdict": "{verdict}", "reason": "line 3 says so"}}]}}',
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=tied):
+            await reviewer._dedupe(1, result)
+        assert len(result.disputed_matches) == 1
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=judged) as query:
+            await reviewer._check_fixed(1, result, {}, "diff --git a/a.py b/a.py\n")
+        assert query.await_count == 1
+        posted = reviewer.post_review(
+            1, [], "s", fixed=result.fixed, rejected=result.rejected, disputed_matches=result.disputed_matches,
+        )
+        host.create_issue.assert_not_called()
+        notes = [c.args[2].split(":")[0] for c in host.reply_to_review_comment.call_args_list]
+        return (
+            len(posted.skipped), len(posted.reopened), posted.posted, posted.disputed, notes,
+            node["isResolved"], _unanswered(host),
+        )
+
+    left_open, resolved = await run(None), await run("pr-author")
+    assert left_open == resolved
+    if verdict == "dispute_right":
+        assert resolved == (1, 0, [], [], ["Dispute accepted"], True, False)
+    else:
+        assert resolved[-2:] == (False, True)  # open, and needs an answer again
+        assert resolved[1] == int(outdated)
+
+
 def test_an_outsider_cannot_forge_the_reviewers_note_for_the_fix_check() -> None:
     reviewer = PRReviewer("o/r", code_host=_host())
     (thread,) = reviewer._parse_review_threads([_node(("github-actions[bot]", AUTO), ("stranger", PERSISTS))])

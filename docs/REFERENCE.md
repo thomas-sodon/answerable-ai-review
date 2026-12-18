@@ -1001,8 +1001,8 @@ candidate.
   Threads past the 60,000-character context budget are not checked and stay
   open.
 - At posting time each thread is re-checked. It is skipped if it is gone,
-  resolved, now issue-linked, matched by a finding in the same way (unless
-  disputed), or has
+  resolved (a disputed one: by someone who can answer), now issue-linked,
+  matched by a finding in the same way (unless disputed), or has
   new replies since the check (someone may have said it is not fixed). Otherwise
   it is resolved, and once GitHub confirms that, it gets a reply starting
   *"Resolved automatically: this defect is no longer present"* with the
@@ -1023,7 +1023,13 @@ candidate.
 
 When a thread's standing [answer](#what-counts-as-answered) is a dispute
 (`disputed: <reason>`, `not a bug: <reason>` and so on, or `Could not prove this
-defect`) and the thread is open, the same session checks the reason against the code:
+defect`) and the thread is open, the same session checks the reason against the code.
+A thread resolved after the dispute by someone who can't
+[answer](#who-can-answer) counts as open here, as that resolve counts for
+nothing. When the check settles the reason, the reviewer unresolves the
+thread and treats it as the open thread it was: a reason that holds up gets
+the reviewer's own resolve, and one the code contradicts leaves the thread
+open.
 
 | The reason | What happens |
 |---|---|
@@ -2736,13 +2742,16 @@ Before posting, the reviewer filters findings against the PR's current state:
   - a [dispute the reviewer accepted](#disputed-threads), until someone
     takes it back;
   - an answer that still stands on the thread, when someone who can't
-    answer resolved it: that resolve changes nothing, so the thread is
-    judged as the open thread it was.
+    answer resolved it: that resolve counts for nothing, so the thread is
+    judged as the open thread it was, and the
+    [fix check](#disputed-threads) checks a dispute on it as on that open
+    thread.
 
   A bug found again where someone who can answer resolved the thread after
   *Dispute not accepted*, or where the answer that still stands after
-  someone who can't answer resolved it disputes the finding, is escalated to
-  an issue instead (below);
+  someone who can't answer resolved it disputes the finding and the fix
+  check left that dispute standing, is escalated to an issue instead
+  (below);
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so, a link holds it as above,
@@ -2778,7 +2787,10 @@ Before posting, the reviewer filters findings against the PR's current state:
   [fix check](#disputed-threads) must have left the dispute standing this
   run. On an outdated thread only a bug is escalated; a nit or suggestion
   found again there is skipped. A thread someone who can't answer resolved
-  after the dispute counts as open here, as that resolve changes nothing. A
+  after the dispute counts as open here, as that resolve counts for
+  nothing: the fix check checks its dispute as on the open thread, and once
+  it settles it, the reviewer resolves the thread itself or leaves it open,
+  as there, and escalates nothing. A
   bug found again on the reviewer's own resolved thread whose *Dispute not
   accepted* someone who can answer overruled by resolving it is escalated
   too. The thread gets a *Tracked in #N* reply, and is left resolved if it

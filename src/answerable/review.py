@@ -3163,10 +3163,12 @@ class PRReviewer:
 
         Their resolving it counts for nothing, so the thread is judged as the
         open one it was (part (a) of :mod:`answerable.holds`): reopening it
-        would undo the answer, and a dispute that stands on it escalates a
-        finding found again as on the open thread (:meth:`_escalates`).  A
-        resolver whose permission is unread counts (the thread reopens), and
-        so does an answer that cannot be read.
+        would undo the answer, a dispute that stands on it is judged by the
+        fix check as on the open thread (:meth:`_dispute_to_judge`), and one
+        the fix check leaves standing escalates a finding found again as
+        there (:meth:`_escalates`).  A resolver whose permission is unread
+        counts (the thread reopens), and so does an answer that cannot be
+        read.
         """
         if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True):
             return False
@@ -5067,18 +5069,24 @@ class PRReviewer:
         carries a note of the reviewer's (:meth:`_has_marker_note`), and
         whether the reviewer is known or not; also on a thread someone
         unresolved after the reviewer had resolved it: the dispute is newer.
-        Not on one an issue tracks (:meth:`_thread_has_issue_link`, an unread
-        permission counting), whose links are read only once a dispute
-        stands.  One too long to show whole (:data:`_DISPUTE_CHARS`) stands
-        unjudged.
+        A resolved thread counts as open when the dispute still stands on it
+        after someone who can't answer resolved it (:meth:`_effectively_open`):
+        their resolve counts for nothing, so it does not keep the dispute
+        from being judged (rule S3), and the reviewer unresolves the thread
+        when it acts on the verdict.  Not on one an issue tracks
+        (:meth:`_thread_has_issue_link`, an unread permission counting),
+        whose links are read only once a dispute stands.  One too long to
+        show whole (:data:`_DISPUTE_CHARS`) stands unjudged.
         """
         ctx = self._ctx_or_any(ctx)
-        if thread.is_resolved or not thread.thread_id:
+        if not thread.thread_id:
             return None
         if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx)):
             return None
         dispute = self._standing_dispute(thread, ctx)
         if not dispute or len(dispute) > _DISPUTE_CHARS:
+            return None
+        if thread.is_resolved and not self._effectively_open(thread, ctx):
             return None
         if self._thread_has_issue_link(thread, unread=True):
             return None
@@ -5278,8 +5286,10 @@ class PRReviewer:
 
         A thread answered by a dispute (:meth:`_standing_dispute`) also has that
         judged, even if this run's findings match it: the review may have found
-        the defect again without knowing the reason.  It can't be called fixed
-        then.  ``dispute_right`` puts it in ``result.fixed`` too and
+        the defect again without knowing the reason.  So does one someone who
+        can't answer resolved while the dispute stands
+        (:meth:`_dispute_to_judge`).  It can't be called fixed then.
+        ``dispute_right`` puts it in ``result.fixed`` too and
         ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
         dispute stand.
 
@@ -5442,10 +5452,14 @@ class PRReviewer:
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
-        the next run to retry.  The reply is the only record that the reviewer
-        resolved the thread, which is what stops a later run from resolving it
-        again after someone unresolves it.  So when the reply fails, the thread
-        is unresolved again and left for the next run to retry both steps.
+        the next run to retry.  A rightly disputed thread that someone who
+        can't answer resolved (:meth:`_dispute_to_judge`) is unresolved before
+        that, so the resolve GitHub keeps is the reviewer's; if GitHub
+        refuses, the thread is left as it is.  The reply is the only record
+        that the reviewer resolved the thread, which is what stops a later
+        run from resolving it again after someone unresolves it.  So when the
+        reply fails, the thread is unresolved again and left for the next run
+        to retry both steps.
         Returns the threads resolved, and the threads GitHub refused to resolve
         (left open, so the caller can report them rather than pass silently).
         """
@@ -5499,6 +5513,20 @@ class PRReviewer:
                     f"\n\n{reason}"
                 )
             _check_postable(reply_body)
+            # A rightly disputed thread that someone who can't answer resolved
+            # (_dispute_to_judge) is unresolved first, so that the reviewer's
+            # own resolve is the one GitHub keeps (_settled_dispute), or the
+            # thread is the open one the reply says it left.
+            if thread.is_resolved:
+                if not self._host.unresolve_review_thread(thread.thread_id):
+                    logger.warning(
+                        "Could not unresolve the rightly disputed thread for '%s' in %s "
+                        "to resolve it again; leaving it as it is",
+                        title, thread.path,
+                    )
+                    unresolvable.append(thread)
+                    continue
+                thread.is_resolved, thread.resolved_by, thread.resolver = False, "", None
             if not leave_open and not self._host.resolve_review_thread(thread.thread_id):
                 logger.warning(
                     "Could not resolve fixed thread for '%s' in %s; leaving it open",
@@ -5555,7 +5583,9 @@ class PRReviewer:
 
         Each is looked up again in the freshly fetched *threads*, as in
         :meth:`_resolve_fixed_threads`.  Returns the threads replied on; after a
-        failed reply the dispute stands until the next run.
+        failed reply the dispute stands until the next run.  One that someone
+        who can't answer resolved (:meth:`_dispute_to_judge`) is unresolved
+        after the reply, as the open thread it was.
         """
         if not rejected:
             return []
@@ -5597,6 +5627,17 @@ class PRReviewer:
                 continue
             thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
             done.append(thread)
+            # Resolved by someone who can't answer (_dispute_to_judge): the
+            # thread is the open one it was, and now needs an answer again.
+            if thread.is_resolved:
+                if self._host.unresolve_review_thread(thread.thread_id):
+                    thread.is_resolved, thread.resolved_by, thread.resolver = False, "", None
+                else:
+                    logger.warning(
+                        "Replied to the dispute of '%s' in %s but could not unresolve "
+                        "the thread; it still needs another answer",
+                        title, thread.path,
+                    )
         return done
 
     # ------------------------------------------------------------------
@@ -6377,7 +6418,9 @@ class PRReviewer:
         it is the only finding raised again there
         (:meth:`_should_raise_again`).  Never on a thread whose dispute this
         run's fix check judged (:attr:`_judged_threads`): the reviewer's
-        verdict on it settles it.
+        verdict on it settles it.  The fix check judges the dispute on an
+        effectively open thread as on an open one (:meth:`_dispute_to_judge`),
+        so the resolve skips no judgment.
 
         A bug found again on the reviewer's own resolved thread whose
         rejection someone who can answer overruled by resolving it

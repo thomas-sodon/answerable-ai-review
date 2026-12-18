@@ -83,8 +83,9 @@ back only when one of these records carries it and keeps the gate honest:
     escalated, so this rule holds it; if the escalation fails, the thread
     is reopened.  A finding found again on the reviewer's own resolved
     thread that is effectively open (see (a)), whose standing answer
-    disputes it, is escalated too, as on the open thread it was; if that
-    fails, it is sorted as it would be there.
+    disputes it, is escalated too, as on the open thread it was, unless
+    this run's fix check judged that dispute, as it does there; if the
+    escalation fails, it is sorted as it would be there.
 
 (d) What the docs promise besides: a nit or suggestion found again on the
     reviewer's own open, outdated thread, or on its own resolved thread
