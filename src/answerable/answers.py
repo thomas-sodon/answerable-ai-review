@@ -8,14 +8,21 @@ login is nobody.
 
 Each login is looked up once per run, and every caller shares the cache.  At
 most :data:`MAX_PERMISSION_LOOKUPS` distinct logins are looked up; a login
-past that budget is *unread*, and so is one whose lookup failed.  For an
-unread login the call site says what to assume (``strict``): the value that
-leaves the finding in sight.  The replies check raises on a failed lookup
-instead (``raises``), so it fails closed with the login named.
+past that budget is *unread*, and so is one whose lookup failed.  For a login
+whose lookup failed the call site says what to assume (``strict``): 0.3.0's
+value there, which leaves the finding in sight.  The replies check raises on
+a failed lookup instead (``raises``), so it fails closed with the login named.
+
+The budget never relaxes the gate: anyone with enough accounts can push a
+login past it, which no one outside can do to an API error.  A login past the
+budget cannot answer (``budget=False``), unless the call site says that this
+reading would itself relax the gate (``budget=True``): then it takes the
+reading that keeps the finding blocking or judged.
 
 Replies that relax the gate go through :meth:`CanAnswer.counts`, which also
 needs an editor other than the author to count; replies that tighten it go
-through :meth:`CanAnswer.takes`, which reads the author alone.
+through :meth:`CanAnswer.takes`, which reads the author alone (past the
+budget, it takes).
 
 The reviewer's own replies are handled by the caller: its "defect persists"
 and "resolved automatically" replies never answer, and its Python-written
@@ -36,7 +43,7 @@ logger = logging.getLogger("answerable")
 # How the reviewer's escalation reply starts (``PRReviewer._handle_disagreements``).
 TRACKED_PREFIX = "Tracked in #"
 # Most distinct people whose permission one run reads; past it, a login is
-# unread and the call site's strict value decides.
+# unread and the call site's budget value decides (never one that relaxes).
 MAX_PERMISSION_LOOKUPS = 50
 # The permissions GitHub reports for someone who can answer.
 WRITE_PERMISSIONS = frozenset({"admin", "write"})
@@ -94,12 +101,16 @@ class CanAnswer:
         self._unread: dict[str, Unread] = {}
         self._said_budget = False
 
-    def __call__(self, who: Actor | str | None, *, strict: bool, raises: bool = False) -> bool:
-        """Whether *who* can answer; *strict* when their permission is unread.
+    def __call__(
+        self, who: Actor | str | None, *, strict: bool, budget: bool = False, raises: bool = False,
+    ) -> bool:
+        """Whether *who* can answer: *strict* when their lookup failed, and
+        *budget* when they are past the run's budget (the module docstring:
+        no, unless that reading would relax the gate at the call site).
 
         With *raises*, a failed lookup raises :class:`~answerable.github.GitHubError`
         (the replies check), and a login whose earlier lookup failed is
-        looked up again.  A login past the budget is *strict* either way.
+        looked up again.  A login past the budget is *budget* either way.
         """
         login, is_bot = _login_of(who)
         if not login:
@@ -110,7 +121,9 @@ class CanAnswer:
         if key in self._known:
             return self._known[key]
         unread = self._unread.get(key)
-        if unread == "budget" or (unread == "error" and not raises):
+        if unread == "budget":
+            return budget
+        if unread == "error" and not raises:
             return strict
         if unread is None and len(self._known) + len(self._unread) >= self._budget:
             self._unread[key] = "budget"
@@ -120,7 +133,7 @@ class CanAnswer:
                     "Read the permissions of %d people; anyone else's permission is not read "
                     "this run", self._budget,
                 )
-            return strict
+            return budget
         if self._permission is None:
             self._unread[key] = "error"
             if raises:
@@ -147,24 +160,26 @@ class CanAnswer:
             return None
         return self._unread.get(login.lower())
 
-    def counts(self, by: object, *, raises: bool = False) -> bool:
+    def counts(self, by: object, *, raises: bool = False, budget: bool = False) -> bool:
         """Whether an item written *by* (an :class:`Authorship`) may relax the gate.
 
         Its author has to be able to answer, and so does an editor other
-        than the author; an unread one does not (``strict=False``).
+        than the author; an unread one does not (``strict=False``, and
+        *budget* past the budget).
         """
         if not isinstance(by, Authorship):
             return False
-        if not self(by.author, strict=False, raises=raises):
+        if not self(by.author, strict=False, budget=budget, raises=raises):
             return False
-        return not by.edited_by_other() or self(by.editor, strict=False, raises=raises)
+        return not by.edited_by_other() or self(by.editor, strict=False, budget=budget, raises=raises)
 
-    def takes(self, by: object, *, raises: bool = False) -> bool:
+    def takes(self, by: object, *, raises: bool = False, budget: bool = True) -> bool:
         """Whether an item written *by* may tighten the gate: its author can
-        answer, or is unread (``strict=True``).  Editors are not read."""
+        answer, or is unread (``strict=True``, and *budget* past the budget).
+        Editors are not read."""
         if not isinstance(by, Authorship):
             return False
-        return self(by.author, strict=True, raises=raises)
+        return self(by.author, strict=True, budget=budget, raises=raises)
 
 
 def is_tracked_reply(body: object) -> bool:

@@ -15,7 +15,7 @@ import pytest
 from hosts import trusted, written
 
 from answerable import cli
-from answerable.answers import MAX_PERMISSION_LOOKUPS
+from answerable.answers import MAX_PERMISSION_LOOKUPS, CanAnswer
 from answerable.github import GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
@@ -1012,6 +1012,28 @@ def _why_spent(node: dict[str, Any], *read: str) -> str | None:
     return reviewer.find_unreplied_comments(1).inline_notes.get("T1")
 
 
+def test_past_the_budget_a_login_cannot_answer_unless_the_site_says_otherwise() -> None:
+    # X5: a login past the budget reads as "cannot answer" (budget=False),
+    # whatever the site assumes for a failed lookup (strict); a site where
+    # that reading would itself relax the gate passes budget=True.  A failed
+    # lookup keeps the site's strict value, as in 0.3.0.
+    def permission(login: str) -> str:
+        if login == "broken":
+            raise GitHubError("HTTP 502")
+        return "write"
+
+    authors = CanAnswer(permission, budget=1)
+    assert authors("broken", strict=True) is True
+    assert authors("broken", strict=False, budget=True) is False
+    assert authors.unread("broken") == "error"
+    assert authors("late", strict=True) is False
+    assert authors("late", strict=False, budget=True) is True
+    assert authors.unread("late") == "budget"
+    late = written(Actor("late", False))
+    assert (authors.counts(late), authors.counts(late, budget=True)) == (False, True)
+    assert (authors.takes(late), authors.takes(late, budget=False)) == (True, False)
+
+
 def test_past_the_budget_a_reopened_still_counts_in_the_replies_check() -> None:
     assert _why_spent(_node(("dev", FIX)), "dev") is None
     # A tightening reply takes the strict value, True (A3 REOPENS).
@@ -1119,3 +1141,4 @@ def test_a_reopened_counts_by_its_author_whoever_edited_it() -> None:
     why = _why(_edited(_node(("dev", FIX)), 1, "stranger"))
     assert why is not None and "@stranger edited it" in why
     assert _why(_edited(_node(("dev", FIX)), 1, "owner")) is None
+

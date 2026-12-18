@@ -1014,25 +1014,50 @@ def test_past_the_budget_a_marker_note_brings_a_thread_into_judging(read: tuple[
     assert ("#### Dispute of thread 0 [" in prompt) is judged
 
 
-@pytest.mark.parametrize(("later", "read", "judged"), [
-    # _dispute_in: a later reply that answers or reopens by the 51st login
-    # decides (s=True), and a copy of a note by them is a note.
-    ("Fixed in abc1234", ("dev",), False),
-    ("Reopened: wrong reason", ("dev",), False),
-    (REJECTED, ("dev",), False),
-    ("Fixed in abc1234", ("dev", "lead"), True),
-    (REJECTED, ("dev", "lead"), True),
-])
-def test_past_the_budget_a_later_reply_ends_a_dispute(later: str, read: tuple[str, ...], judged: bool) -> None:
+@pytest.mark.parametrize("later", ["Fixed in abc1234", "Reopened: wrong reason", "tracked in #4", REJECTED])
+@pytest.mark.parametrize("read", [("dev",), ("dev", "lead")], ids=["past-the-budget", "read"])
+def test_past_the_budget_a_later_reply_does_not_end_a_dispute(later: str, read: tuple[str, ...]) -> None:
+    # _dispute_in (X5): a later reply that answers or reopens, a "tracked in"
+    # link, or a copy of a note, by the 51st login ends nothing: the budget
+    # never stops a judgement, or anyone with 50 accounts could keep a wrong
+    # dispute from being judged.  As when lead was read and can't answer.
     node = _node(("dev", DISPUTE), ("lead", later))
-    _, prompt = _run_spent(_host(node), WRONG, read=read)
-    assert ("#### Dispute of thread 0 [" in prompt) is judged
+    posted, prompt = _run_spent(_host(node), WRONG, read=read)
+    assert "#### Dispute of thread 0 [" in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
 
 
-def test_past_the_budget_a_dispute_does_not_count() -> None:
+@pytest.mark.parametrize("later", ["Fixed in abc1234", "Reopened: wrong reason", "tracked in #4", REJECTED])
+@pytest.mark.parametrize("read", [("dev",), ("dev", "lead")], ids=["past-the-budget", "read"])
+def test_past_the_budget_a_later_reply_stops_an_acceptance(later: str, read: tuple[str, ...]) -> None:
+    # The other way round for a right verdict: accepting resolves the thread,
+    # so anything by the 51st login stops it (X5), as it would by someone
+    # who can answer.  Read, lead can't answer and stops nothing.
+    node = _node(("dev", DISPUTE), ("lead", later))
+    host = _host(node)
+    posted, prompt = _run_spent(host, RIGHT, read=read)
+    assert "#### Dispute of thread 0 [" in prompt
+    accepted = read == ("dev", "lead")
+    assert (len(posted.resolved), _notes(host)) == ((1, [_DISPUTE_ACCEPTED_MARKER]) if accepted else (0, []))
+
+
+def test_past_the_budget_a_dispute_is_judged_but_never_accepted() -> None:
+    # X5: a dispute by the 51st login is judged, so its rejection is posted
+    # and the thread fails the reply check; it is never accepted, as that
+    # resolves the thread on the word of someone whose permission is unread.
     node = _node(("lead", DISPUTE))
-    _, prompt = _run_spent(_host(node), WRONG, read=("dev",))
-    assert "#### Dispute of thread" not in prompt
+    host = _host(node)
+    posted, prompt = _run_spent(host, WRONG, read=("dev",))
+    assert "#### Dispute of thread 0 [" in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert "code contradicts it" in (_why(host) or "")
+
+    node = _node(("lead", DISPUTE))
+    host = _host(node)
+    posted, prompt = _run_spent(host, RIGHT, read=("dev",))
+    assert "#### Dispute of thread 0 [" in prompt
+    assert (posted.resolved, _notes(host), node["isResolved"]) == ([], [], False)
 
 
 def test_an_edited_take_back_still_takes_an_accepted_dispute_back() -> None:
@@ -1042,12 +1067,13 @@ def test_an_edited_take_back_still_takes_an_accepted_dispute_back() -> None:
     assert len(posted.reopened) == 1
 
 
-def _puppets(n: int) -> tuple[dict[str, Any], MagicMock]:
-    """dev's wrong dispute on the reviewer's thread T1, then *n* "Fixed in"
-    replies by people who can't answer.  dev answered another thread first,
-    so the replies check reads dev before any of them."""
+def _puppets(n: int, body: str = "Fixed in abc1234", *, t0_first: bool = True) -> tuple[dict[str, Any], MagicMock]:
+    """dev's wrong dispute on the reviewer's thread T1, then *n* replies
+    *body* by people who can't answer.  dev also answered another thread,
+    T0, which comes first unless not *t0_first*: then the replies check
+    reads dev before any of them."""
     node = _node(("dev", DISPUTE))
-    node["comments"]["nodes"] += [{"body": "Fixed in abc1234", "author": _author(f"p{i}")} for i in range(n)]
+    node["comments"]["nodes"] += [{"body": body, "author": _author(f"p{i}")} for i in range(n)]
     other = {
         "id": "T0", "isResolved": False, "isOutdated": False, "resolvedBy": None,
         "comments": {"nodes": [
@@ -1057,7 +1083,7 @@ def _puppets(n: int) -> tuple[dict[str, Any], MagicMock]:
         ]},
     }
     host = _host(node)
-    host.get_pr_review_threads.return_value = [other, node]
+    host.get_pr_review_threads.return_value = [other, node] if t0_first else [node, other]
     host.get_permission.side_effect = lambda login: "write" if login == "dev" else "none"
     return node, host
 
@@ -1082,7 +1108,9 @@ def test_past_the_budget_a_late_change_leaves_a_rejection_standing(late: str, fi
     _, posted, _ = _run(host, present, dict(WRONG, id=1), finding=finding, between=comment)
     assert [t.thread_id for t in posted.rejected] == ["T1"]
     assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
-    assert node["isResolved"] is (late == "resolve")  # not unresolved over someone it did not read
+    # X5: a resolve by someone past the budget counts for nothing, as one by
+    # someone who can't answer, so it is undone after the rejection.
+    assert node["isResolved"] is False
     assert _why(host) is not None
 
 
@@ -1100,3 +1128,111 @@ def test_past_the_budget_a_late_change_still_stops_an_accepted_dispute(late: str
 
     _, posted, _ = _run(host, {"id": 0, "verdict": "present", "reason": ""}, dict(RIGHT, id=1), between=comment)
     assert (posted.resolved, _notes(host)) == ([], [])
+
+
+# ------------------------------------------------------------------
+# X5: the budget never relaxes the gate (m-reg3-trust-1)
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["", "late"])
+@pytest.mark.parametrize("t0_first", [True, False], ids=["T0-first", "T1-first"])
+@pytest.mark.parametrize("body", ["Fixed in abc1234", "Tracked in #12.", "Reopened: x"])
+@pytest.mark.parametrize("n", [MAX_PERMISSION_LOOKUPS, MAX_PERMISSION_LOOKUPS + 5])
+def test_answer_shaped_replies_past_the_budget_do_not_keep_a_wrong_dispute_from_being_judged(
+    n: int, body: str, t0_first: bool, late: bool,
+) -> None:
+    # m-reg3-trust-1: 50 or more accounts that can't answer each reply on the
+    # thread a writer disputed wrongly, so the review run's budget runs out
+    # there.  The newest of them used to decide (s=True), so the dispute was
+    # never judged, the bug found again was held by the thread, and the reply
+    # check (its own budget) counted the dispute: both checks passed.  Past
+    # the budget their replies end nothing (X5), so the dispute is judged and
+    # rejected, also when one more of them replies while the review runs.
+    node, host = _puppets(n, body, t0_first=t0_first)
+    t1 = 1 if t0_first else 0
+    verdicts = ({"id": 1 - t1, "verdict": "present", "reason": ""}, dict(WRONG, id=t1))
+
+    def comment() -> None:
+        node["comments"]["nodes"].append({"body": body, "author": _author("late")})
+
+    result, posted, prompt = _run(host, *verdicts, finding=BUG, between=comment if late else None)
+    assert _shown(DISPUTE, t1) in prompt
+    assert [e.thread.thread_id for e in result.rejected] == ["T1"]
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+    assert "code contradicts it" in (_why(host) or "")
+
+
+def _sock_threads(n: int) -> list[dict[str, Any]]:
+    """*n* finding-shaped threads by accounts that can't answer, each with a
+    "Fixed in" by another such account, and resolved by dev."""
+    return [{
+        "id": f"J{i}", "isResolved": True, "isOutdated": False,
+        "resolvedBy": {"__typename": "User", "login": "dev"},
+        "comments": {"nodes": [
+            {"databaseId": 100 + i, "path": "b.py", "line": 2, "body": f"\U0001f41b **Junk {i}**\n\nx",
+             "author": _author(f"sock{i}")},
+            {"body": "Fixed in abc1234", "author": _author(f"puppet{i}")},
+        ]},
+    } for i in range(n)]
+
+
+@pytest.mark.parametrize("n", [MAX_PERMISSION_LOOKUPS, MAX_PERMISSION_LOOKUPS + 5])
+def test_a_writer_pushed_past_the_budget_by_other_threads_still_has_the_wrong_dispute_judged(n: int) -> None:
+    # The fix check reads the puppets on the threads before T1, so dev, who
+    # disputed T1 wrongly, is past the review run's budget; the reply check
+    # reads dev first (the resolves) and would count the dispute.  Past the
+    # budget a dispute stands to be judged (X5), and its rejection is posted.
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [*_sock_threads(n), node]
+    host.get_permission.side_effect = lambda login: "write" if login == "dev" else "none"
+    result, posted, prompt = _run(host, WRONG, finding=BUG)
+    assert [e.thread.thread_id for e in result.rejected] == ["T1"]
+    assert _shown(DISPUTE) in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert "code contradicts it" in (_why(host) or "")
+
+
+@pytest.mark.parametrize(("replies", "resolver", "read"), [
+    pytest.param((("dev", DISPUTE),), "lead", ("dev",), id="resolver-past-the-budget"),
+    pytest.param((("dev", DISPUTE), ("lead", "Reopened: x")), "stranger", ("dev", "stranger"),
+                 id="reopened-past-the-budget"),
+    pytest.param((("dev", DISPUTE),), "stranger", ("stranger",), id="disputer-past-the-budget"),
+])
+def test_past_the_budget_a_resolved_thread_still_has_its_dispute_judged(
+    replies: tuple[tuple[str, str], ...], resolver: str, read: tuple[str, ...],
+) -> None:
+    # _effectively_open for the fix check (X5): a resolver past the budget
+    # counts as someone who can't answer, and so does a "reopened" by such a
+    # person, while a dispute by one stands, so the dispute on the thread left
+    # effectively open is judged.  The rejection is posted and the resolve
+    # undone (it counts for nothing), so the thread fails the reply check.
+    node = _node(*replies)
+    _resolve(node, resolver)
+    host = _host(node)
+    posted, prompt = _run_spent(host, WRONG, read=read)
+    assert "#### Dispute of thread 0 [" in prompt
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert node["isResolved"] is False
+    assert "code contradicts it" in (_why(host) or "")
+
+
+def test_past_the_budget_a_note_brings_a_thread_into_judging_but_not_into_an_acceptance() -> None:
+    # D-2 scope: a note by the 51st login brings a thread whose root is not a
+    # finding into judging (main's s=True), and a right verdict on it is not
+    # acted on: accepting resolves the thread, which their note must not
+    # allow (X5).  With lead read (and able to answer), it is accepted.
+    persists = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{FINDING}"
+    for read, accepted in ((("dev",), False), (("dev", "lead"), True)):
+        node = _node(("lead", persists), ("dev", DISPUTE), root="Is this right?", by="stranger")
+        host = _host(node)
+        if accepted:
+            host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "read"
+            posted, prompt = _run(host, RIGHT)[1:]
+        else:
+            posted, prompt = _run_spent(host, RIGHT, read=read)
+        assert "#### Dispute of thread 0 [" in prompt
+        assert (len(posted.resolved), _notes(host)) == ((1, [_DISPUTE_ACCEPTED_MARKER]) if accepted else (0, []))

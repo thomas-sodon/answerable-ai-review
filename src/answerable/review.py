@@ -3026,6 +3026,7 @@ class PRReviewer:
 
     def _thread_has_issue_link(
         self, thread: ReviewThread, ctx: TrustContext | None = None, *, unread: bool = False,
+        budget: bool = False,
     ) -> bool:
         """Return ``True`` if a comment on *thread* says an issue tracks it
         (:func:`_names_issue`: a stated "tracked in <ref>", not a mention).
@@ -3041,8 +3042,9 @@ class PRReviewer:
         Without it, 0.3.0's reading, for the threads the fix check leaves
         alone: any comment but the reviewer's finding and its notes, by
         someone who may answer (:class:`~answerable.answers.CanAnswer`,
-        *unread* when their permission is unread), or a bot's reply that it
-        opened the issue (:data:`_ESCALATION_NOTE`).
+        *unread* when their lookup failed and *budget* when they are past the
+        run's budget), or a bot's reply that it opened the issue
+        (:data:`_ESCALATION_NOTE`).
         """
         if ctx is not None:
             return any(
@@ -3054,7 +3056,7 @@ class PRReviewer:
         return any(
             _names_issue(body) and (
                 (author.endswith("[bot]") and _ESCALATION_NOTE in body)
-                or self._answerers(author, strict=unread)
+                or self._answerers(author, strict=unread, budget=budget)
             )
             for body, author in [(thread.body or "", thread.root_login()), *thread.reply_logins()]
             if not _AI_FINDING_RE.match(body)
@@ -3145,22 +3147,25 @@ class PRReviewer:
         return None
 
     def _resolver_answers(
-        self, thread: ReviewThread, ctx: TrustContext, *, strict: bool, raises: bool = False,
+        self, thread: ReviewThread, ctx: TrustContext, *, strict: bool, budget: bool = False,
+        raises: bool = False,
     ) -> bool:
         """``ResolverCounts(T, s)``: whether resolved *thread* was resolved by
         the reviewer, or by someone who can answer
-        (:class:`~answerable.answers.CanAnswer`; *strict* when their
-        permission is unread, and with *raises* a failed lookup raises
-        :class:`~answerable.github.GitHubError`).  GitHub not saying who
-        resolved it is no."""
+        (:class:`~answerable.answers.CanAnswer`; *strict* when their lookup
+        failed, *budget* when they are past the run's budget, and with
+        *raises* a failed lookup raises :class:`~answerable.github.GitHubError`).
+        GitHub not saying who resolved it is no."""
         if not thread.is_resolved:
             return False
         if thread.resolved_by == _REVIEWER_LOGIN or ctx.is_reviewer(thread.resolver):
             return True
         who: Actor | str = thread.resolver if thread.resolver is not None else thread.resolved_by
-        return self._answerers(who, strict=strict, raises=raises)
+        return self._answerers(who, strict=strict, budget=budget, raises=raises)
 
-    def _effectively_open(self, thread: ReviewThread, ctx: TrustContext, *, strict: bool = True) -> bool:
+    def _effectively_open(
+        self, thread: ReviewThread, ctx: TrustContext, *, strict: bool = True, stands: bool = False,
+    ) -> bool:
         """Whether resolved *thread* was answered before someone who can't
         answer resolved it (0.3.0's ``_answer_stands``).
 
@@ -3173,11 +3178,19 @@ class PRReviewer:
         counts (the thread reopens) when *strict*, as it does everywhere but
         the posting-time check of a rejection (:meth:`_judged_dispute_stands`);
         an answer that cannot be read counts either way.
+
+        Past the run's budget (X5: the budget never relaxes the gate), a
+        resolver counts and an answer does not, so a bug found again reopens
+        the thread and a dispute is not accepted.  With *stands*, for the fix
+        check choosing what to judge and the posting-time check of a
+        rejection (:meth:`_dispute_to_judge`), the other way round: such a
+        resolver does not count, and their answer does and their "reopened"
+        does not, so the dispute is judged and its rejection posted.
         """
-        if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=strict):
+        if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=strict, budget=not stands):
             return False
         try:
-            return self._is_audited(thread) and self._unanswered_reason(thread, ctx) is None
+            return self._is_audited(thread) and self._unanswered_reason(thread, ctx, budget=stands) is None
         except GitHubError:
             return False
 
@@ -3190,7 +3203,8 @@ class PRReviewer:
         decides.
         """
         logins = [(body, by, by.author.login if by.author is not None else "") for body, by in replies]
-        return self._dispute_in(logins, ctx) is not None
+        # Settling relaxes: past the run's budget nothing stands (X5).
+        return self._dispute_in(logins, ctx, stands=False) is not None
 
     def _settled_dispute(self, thread: ReviewThread, ctx: TrustContext) -> str | None:
         """The reviewer's dispute note that settles resolved *thread*, or ``None``.
@@ -4985,17 +4999,19 @@ class PRReviewer:
             )
         return self._viewer_ctx
 
-    def _takes(self, by: Authorship, login: str = "", *, raises: bool = False) -> bool:
+    def _takes(self, by: Authorship, login: str = "", *, raises: bool = False, budget: bool = True) -> bool:
         """Whether a reply written *by* may tighten the gate
         (:meth:`~answerable.answers.CanAnswer.takes`: its author can answer,
-        or their permission is unread); read by *login* when who wrote it is
-        not known otherwise, which only ever tightens more."""
+        or their permission is unread; *budget* past the run's budget); read
+        by *login* when who wrote it is not known otherwise, which only ever
+        tightens more."""
         if by.author is None and login:
-            return self._answerers(login, strict=True, raises=raises)
-        return self._answerers.takes(by, raises=raises)
+            return self._answerers(login, strict=True, budget=budget, raises=raises)
+        return self._answerers.takes(by, raises=raises, budget=budget)
 
     def _is_reviewer_note(
-        self, body: str, by: Authorship, ctx: TrustContext, *, strict: bool, login: str = "",
+        self, body: str, by: Authorship, ctx: TrustContext, *, strict: bool, budget: bool = False,
+        login: str = "",
     ) -> bool:
         """Whether *body* is one of the reviewer's notes
         (:data:`_REVIEWER_NOTE_MARKERS`) for the dispute checks (0.3.0's
@@ -5004,31 +5020,34 @@ class PRReviewer:
         Anyone can copy one, so it has to be the reviewer's own
         (:meth:`~answerable.trust.TrustContext.is_reviewer_item`), or a bot's
         (:func:`_is_bot_item`), or by someone who can answer
-        (:class:`~answerable.answers.CanAnswer`; *strict* when their
-        permission is unread).  It only ever stops a dispute from being
-        judged or escalated; it never answers a thread
+        (:class:`~answerable.answers.CanAnswer`; *strict* when their lookup
+        failed, *budget* when they are past the run's budget).  It only ever
+        stops a dispute from being judged or escalated, or brings a thread
+        into judging (:meth:`_has_marker_note`); it never answers a thread
         (:meth:`_unanswered_reason`).
         """
         if not body.startswith(_REVIEWER_NOTE_MARKERS):
             return False
         if ctx.is_reviewer_item(by) or _is_bot_item(by, login):
             return True
-        return self._answerers(by.author if by.author is not None else login, strict=strict)
+        return self._answerers(by.author if by.author is not None else login, strict=strict, budget=budget)
 
-    def _has_marker_note(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+    def _has_marker_note(self, thread: ReviewThread, ctx: TrustContext, *, stands: bool = True) -> bool:
         """Whether *thread* carries a note of the reviewer's other than "Dispute
-        not accepted" (:meth:`_is_reviewer_note`, an unread permission
-        counting): the reviewer took it up, so a dispute on it is judged
-        whoever started it (0.3.0's ``_last_reviewer_marker`` in
-        ``_dispute_to_judge``)."""
+        not accepted" (:meth:`_is_reviewer_note`, a failed lookup counting):
+        the reviewer took it up, so a dispute on it is judged whoever started
+        it (0.3.0's ``_last_reviewer_marker`` in ``_dispute_to_judge``).  A
+        note by someone past the run's budget counts when *stands* (the
+        dispute is judged), and not otherwise (it is not accepted; X5)."""
         return any(
             not body.startswith(_DISPUTE_REJECTED_MARKER)
-            and self._is_reviewer_note(body, by, ctx, strict=True, login=login)
+            and self._is_reviewer_note(body, by, ctx, strict=True, budget=stands, login=login)
             for body, by, login in _replies_with_logins(thread)
         )
 
     def _standing_dispute(
         self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
+        stands: bool = True,
     ) -> str | None:
         """Return the reply that answers *thread* by disputing it
         (:func:`_states_dispute`), or ``None``.
@@ -5038,12 +5057,15 @@ class PRReviewer:
         once: the reviewer's own reply comes after it.  ``None`` too if it
         can't be read whether that person may answer: an older dispute may
         not stand any more (:meth:`_dispute_in`; not *strict*, only someone
-        whose permission was read).
+        whose permission was read; *stands* for someone past the run's budget).
         """
-        return self._dispute_in(_replies_with_logins(thread), self._ctx_or_any(ctx), strict=strict)
+        return self._dispute_in(
+            _replies_with_logins(thread), self._ctx_or_any(ctx), strict=strict, stands=stands,
+        )
 
     def _dispute_in(
         self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext, *, strict: bool = True,
+        stands: bool = False,
     ) -> str | None:
         """:meth:`_standing_dispute` after *replies*, as ``(body, by, login)``.
 
@@ -5060,31 +5082,45 @@ class PRReviewer:
         only when it counts and a reopen only when its author can answer,
         as the reply check reads them (:meth:`_unanswered_reason`, with its
         own budget): anyone else's is passed over.
+
+        *strict* is about failed lookups (0.3.0's values).  Someone past the
+        run's budget is read so that the budget never relaxes the gate (X5):
+        with *stands* (the fix check choosing what to judge, and the
+        posting-time check of a rejection) their note, answer or reopen ends
+        nothing and their dispute stands, so it is judged and its rejection
+        posted; without it (an acceptance, :meth:`_dispute_before`) their
+        note, answer or reopen ends the dispute and their dispute does not
+        count, so nothing is accepted on their word.
         """
         for body, by, login in reversed(replies):
             if body.startswith(_REVIEWER_NOTE_MARKERS):
-                if self._is_reviewer_note(body, by, ctx, strict=strict, login=login):
+                if self._is_reviewer_note(body, by, ctx, strict=strict, budget=not stands, login=login):
                     return None
                 continue
             said = _read_reply(body)
             if said not in (REPLY_ANSWERS, REPLY_REOPENS):
                 continue
+            disputes = said == REPLY_ANSWERS and _states_dispute(body)
+            # Past the budget: with *stands* only a dispute decides (and is
+            # it); without, any reply decides (and its dispute does not count).
+            budget = disputes or not stands
             if strict:
-                decides = self._takes(by, login)
+                decides = self._takes(by, login, budget=budget)
             elif by.author is None and login:
-                decides = self._answerers(login, strict=False)
+                decides = self._answerers(login, strict=False, budget=budget)
             elif said == REPLY_ANSWERS:
-                decides = self._answerers.counts(by)
+                decides = self._answerers.counts(by, budget=budget)
             else:
-                decides = self._answerers(by.author, strict=False)
+                decides = self._answerers(by.author, strict=False, budget=budget)
             if decides:
-                if said == REPLY_ANSWERS and _states_dispute(body) and self._answerers.counts(by):
+                if disputes and self._answerers.counts(by, budget=stands):
                     return body
                 return None
         return None
 
     def _dispute_to_judge(
         self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
+        stands: bool = True,
     ) -> str | None:
         """Return the dispute on open *thread* that the fix check is to judge, or ``None``.
 
@@ -5103,21 +5139,29 @@ class PRReviewer:
         show whole (:data:`_DISPUTE_CHARS`) stands unjudged.
 
         Not *strict* (:meth:`_judged_dispute_stands`, for a rejection), a
-        reply, resolve or issue link by someone whose permission is unread
-        counts as one by someone who can't answer, as in the reply check:
-        it does not end the dispute.  The scope above stays as it is.
+        reply, resolve or issue link by someone whose lookup failed counts as
+        one by someone who can't answer, as in the reply check: it does not
+        end the dispute.  The scope above stays as it is.
+
+        Someone past the run's budget never relaxes the gate (X5).  With
+        *stands*, the fix check's reading and the rejection's, their reply,
+        note, resolve or issue link ends nothing and their dispute stands
+        (:meth:`_dispute_in`, :meth:`_effectively_open`), so anyone with 50
+        accounts can neither keep a dispute from being judged nor void its
+        rejection.  Without it, the acceptance's reading, anything of theirs
+        stops the dispute from being accepted.
         """
         ctx = self._ctx_or_any(ctx)
         if not thread.thread_id:
             return None
-        if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx)):
+        if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx, stands=stands)):
             return None
-        dispute = self._standing_dispute(thread, ctx, strict=strict)
+        dispute = self._standing_dispute(thread, ctx, strict=strict, stands=stands)
         if not dispute or len(dispute) > _DISPUTE_CHARS:
             return None
-        if thread.is_resolved and not self._effectively_open(thread, ctx, strict=strict):
+        if thread.is_resolved and not self._effectively_open(thread, ctx, strict=strict, stands=stands):
             return None
-        if self._thread_has_issue_link(thread, unread=strict):
+        if self._thread_has_issue_link(thread, unread=strict, budget=not stands):
             return None
         return dispute
 
@@ -5628,15 +5672,17 @@ class PRReviewer:
         judged this run (:attr:`_judged_threads`), so nothing else would act
         on it, and anyone who can comment could otherwise void the verdict.
 
-        Someone whose permission is unread (past the run's budget, or a
-        failed lookup) voids it only when *strict*, as for an accepted
-        dispute, whose resolve relaxes.  A rejection passes strict=False:
-        the reply check, with its own budget, reads them and passes over
-        what they did if they can't answer, so it still counts the dispute;
-        otherwise 50 accounts could void the rejection.
+        Someone whose lookup failed voids it only when *strict*, as for an
+        accepted dispute, whose resolve relaxes.  A rejection passes
+        strict=False: the reply check, with its own budget, reads them and
+        passes over what they did if they can't answer, so it still counts
+        the dispute.  Someone past the run's budget never relaxes the gate
+        (X5): for an acceptance anything of theirs voids it, and for a
+        rejection nothing of theirs does (``stands``), or 50 accounts could
+        void the rejection.
         """
         judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
-        now = self._dispute_to_judge(thread, ctx, strict=strict)
+        now = self._dispute_to_judge(thread, ctx, strict=strict, stands=not strict)
         return now is not None and now == judged
 
     def _reject_disputes(
@@ -5652,8 +5698,10 @@ class PRReviewer:
         Returns the threads replied on; after a failed reply the dispute
         stands until the next run.  One that someone who can't answer
         resolved (:meth:`_dispute_to_judge`) is unresolved after the reply,
-        as the open thread it was; one resolved by someone whose permission
-        is unread is left resolved, as it may be a person who can answer.
+        as the open thread it was, and so is one resolved by someone past
+        the run's budget, who counts as someone who can't answer (X5); one
+        resolved by someone whose lookup failed is left resolved, as it may
+        be a person who can answer.
         """
         if not rejected:
             return []
@@ -5693,13 +5741,14 @@ class PRReviewer:
             done.append(thread)
             # Resolved by someone who can't answer (_dispute_to_judge): the
             # thread is the open one it was, and now needs an answer again.
-            # A resolver whose permission is unread keeps the resolve: the
-            # reply check reads them, and the rejection after it fails the
-            # thread unless they can answer.
-            if thread.is_resolved and self._resolver_answers(thread, ctx, strict=True):
+            # A resolver whose lookup failed keeps the resolve: the reply
+            # check reads them, and the rejection after it fails the thread
+            # unless they can answer.  One past the run's budget can't
+            # answer here (X5), so their resolve is undone like anyone's.
+            if thread.is_resolved and self._resolver_answers(thread, ctx, strict=True, budget=False):
                 logger.info(
                     "Replied to the dispute of '%s' in %s; left it resolved, as the "
-                    "permission of whoever resolved it was not read",
+                    "permission of whoever resolved it could not be read",
                     title, thread.path,
                 )
             elif thread.is_resolved:
@@ -7393,7 +7442,7 @@ class PRReviewer:
         """
         if unread is None:
             return self._answerers(login, strict=False, raises=True)
-        return self._answerers(login, strict=unread)
+        return self._answerers(login, strict=unread, budget=unread)
 
     def _resolver_counts(
         self, thread: ReviewThread, *, unread: bool | None = None, ctx: TrustContext | None = None,
@@ -7402,7 +7451,7 @@ class PRReviewer:
         counts: the reviewer, or someone who may answer
         (:meth:`_resolver_answers`; *unread* as in :meth:`_can_answer`)."""
         return self._resolver_answers(
-            thread, self._ctx_or_any(ctx), strict=bool(unread), raises=unread is None,
+            thread, self._ctx_or_any(ctx), strict=bool(unread), budget=bool(unread), raises=unread is None,
         )
 
     def _is_audited(self, thread: ReviewThread) -> bool:
@@ -7465,7 +7514,9 @@ class PRReviewer:
             "with write access to this repository."
         )
 
-    def _unanswered_reason(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+    def _unanswered_reason(
+        self, thread: ReviewThread, ctx: TrustContext | None = None, *, budget: bool = False,
+    ) -> str | None:
         """Say why *thread*, if it is the reviewer's to audit
         (:meth:`_is_audited`), is unanswered.
 
@@ -7489,13 +7540,18 @@ class PRReviewer:
         is the oldest entry: with no reply deciding, the thread needs an
         answer.  A permission lookup that fails raises
         :class:`~answerable.github.GitHubError`, so the gate fails closed.
+
+        Someone past the run's budget cannot answer: their resolve and answer
+        do not count, and their "reopened" does.  With *budget* the other way
+        round; only :meth:`_effectively_open` sets it, for the fix check
+        choosing what to judge, where an answered thread is judged (X5).
         """
         if not self._is_audited(thread):
             return None
         ctx = self._ctx_or_any(ctx)
         why = ""
         if thread.is_resolved:
-            if self._resolver_answers(thread, ctx, strict=False, raises=True):
+            if self._resolver_answers(thread, ctx, strict=False, budget=budget, raises=True):
                 if self.gate.resolve_answers or self._resolved_on_own_note(thread, ctx):
                     return None
                 why = "It is resolved, but no reply answers it."
@@ -7518,11 +7574,11 @@ class PRReviewer:
                 continue
             said = _read_reply(body)
             if said == REPLY_ANSWERS:
-                if self._reply_answers(body, by, ctx, raises=True):
+                if self._reply_answers(body, by, ctx, raises=True, budget=budget):
                     return None
                 why = why or self._uncounted_reason(by, login)
             elif said == REPLY_REOPENS:
-                if self._takes(by, login, raises=True):
+                if self._takes(by, login, raises=True, budget=not budget):
                     return why or vague or f"{who} reopened it."
             elif said == REPLY_NO_ANSWER:
                 vague = vague or f"The latest reply, by {who}, has no line that starts with an answer."
@@ -7782,7 +7838,7 @@ class PRReviewer:
 
     def _reply_answers(
         self, body: str, by: Authorship, ctx: TrustContext, authors: CanAnswer | None = None,
-        *, raises: bool = False,
+        *, raises: bool = False, budget: bool = False,
     ) -> bool:
         """Whether a reply on a finding's thread answers it (part A3 of the
         replies check, :meth:`_unanswered_reason`).
@@ -7796,7 +7852,7 @@ class PRReviewer:
         dispute before it answers, not the escalation.  *authors* is the
         run's :class:`~answerable.answers.CanAnswer`; *raises* makes a failed
         lookup raise :class:`~answerable.github.GitHubError` (the replies
-        check).
+        check); *budget* is what to assume past the run's budget (no).
         """
         if body.startswith(_COPY_RESET_MARKERS):
             return False
@@ -7804,7 +7860,7 @@ class PRReviewer:
             return False
         if _read_reply(body) != REPLY_ANSWERS:
             return False
-        return (authors or self._answerers).counts(by, raises=raises)
+        return (authors or self._answerers).counts(by, raises=raises, budget=budget)
 
     def _thread_unanswered(
         self, thread: ReviewThread, ctx: TrustContext, authors: CanAnswer | None = None,
