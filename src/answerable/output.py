@@ -74,9 +74,9 @@ class OutputPolicy:
 
         Refused: a suggestion holding a code fence or ``<!--``, a hidden
         character (any that cleaning removes, such as direction controls that
-        make code read differently from how it runs; tabs and line breaks are
-        fine), or a credential, and any suggestion on a sensitive path.  The
-        finding then shows its fix plan instead.
+        make code read differently from how it runs, or a carriage return;
+        tabs and line feeds are fine), or a credential, and any suggestion on
+        a sensitive path.  The finding then shows its fix plan instead.
         """
         if not isinstance(code, str) or not code.strip():
             return None
