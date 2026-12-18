@@ -1395,7 +1395,7 @@ Markdown could read as markup is put in code, with hidden characters shown as `ï
 ### Code suggestions
 
 A one-click suggestion is dropped, and the finding shows its fix plan instead, when the suggested code holds
-` ``` `, `<!--`, a credential, or a hidden character (any that cleaning removes; tabs and line breaks are fine), or
+` ``` `, `<!--`, a credential, or a hidden character (any that cleaning removes, a carriage return included; tabs and line feeds are fine), or
 when the finding is on a [sensitive path](#sensitive-paths). With verification on, it is also dropped unless the
 verifier judged it correct (see [Adversarial verification](#adversarial-verification)).
 
@@ -1959,10 +1959,11 @@ or without sharding:
 - in the review body, when a review is posted. A run with nothing to post
   doesn't post a comment for this.
 
-The last three show up to 20 names per list. Characters in these names that
-could be read as markup or as a workflow command are shown as `?`. Git quotes a
-name that holds non-ASCII or special characters, so such a file is shown by its
-`diff --git` line. The [run record](#run-record) holds the two counts.
+The last three show up to 20 names per list. Hidden characters in these names,
+and characters that could be read as markup or as a workflow command, are shown
+as `?`. Git quotes a name that holds non-ASCII or special characters, so such a
+file is shown by its `diff --git` line. The [run record](#run-record) holds the
+two counts.
 
 It is a warning: the exit code doesn't change, unless `fail-on-incomplete: true`
 ([Gate policy](#gate-policy)). To cover the files, raise
