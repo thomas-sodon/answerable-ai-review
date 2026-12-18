@@ -61,8 +61,9 @@ class ExitInputs:
     did not read the whole diff, a pass stopped at a cap, or the fix check
     left a dispute out past the permission budget; it fails only with
     ``fail_on_incomplete``, except for that last (``unjudged``), which fails
-    either way: the dispute left out still answers its thread, and the
-    budget never relaxes the gate (X5).  With ``observe`` neither findings
+    either way, and as ``failed-incomplete`` even beside posted findings:
+    the dispute left out still answers its thread, and the budget never
+    relaxes the gate (X5).  With ``observe`` neither findings
     nor an incomplete review fail the run, but ``displaced`` still does; with
     ``fail_on_new_findings`` off, posted findings do not.
     """
@@ -103,18 +104,23 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
        fails (``failed-error``).
     3. A skipped review passes (``skipped``), and so does a review whose
        verdict was carried forward (``carried-forward``).
-    4. A blocking finding posted, reopened or (dry run) about to be fails
+    4. Outside replies mode, a review whose fix check left a dispute out
+       past the permission budget (``unjudged``) fails
+       (``failed-incomplete``), whatever was posted: the dispute still
+       answers its thread, so a recipe that passes the review on
+       ``failed-findings``, leaving the findings to the replies check, must
+       not pass it (X5).
+    5. A blocking finding posted, reopened or (dry run) about to be fails
        (``failed-findings``) unless ``fail_on_new_findings`` is off; in
        replies mode a blocking unanswered finding fails
        (``failed-unanswered``), and then one on another open pull request
        at the same head commit, or another open pull request there whose
        origin differs from this one's (``withheld``).
-    5. Outside replies mode, an incomplete review fails
-       (``failed-incomplete``) only with ``fail_on_incomplete``, or when the
-       fix check left a dispute out past the permission budget (``unjudged``).
-    6. Otherwise the run passes.
+    6. Outside replies mode, an incomplete review fails
+       (``failed-incomplete``) only with ``fail_on_incomplete``.
+    7. Otherwise the run passes.
 
-    With ``observe``, what steps 4 and 5 would fail passes instead
+    With ``observe``, what steps 4 to 6 would fail passes instead
     (``observe-would-fail``); errors still fail, and so, in replies mode,
     does a pull request whose origin differs at the same head commit
     (``withheld``).  A fork's skipped review would pass the review check of
@@ -140,9 +146,13 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
             failure = Result.FAILED_UNANSWERED
         elif inputs.withheld > 0 or inputs.displaced > 0:
             failure = Result.WITHHELD
+    elif inputs.unjudged:
+        # Before findings: a recipe may pass the review on failed-findings,
+        # leaving them to the replies check, which counts this dispute (X5).
+        failure = Result.FAILED_INCOMPLETE
     elif inputs.blocking_posted > 0 and inputs.fail_on_new_findings:
         failure = Result.FAILED_FINDINGS
-    elif inputs.unjudged or (inputs.incomplete and inputs.fail_on_incomplete):
+    elif inputs.incomplete and inputs.fail_on_incomplete:
         failure = Result.FAILED_INCOMPLETE
     if failure is None:
         return ExitDecision(0, Result.PASSED)

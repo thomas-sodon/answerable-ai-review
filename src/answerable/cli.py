@@ -1637,7 +1637,10 @@ def _finish_carried_forward(
 def _note_failure(report: RunReport, decision: ExitDecision, blocking: int) -> None:
     """Name why a finished review fails, or would fail under observe.
 
-    Blocking findings win over an unusable answer, as they always have.
+    Blocking findings win over an unusable answer, as they always have.  A
+    dispute the fix check left out past the permission budget wins over
+    them (:func:`~answerable.gate.decide_exit` gives ``failed-incomplete``):
+    a workflow that passes the review on ``findings`` must still fail it.
     """
     if blocking and decision.result in (
         Result.FAILED_FINDINGS, Result.FAILED_ERROR, Result.OBSERVE_WOULD_FAIL,

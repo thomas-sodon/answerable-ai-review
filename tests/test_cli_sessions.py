@@ -7,6 +7,9 @@ review (exit 1) and a cap in a later pass (a warning).  The reviewer is mocked.
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,13 +21,14 @@ import pytest
 from answerable import cli
 from answerable.caps import SessionCapError
 from answerable.github import BranchHead
-from answerable.review import PostReviewResult, UnrepliedComments
+from answerable.review import PostReviewResult, ReviewFinding, UnrepliedComments
 from answerable.sdk import RunStats
 
 BASE_ARGV = ["answerable", "--repo", "owner/repo", "--pr", "1"]
 TOKEN = "ghs_notarealtoken1111111111111111111111"
 CHECKOUT_CONFIG = f'[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic {TOKEN}\n'
 SHA = "1234567890abcdef1234567890abcdef12345678"
+ROOT = Path(__file__).resolve().parent.parent
 
 
 @dataclass
@@ -66,11 +70,14 @@ def _main(
     result: FakeResult | None = None,
     review_error: BaseException | None = None,
     config_host: Any = None,
+    posted: list[Any] | None = None,
 ) -> Run:
     path = tmp_path / "run.json"
     reviewer = MagicMock(stats=RunStats())
     reviewer.review = AsyncMock(return_value=result or FakeResult(), side_effect=review_error)
-    reviewer.post_review.return_value = PostReviewResult(posted=[], reopened=[], filtered=[], skipped=[])
+    reviewer.post_review.return_value = PostReviewResult(
+        posted=posted or [], reopened=[], filtered=[], skipped=[],
+    )
     reviewer.find_unreplied_comments.return_value = UnrepliedComments()
     with (
         patch.object(sys, "argv", [*BASE_ARGV, "--run-record", str(path), *argv]),
@@ -85,6 +92,21 @@ def _main(
         except SystemExit as exc:
             code = int(exc.code or 0)
     return Run(code, json.loads(path.read_text()), reviewer_cls, reviewer.review)
+
+
+def _quickstart_review_check(record: dict[str, Any]) -> bool:
+    """Whether the README quickstart's review job passes on run *record*:
+    its ``jq -e`` predicate, run as written there."""
+    readme = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+    quickstart = readme[readme.index("## Quickstart"):readme.index("## Workflow recipes")]
+    match = re.search(r"jq -e '([^']+)' \"\$RUNNER_TEMP/answerable-run-review\.json\"", quickstart)
+    assert match, "the quickstart's review job reads the run record with jq -e"
+    done = subprocess.run(
+        ["jq", "-e", match.group(1)], input=json.dumps(record), text=True,
+        capture_output=True, check=False,
+    )
+    assert done.returncode in (0, 1), done.stderr
+    return done.returncode == 0
 
 
 @pytest.fixture
@@ -289,6 +311,32 @@ class TestCaps:
         failed = _main(tmp_path, "--fail-on-incomplete", result=FakeResult(incomplete=passes))
         assert (failed.code, failed.record["result"]) == (1, "failed-incomplete")
         observed = _main(tmp_path, "--observe", result=FakeResult(incomplete=passes))
+        assert (observed.code, observed.record["result"]) == (0, "observe-would-fail")
+
+    @pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+    def test_a_dispute_left_out_past_the_budget_fails_the_quickstart_beside_a_blocking_finding(
+        self, tmp_path: Path, actions: None,
+    ) -> None:
+        # The README's quickstart passes its review job on failure_reason
+        # "findings", since the replies job holds findings.  A dispute the fix
+        # check left out past the permission budget still answers its thread,
+        # so a blocking finding posted beside it must not turn its failure
+        # into "findings": the budget never relaxes the gate (X5).
+        bug = ReviewFinding(file="z.py", line=7, severity="bug", title="T", description="D", fix_plan="F")
+        alone = _main(tmp_path, posted=[bug], result=FakeResult(findings=[bug]))
+        assert (alone.code, alone.record["result"], alone.record["failure_reason"]) == (
+            1, "failed-findings", "findings",
+        )
+        assert _quickstart_review_check(alone.record) is True
+        run = _main(tmp_path, posted=[bug], result=FakeResult(findings=[bug], incomplete=["dispute check"]))
+        assert (run.code, run.record["result"], run.record["failure_reason"]) == (
+            1, "failed-incomplete", "incomplete",
+        )
+        assert run.record["blocking"] == 1
+        assert _quickstart_review_check(run.record) is False
+        observed = _main(
+            tmp_path, "--observe", posted=[bug], result=FakeResult(findings=[bug], incomplete=["dispute check"]),
+        )
         assert (observed.code, observed.record["result"]) == (0, "observe-would-fail")
 
     def test_nothing_incomplete_says_nothing(

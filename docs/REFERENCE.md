@@ -1006,7 +1006,8 @@ candidate.
   open, and their disputes stand unchecked. Once someone is past the
   [50-person budget](#who-can-answer) this run, the threads the reviewer
   started go first, and a dispute left out that way makes the review
-  incomplete (`dispute check` in `incomplete_passes`) and fails it, whatever
+  incomplete (`dispute check` in `incomplete_passes`) and fails it
+  (`failed-incomplete`, even beside blocking findings posted), whatever
   `fail-on-incomplete` says: their disputes, checked too, may be what filled
   it, and the one left out still answers its thread.
 - At posting time each thread is re-checked. It is skipped if it is gone,
@@ -1793,8 +1794,10 @@ error.
   `false`: such a review only warns. A review whose fix check left a
   [dispute](#disputed-threads) unchecked while someone was past the
   [50-person budget](#who-can-answer) (`dispute check`) fails either way,
-  with `failed-incomplete`: that dispute still answers its thread, and the
-  budget never relaxes the gate.
+  with `failed-incomplete` even when blocking findings were posted too, so a
+  workflow that passes the review on `failure_reason` `findings` still fails
+  it: that dispute still answers its thread, and the budget never relaxes
+  the gate.
 - `resolvers` (`resolvers`): `can-answer` (the default) counts a resolved
   finding thread as answered when the reviewer, or someone who
   [can answer](#who-can-answer), resolved it. `has-reply` also needs a stated
@@ -2205,8 +2208,8 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`, or a `dispute check` left out past the permission budget), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork; `observe` never relaxes the last two), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, a `dispute check`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both, and `unusable_passes` still names the passes |
+| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`, or a `dispute check` left out past the permission budget, even when blocking findings were posted too), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork; `observe` never relaxes the last two), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, a `dispute check`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both, and `unusable_passes` still names the passes. `incomplete` for a `dispute check` wins over `findings` |
 | `unusable_passes` | Passes after the review whose answer was [unusable twice](#claude-sessions): any of `verification`, `dedupe` and `fix check`, or empty. `null` in `replies` mode, for a review whose verdict was carried forward, or if the review failed first |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
@@ -2722,7 +2725,8 @@ table under [Exit codes](#exit-codes) says it does. The README's quickstart sets
 `continue-on-error` on the review step and reads the [run record](#run-record)
 instead, so that posted findings are held by the `replies` check alone and an
 answer doesn't need another review. Its `review` check still fails when the
-review, or a pass after it, broke. Pull requests from forks do not receive
+review, or a pass after it, broke, or the fix check left a dispute unchecked
+past the permission budget (`dispute check`). Pull requests from forks do not receive
 repository secrets, so the review step cannot run there; the quickstart skips
 the review job for them, and with `on-error: warn` the step passes there with
 result `error-allowed` instead of failing.

@@ -312,11 +312,17 @@ class TestBlocks:
     (ExitInputs(mode="review", skipped=True, incomplete=True, fail_on_incomplete=True), 0, Result.SKIPPED),
     # A dispute the fix check left out past the permission budget fails
     # without fail-on-incomplete (X5); observe still keeps it from failing.
+    # It wins over posted findings, which the replies check holds: a
+    # recipe that passes the review on failed-findings must still fail it.
     (ExitInputs(mode="review", incomplete=True, unjudged=True), 1, Result.FAILED_INCOMPLETE),
     (ExitInputs(mode="dry-run", incomplete=True, unjudged=True), 1, Result.FAILED_INCOMPLETE),
     (ExitInputs(mode="local", incomplete=True, unjudged=True), 1, Result.FAILED_INCOMPLETE),
     (ExitInputs(mode="review", incomplete=True, unjudged=True, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
-    (ExitInputs(mode="review", incomplete=True, unjudged=True, blocking_posted=1), 1, Result.FAILED_FINDINGS),
+    (ExitInputs(mode="review", incomplete=True, unjudged=True, blocking_posted=1), 1, Result.FAILED_INCOMPLETE),
+    (ExitInputs(mode="dry-run", incomplete=True, unjudged=True, blocking_posted=1), 1, Result.FAILED_INCOMPLETE),
+    (ExitInputs(mode="local", incomplete=True, unjudged=True, blocking_posted=1), 1, Result.FAILED_INCOMPLETE),
+    (ExitInputs(mode="review", incomplete=True, unjudged=True, blocking_posted=1, observe=True),
+     0, Result.OBSERVE_WOULD_FAIL),
     (ExitInputs(mode="review", incomplete=True, unjudged=True, blocking_posted=1, fail_on_new_findings=False),
      1, Result.FAILED_INCOMPLETE),
     # Replies mode.
