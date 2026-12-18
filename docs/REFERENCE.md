@@ -181,7 +181,11 @@ too, each as an entry of its own, and may be what made the session reach the
 cap, while the disputes it did not check still answer their threads. When the
 check was shown the same threads and disputes it would be shown if no one past
 the budget had disputed or kept a dispute standing, in the usual order, the
-budget changed nothing and the cap only warns, as within the budget.
+budget changed nothing and the cap only warns, as within the budget. With a
+[sharded](#diff-sharding) review, the parts split `max-cost-usd` and a retry
+gets what the others left, so a part stopped at that cap only warns when, as
+well, every other part was shown what it would be shown then and none was
+checked only for the disputes of people past the budget.
 
 ## Providers and gateways
 
@@ -1027,7 +1031,10 @@ candidate.
   theirs after it would end it), or would be checked in the usual order if no
   one past the budget had disputed or kept a dispute standing; or a fix check
   stopped at a cap with a dispute shown was shown anything else than it would
-  be then. The warning names each such thread, says which of the two left its
+  be then, or, stopped at `max-cost-usd` in a
+  [sharded](#diff-sharding) review, whose parts split that cap and whose
+  retries get what the others left, another part was, or a part was checked
+  only for such a dispute. The warning names each such thread, says which of the two left its
   dispute unchecked, and what clears it: someone who can answer resolving the
   thread or answering it with something other than a dispute, resolving open
   threads that need no more work so that fewer are checked before it, or
@@ -1122,7 +1129,8 @@ a dispute shown, and the budget may be why (see
 [Resolve fixed threads](#resolve-fixed-threads)), the review is incomplete
 (`dispute check`) and fails, even without
 [`fail-on-incomplete`](#gate-policy). Where it changed nothing the check was
-given, a dispute left out stands unchecked and a cap only warns, as in 0.3.0. A disputed thread is checked even
+given, its share of `max-cost-usd` in a [sharded](#diff-sharding) review
+included, a dispute left out stands unchecked and a cap only warns, as in 0.3.0. A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.

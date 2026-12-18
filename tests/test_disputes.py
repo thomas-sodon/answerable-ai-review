@@ -16,7 +16,7 @@ from hosts import trusted
 
 from answerable import cli
 from answerable.answers import MAX_PERMISSION_LOOKUPS
-from answerable.caps import SessionCapError
+from answerable.caps import CapKind, RunBudget, SessionCapError
 from answerable.gate import Result, decide_exit
 from answerable.github import GitHubError
 from answerable.identity import Actor
@@ -1783,6 +1783,120 @@ def test_a_fix_check_stopped_at_a_cap_past_the_budget_only_warns_when_the_budget
     assert _shown(SHORT, 55) in _prompt(query.await_args_list[1])
     assert result.incomplete == ["fix check"]
     assert _gate(result) == (0, Result.PASSED)
+
+
+C_DIFF = "diff --git a/c.py b/c.py\n--- a/c.py\n+++ b/c.py\n@@ -1,2 +1,3 @@\n p = 1\n+q = p\n r = 2\n"
+
+
+def _c_thread(disputer: str | None, *, by: str) -> dict[str, Any]:
+    """X0, a finding-shaped thread on c.py:2 started *by* someone, disputed
+    by *disputer* (no reply when ``None``)."""
+    replies = [{"body": "Disputed: q is fine as it is.", "author": _author(disputer)}] if disputer else []
+    return {
+        "id": "X0", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+        "comments": {"nodes": [
+            {"databaseId": 500, "path": "c.py", "line": 2, "body": "\U0001f41b **Other bug**\n\nq is wrong",
+             "author": _author(by)},
+            *replies,
+        ]},
+    }
+
+
+def _sharded_fix_check(
+    other: dict[str, Any] | None, *, cap: CapKind = "budget", retried: bool = False,
+) -> tuple[ReviewResult, list[str]]:
+    """A fix check sharded into a.py and c.py, with $1.00 of max-cost-usd
+    left, on T1 (lead's wrong dispute, read within the permission budget,
+    before T0 puts everyone after lead past it) and *other* (on c.py) if
+    given.  Shard a.py's session needs $0.60, and stops at the *cap* if
+    given less; with *retried* its first answer is unusable and the retry
+    stops at the *cap* whatever it is given.  Returns the result and, per
+    session of shard a.py, the share it was given."""
+    node = _node(("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [node, _fifty_fixed(), *([other] if other else [])]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    reviewer.budget = RunBudget(1.00, lambda: 0.0)
+    shares: list[str] = []
+
+    async def fake_query(*, prompt: str, options: Any) -> QueryResult:
+        reserved = options.budget.reserve(options.budget_share)
+        try:
+            if "a.py:2" not in prompt:
+                return _answer({"verdicts": [{"id": 0, "verdict": "unsure", "reason": ""}]})
+            shares.append(f"{options.budget_share}: ${reserved:.2f}")
+            if retried and len(shares) == 1:
+                return QueryResult(response="not JSON", usage=QueryUsage())
+            if retried or reserved < 0.60:
+                raise SessionCapError(cap, f"${reserved:.2f} reserved")
+            return _answer({"verdicts": [WRONG]})
+        finally:
+            options.budget.release(reserved)
+
+    result = ReviewResult()
+    with patch("answerable.review.query", side_effect=fake_query):
+        asyncio.run(reviewer._check_fixed(
+            1, result, {}, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
+        ))
+    assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
+    return result, shares
+
+
+def test_a_shard_only_the_budget_brings_in_never_stops_a_dispute_from_being_judged() -> None:
+    # X0 on c.py, a finding-shaped decoy, is in the fix check only for a
+    # dispute by q0, who is past the permission budget (X5).  It goes to a
+    # shard of its own, so max-cost-usd was split two ways and shard a.py,
+    # given $0.45 where it would get $0.90, stopped at the cap with lead's
+    # wrong dispute unjudged.  Its entries were its floor's, so the cap only
+    # warned and the review passed; once the decoy was deleted, the reply
+    # check passed T1 on lead's dispute (b1-shard-share-cap).
+    result, shares = _sharded_fix_check(None)
+    assert shares == ["1: $0.90"]
+    assert [e.dispute for e in result.rejected] == [SHORT] and result.incomplete == []
+
+    result, shares = _sharded_fix_check(_c_thread("q0", by="atk"))
+    assert shares == ["2: $0.45"]
+    assert result.rejected == []
+    assert result.incomplete == ["fix check", "dispute check"]
+    assert [d.where for d in result.unjudged_disputes] == ["a.py:2"]
+    assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
+
+
+def test_a_capped_shard_only_warns_when_the_budget_changed_no_session_of_the_fix_check() -> None:
+    # X0 on c.py is the reviewer's own finding, a fix candidate within the
+    # budget, so 0.3.0 split max-cost-usd two ways as well: shard a.py's cap,
+    # with its floor's entries, only warns, as in 0.3.0.  So does a turn cap
+    # with the decoy's shard of the last test: the split leaves max-turns as
+    # it is.
+    result, shares = _sharded_fix_check(_c_thread(None, by="reviewer[bot]"))
+    assert shares == ["2: $0.45"]
+    assert result.rejected == [] and result.incomplete == ["fix check"]
+    assert _gate(result) == (0, Result.PASSED)
+
+    result, shares = _sharded_fix_check(_c_thread("q0", by="atk"), cap="turns", retried=True)
+    assert result.incomplete == ["fix check"]
+    assert _gate(result) == (0, Result.PASSED)
+
+
+@pytest.mark.parametrize("other", ["read", "past-the-budget"])
+def test_a_capped_retry_fails_the_review_when_another_shard_was_given_more_past_the_budget(other: str) -> None:
+    # Shard a.py's first answer is unusable, and its retry, held to what is
+    # left once shard c.py has spent, stops at max-cost-usd.  On X0, the
+    # reviewer's finding on c.py, q0 (past the budget) disputed: c.py's
+    # session was shown that dispute too (X5), which 0.3.0's was not, and
+    # what it spent on it may be why the retry stopped.  With X0's dispute by
+    # lead, read within the budget, the budget changed nothing and the cap
+    # only warns.
+    disputer = "lead" if other == "read" else "q0"
+    result, shares = _sharded_fix_check(_c_thread(disputer, by="reviewer[bot]"), retried=True)
+    assert len(shares) == 2 and result.rejected == []
+    if other == "read":
+        assert result.incomplete == ["fix check"]
+        assert _gate(result) == (0, Result.PASSED)
+    else:
+        assert result.incomplete == ["fix check", "dispute check"]
+        assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
 
 
 def _dispute_check_messages(result: ReviewResult, caplog: pytest.LogCaptureFixture) -> tuple[str, str]:

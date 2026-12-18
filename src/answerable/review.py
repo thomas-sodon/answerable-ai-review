@@ -5452,6 +5452,11 @@ class PRReviewer:
         whose diff shows its path at its line, else the first shard holding
         its path (a file split by hunk spans several), else the first shard.
         A shard with no candidates makes no call.  *truncated_diff* is then unused.
+        The shards split max-cost-usd, and a retry is held to what the others
+        left, so past the budget a shard's session stopped at that cap with a
+        dispute shown also makes the review incomplete (``dispute check``)
+        when the budget brought in a shard the least 0.3.0's check would have
+        been given has none of, or changed what another shard is shown.
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
@@ -5514,9 +5519,19 @@ class PRReviewer:
             routed[idx].append(thread)
         parts = [ReviewResult() for _ in shards]
         share = sum(1 for threads in routed if threads)
+        # The shards split max-cost-usd, and a retry is held to what the
+        # others left: a shard only the budget brought in, or another shown
+        # more than its floor, may be why one stops at that cap (X5).
+        widened = False
+        if floor is not None:
+            ids = {t.thread_id for t in floor[0]}
+            widened = share > sum(1 for threads in routed if any(t.thread_id in ids for t in threads)) or any(
+                self._floor_changed(threads, disputes, floor) for threads in routed if threads
+            )
         await asyncio.gather(*(
             self._check_fixed_candidates(
                 part, info, shard_diff, threads, disputes, fixable, share=share, floor=floor,
+                widened=widened,
             )
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
@@ -5537,6 +5552,7 @@ class PRReviewer:
         *,
         share: int = 1,
         floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]] | None = None,
+        widened: bool = False,
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
@@ -5558,9 +5574,12 @@ class PRReviewer:
         stands only by a reading of someone past the budget (it is not
         *floor*'s), or when *floor* laid out alone shows it, as 0.3.0 might
         have; and a session cap with any dispute shown does when the entries
-        shown are not the ones *floor* shows.  The run then fails
-        (:func:`~answerable.gate.decide_exit`).  Otherwise the budget changed
-        nothing the fix check was given, and as within it a dispute left out
+        shown are not the ones *floor* shows, or, for the max-cost-usd cap,
+        when *widened*: this session is one of a sharded check's, which split
+        that cap and what a retry has left, and the budget brought in a
+        shard or changed another's entries (:meth:`_check_fixed`).  The run
+        then fails (:func:`~answerable.gate.decide_exit`).  Otherwise the
+        budget changed nothing the fix check was given, and as within it a dispute left out
         stands unjudged, as in 0.3.0, and a cap only warns, as for any pass
         after the review.  Without *floor* past the budget, every dispute
         left out, and any cap with a dispute shown, makes it incomplete.
@@ -5608,7 +5627,10 @@ class PRReviewer:
             result.incomplete.append("fix check")
             if (
                 past and any(d is not None for _, d in shown)
-                and (least is None or {(t.thread_id, d) for t, d in shown} != least)
+                and (
+                    least is None or {(t.thread_id, d) for t, d in shown} != least
+                    or (widened and exc.kind == "budget")
+                )
             ):
                 left = self._unjudged(result, [t for t, d in shown if d is not None], exc.setting)
                 logger.warning(
@@ -5705,6 +5727,18 @@ class PRReviewer:
             [t for t in floor[0] if t.thread_id in ids], floor[1], key, log=False,
         )
         return {(t.thread_id, d) for t, d in shown}
+
+    def _floor_changed(
+        self, candidates: list[ReviewThread], disputes: Mapping[str, tuple[str, ...]],
+        floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]],
+    ) -> bool:
+        """Whether the fix check's session over *candidates* is shown other
+        entries than *floor*'s threads among them laid out alone
+        (:meth:`_floor_shown`): the permission budget changed what it is
+        given, and so what it may spend (:meth:`_check_fixed`)."""
+        key = secrets.token_hex(4)
+        _, shown = self._format_fix_candidates(candidates, disputes, key, log=False)
+        return {(t.thread_id, d) for t, d in shown} != self._floor_shown(candidates, floor, key)
 
     def _resolve_fixed_threads(
         self,
