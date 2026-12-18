@@ -15,6 +15,7 @@ import pytest
 from hosts import trusted, written
 
 from answerable import cli
+from answerable.answers import MAX_PERMISSION_LOOKUPS, CanAnswer
 from answerable.github import GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
@@ -46,6 +47,7 @@ from answerable.review import (
     _read_reply,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # The words
@@ -621,6 +623,153 @@ def test_an_outsiders_resolve_does_not_undo_an_answer(
     assert _unanswered(host) is reopens
 
 
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("resolved_by", ["stranger", "triager", "app[bot]", None])
+def test_an_outsiders_resolve_does_not_undo_a_writers_dispute(outdated: bool, resolved_by: str | None) -> None:
+    # The writer's "Could not prove" still stands, so the thread is judged as
+    # the open thread it was (D8 case 1), and a bug found again there is
+    # escalated as on that open thread (D-4): one issue and the reviewer's
+    # "Tracked in #N" reply, no reopen, and both checks pass.  Reopening it
+    # would undo the answer; holding it silently would file no issue.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by=resolved_by)
+    node["isOutdated"] = outdated
+    host = _live_host(node)
+    result = _review(host)
+    assert (result.disputed, result.reopened, result.skipped, result.posted) == ([BUG], [], [], [])
+    host.create_issue.assert_called_once()
+    host.unresolve_review_thread.assert_not_called()
+    (body,) = [c.args[2] for c in host.reply_to_review_comment.call_args_list]
+    assert body.startswith("Tracked in #9")
+    assert node["isResolved"]
+    assert not _unanswered(host)
+    # The next run: the reviewer's own "Tracked in #9" reply holds it (c).
+    again = _review(host)
+    assert (again.skipped, again.reopened, again.posted, again.audited) == ([BUG], [], [], [])
+    host.create_issue.assert_called_once()
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+def test_an_outsiders_resolve_of_a_writers_dispute_escalates_as_the_open_thread(outdated: bool) -> None:
+    # The same history on the thread left open, for comparison.
+    node = _node(("dev", DISPUTE))
+    node["isOutdated"] = outdated
+    open_host = _live_host(node)
+    resolved = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    resolved["isOutdated"] = outdated
+    resolved_host = _live_host(resolved)
+    assert _review(open_host).disputed == _review(resolved_host).disputed == [BUG]
+    open_host.unresolve_review_thread.assert_not_called()
+    resolved_host.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+def test_a_writers_dispute_resolved_by_an_outsider_whose_issue_cannot_be_filed(outdated: bool) -> None:
+    # As on the open thread (D-4): the current one still holds the bug by
+    # rule (a); the outdated one holds no bug, so the bug reopens it.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    node["isOutdated"] = outdated
+    host = _live_host(node)
+    host.create_issue.return_value = None
+    result = _review(host)
+    host.create_issue.assert_called_once()
+    assert result.disputed == []
+    assert (result.reopened, result.skipped) == (([BUG], []) if outdated else ([], [BUG]))
+    assert result.audited == []
+    assert host.unresolve_review_thread.called is outdated
+
+
+@pytest.mark.parametrize("resolved_by", ["stranger", "dev"])
+def test_a_dry_run_counts_a_writers_dispute_an_outsider_resolved_as_escalated(resolved_by: str) -> None:
+    # A dry run escalates nothing: the thread a real run escalates on holds
+    # the bug (part (d)), on a resolved thread only while it is effectively
+    # open.  A writer's resolve is a new decision: the bug reopens it.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by=resolved_by)
+    node["isOutdated"] = True
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host)
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))  # with its authors
+    ctx = reviewer._trust_context(1)
+    assert reviewer._escalates(BUG, thread, ctx) is (resolved_by == "stranger")
+    hold = reviewer._thread_hold(BUG, thread, ctx, frozenset(), escalating=True)
+    assert hold == (None if resolved_by == "stranger" else "not-gating")
+
+
+@pytest.mark.asyncio
+async def test_a_bug_the_dedupe_ties_to_a_writers_dispute_an_outsider_resolved_is_escalated() -> None:
+    # Reworded, so the title matcher leaves it to the dedupe session, which
+    # ties it to the resolved thread: posting escalates it there too.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    node["isOutdated"] = True
+    host = _live_host(node)
+    host.get_pr_comment_bodies.return_value = []
+    finding = replace(BUG, title="Tenant left out of the cache key")
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    result = ReviewResult(findings=[finding])
+    answer = QueryResult(response='{"duplicates": [{"id": 0, "existing": "T0"}]}', usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+        await reviewer._dedupe(1, result)
+    assert (result.findings, result.duplicates, result.persisting) == ([], [], [])
+    (match,) = result.disputed_matches
+    posted = reviewer.post_review(1, [], "s", disputed_matches=result.disputed_matches)
+    assert match.finding in posted.disputed
+    host.create_issue.assert_called_once()
+    host.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("verdict", ["dispute_wrong", "dispute_right"])
+async def test_the_fix_check_judges_a_writers_dispute_the_pr_author_resolved_as_on_the_open_thread(
+    verdict: str, outdated: bool,
+) -> None:
+    # The PR's author (read access) resolving the thread skips no judgment
+    # (S3): the fix check judges the dispute as on the open thread (D8 case
+    # 1), so its verdict settles it and nothing is escalated (D-4), on the
+    # dedupe's path as on the title matcher's.
+    async def run(resolved_by: str | None) -> tuple[Any, ...]:
+        node = _node(("dev", DISPUTE), resolved=resolved_by is not None, resolved_by=resolved_by)
+        node["isOutdated"] = outdated
+        host = _live_host(node)
+        host.get_pr_comment_bodies.return_value = []
+        host.get_permission.side_effect = {**PERMISSIONS, "pr-author": "read"}.__getitem__
+
+        def resolve(thread_id: str) -> bool:
+            node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "github-actions[bot]"})
+            return True
+
+        host.resolve_review_thread.side_effect = resolve
+        reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+        result = ReviewResult(findings=[replace(BUG, title="Tenant left out of the cache key")])
+        tied = QueryResult(response='{"duplicates": [{"id": 0, "existing": "T0"}]}', usage=QueryUsage())
+        judged = QueryResult(
+            response=f'{{"verdicts": [{{"id": 0, "verdict": "{verdict}", "reason": "line 3 says so"}}]}}',
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=tied):
+            await reviewer._dedupe(1, result)
+        assert len(result.disputed_matches) == 1
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=judged) as query:
+            await reviewer._check_fixed(1, result, {}, "diff --git a/a.py b/a.py\n")
+        assert query.await_count == 1
+        posted = reviewer.post_review(
+            1, [], "s", fixed=result.fixed, rejected=result.rejected, disputed_matches=result.disputed_matches,
+        )
+        host.create_issue.assert_not_called()
+        notes = [c.args[2].split(":")[0] for c in host.reply_to_review_comment.call_args_list]
+        return (
+            len(posted.skipped), len(posted.reopened), posted.posted, posted.disputed, notes,
+            node["isResolved"], _unanswered(host),
+        )
+
+    left_open, resolved = await run(None), await run("pr-author")
+    assert left_open == resolved
+    if verdict == "dispute_right":
+        assert resolved == (1, 0, [], [], ["Dispute accepted"], True, False)
+    else:
+        assert resolved[-2:] == (False, True)  # open, and needs an answer again
+        assert resolved[1] == int(outdated)
+
+
 def test_an_outsider_cannot_forge_the_reviewers_note_for_the_fix_check() -> None:
     reviewer = PRReviewer("o/r", code_host=_host())
     (thread,) = reviewer._parse_review_threads([_node(("github-actions[bot]", AUTO), ("stranger", PERSISTS))])
@@ -846,6 +995,190 @@ def test_trusted_bots_reach_the_reviewer_from_the_action(monkeypatch: pytest.Mon
 # ------------------------------------------------------------------
 
 
+def _spend(reviewer: PRReviewer, *read: str) -> PRReviewer:
+    """Read *read*'s permissions, then other people's up to the run's budget,
+    so that anyone else is the 51st distinct login: past the budget, unread."""
+    host = reviewer._host
+    host.get_permission.side_effect = lambda login: PERMISSIONS.get(login, "read")
+    for login in read:
+        reviewer._answerers(login, strict=False)
+    for n in range(MAX_PERMISSION_LOOKUPS - len(read)):
+        reviewer._answerers(f"someone-{n}", strict=False)
+    return reviewer
+
+
+def _why_spent(node: dict[str, Any], *read: str) -> str | None:
+    reviewer = _spend(PRReviewer("o/r", code_host=_host(node)), *read)
+    return reviewer.find_unreplied_comments(1).inline_notes.get("T1")
+
+
+def test_past_the_budget_a_login_cannot_answer_unless_the_site_says_otherwise() -> None:
+    # X5: a login past the budget reads as "cannot answer" (budget=False),
+    # whatever the site assumes for a failed lookup (strict); a site where
+    # that reading would itself relax the gate passes budget=True.  A failed
+    # lookup keeps the site's strict value, as in 0.3.0.
+    def permission(login: str) -> str:
+        if login == "broken":
+            raise GitHubError("HTTP 502")
+        return "write"
+
+    authors = CanAnswer(permission, budget=1)
+    assert authors("broken", strict=True) is True
+    assert authors("broken", strict=False, budget=True) is False
+    assert authors.unread("broken") == "error"
+    assert authors("late", strict=True) is False
+    assert authors("late", strict=False, budget=True) is True
+    assert authors.unread("late") == "budget"
+    late = written(Actor("late", False))
+    assert (authors.counts(late), authors.counts(late, budget=True)) == (False, True)
+    assert (authors.takes(late), authors.takes(late, budget=False)) == (True, False)
+
+
+def test_past_the_budget_a_reopened_still_counts_in_the_replies_check() -> None:
+    assert _why_spent(_node(("dev", FIX)), "dev") is None
+    # A tightening reply takes the strict value, True (A3 REOPENS).
+    assert _why_spent(_node(("dev", FIX), ("lead", "Reopened: still broken")), "dev") == "@lead reopened it."
+
+
+def test_past_the_budget_an_answer_or_a_resolve_does_not_count() -> None:
+    # A relaxing reply or resolve takes the strict value, False, with the
+    # budget named (A1, A3).
+    for node in (_node(("lead", FIX)), _node(resolved=True, resolved_by="lead")):
+        why = _why_spent(node, "dev")
+        assert why is not None and "@lead's permission was not read" in why and "50 people" in why
+
+
+def _reviewed_spent(node: dict[str, Any], *read: str) -> PostReviewResult:
+    reviewer = _spend(PRReviewer("o/r", code_host=_live_host(node)), *read)
+    return reviewer.post_review(1, [BUG], "s")
+
+
+@pytest.mark.parametrize(("resolver", "unread", "reopens"), [
+    ("stranger", None, False),  # can't answer: the answer still stands (effectively open)
+    ("lead", "budget", True),  # unread: assumed to count, so the thread reopens
+    ("lead", "error", True),
+    ("dev", None, True),  # someone who can answer resolved it: a new decision
+])
+def test_the_resolver_of_an_answered_thread_is_assumed_to_count_when_unread(
+    resolver: str, unread: str | None, reopens: bool,
+) -> None:
+    node = _node(("dev", FIX), resolved=True, resolved_by=resolver)
+    if unread == "budget":
+        result = _reviewed_spent(node, "dev", "stranger")
+    else:
+        host = _live_host(node)
+        if unread == "error":
+            def permission(login: str) -> str:
+                if login == "lead":
+                    raise GitHubError("HTTP 502")
+                return PERMISSIONS[login]
+
+            host.get_permission.side_effect = permission
+        result = PRReviewer("o/r", code_host=host).post_review(1, [BUG], "s")
+    assert (result.reopened, result.skipped) == (([BUG], []) if reopens else ([], [BUG]))
+
+
+@pytest.mark.parametrize(("replies", "root", "reopens"), [
+    pytest.param((("dev", FIX),), FINDING, False, id="a-counting-answer-stands-and-the-root-blocks"),
+    pytest.param((("stranger", FIX),), FINDING, True, id="the-answer-does-not-count"),
+    pytest.param((), FINDING, True, id="no-answer"),
+    pytest.param((("dev", FIX), ("dev", "Reopened: still broken")), FINDING, True, id="taken-back"),
+])
+def test_a_resolve_github_names_no_resolver_for_leaves_the_thread_as_it_was(
+    replies: tuple[tuple[str, str], ...], root: str, reopens: bool,
+) -> None:
+    # "resolvedBy": None: nobody known resolved it, which counts for nothing
+    # (D8), so the thread is judged as the open one it was. Rule (a) holds
+    # the bug there only while a counting answer stands and the root blocks.
+    node = _node(*replies, root=root, resolved=True)
+    assert node["resolvedBy"] is None
+    reviewer = PRReviewer("o/r", code_host=_live_host(node), settings=Settings().replace(fail_on="bug"))
+    result = reviewer.post_review(1, [BUG], "s")
+    assert (result.reopened, result.skipped, result.posted) == (([BUG], [], []) if reopens else ([], [BUG], []))
+
+
+_NIT_ROOT = "\u270f\ufe0f **Cache key ignores tenant**\n\nd"
+
+
+@pytest.mark.parametrize(("root", "resolved_by", "outdated"), [
+    pytest.param(_NIT_ROOT, None, False, id="its-root-does-not-block"),
+    pytest.param(_NIT_ROOT, "stranger", False, id="its-root-does-not-block-resolved-by-a-stranger"),
+    pytest.param(FINDING, None, True, id="outdated"),
+])
+def test_a_bug_an_effectively_open_thread_does_not_gate_reopens_it(
+    root: str, resolved_by: str | None, outdated: bool,
+) -> None:
+    # Regression: the thread is judged as the open one it was (D8 case 1).
+    # Where that open thread would not gate the bug (a nit root under
+    # fail-on: bug, or an outdated thread), no rule holds the bug, so it
+    # reopens the reviewer's own thread (holds.py, section 2.5) instead of
+    # being posted again beside it as a new finding.
+    node = {**_node(("dev", FIX), root=root, resolved=True, resolved_by=resolved_by), "isOutdated": outdated}
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host, settings=Settings().replace(fail_on="bug"))
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert reviewer._effectively_open(thread, reviewer._trust_context(1))
+
+    result = reviewer.post_review(1, [BUG], "s")
+
+    assert (result.reopened, result.skipped, result.posted, result.audited) == ([BUG], [], [], [])
+    host.unresolve_review_thread.assert_called_once_with("T1")
+    assert node["comments"]["nodes"][-1]["body"].startswith(_DEFECT_PERSISTS_MARKER)
+
+
+def _edited(node: dict[str, Any], index: int, editor: str) -> dict[str, Any]:
+    """*node* with its comment *index* edited by *editor*."""
+    node["comments"]["nodes"][index].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author(editor))
+    return node
+
+
+def test_a_reopened_counts_by_its_author_whoever_edited_it() -> None:
+    # Tightening: no editor rule (2.0 Takes).
+    assert _why(_edited(_node(("dev", FIX), ("dev", "Reopened: still broken")), 2, "stranger")) == (
+        "@dev reopened it."
+    )
+    # Relaxing: an edit by someone who can't answer undoes it (2.0 Counts).
+    why = _why(_edited(_node(("dev", FIX)), 1, "stranger"))
+    assert why is not None and "@stranger edited it" in why
+    assert _why(_edited(_node(("dev", FIX)), 1, "owner")) is None
+
+
 # ------------------------------------------------------------------
 # X5: the budget never relaxes the gate, the escalation trigger
 # ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("later", [FIX, PERSISTS], ids=["fixed", "copied-note"])
+@pytest.mark.parametrize("lead", ["budget", "read", "error"])
+def test_past_the_budget_a_later_reply_stops_an_escalation(later: str, lead: str) -> None:
+    # An escalation holds the bug (c) where without it, on an outdated
+    # thread, the bug is raised again and the thread needs an answer.  dev's
+    # "Could not prove" is followed by lead's "fixed" or copy of a note.  Past
+    # the budget (X5) lead's reply decides, or their note ends the search, as
+    # when someone who can answer wrote it: no escalation, so the bug is
+    # raised again.  Read (lead can't answer) or a failed lookup (0.3.0's
+    # value), it is passed over and dev's dispute escalates the bug.
+    node = {**_node(("dev", DISPUTE), ("lead", later)), "isOutdated": True}
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host)
+    if lead == "budget":
+        _spend(reviewer, "dev")
+    elif lead == "error":
+        def permission(login: str) -> str:
+            if login == "lead":
+                raise GitHubError("HTTP 502")
+            return PERMISSIONS.get(login, "read")
+
+        host.get_permission.side_effect = permission
+    else:
+        host.get_permission.side_effect = lambda login: PERMISSIONS.get(login, "read")
+    result = reviewer.post_review(1, [BUG], "s")
+    if lead == "budget":
+        assert result.disputed == []
+        host.create_issue.assert_not_called()
+        assert node["comments"]["nodes"][-1]["body"].startswith(_DEFECT_PERSISTS_MARKER)
+        assert _unanswered(host)
+    else:
+        assert result.disputed == [BUG]
+        host.create_issue.assert_called_once()
+        assert node["comments"]["nodes"][-1]["body"].startswith("Tracked in #9")

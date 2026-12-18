@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from hosts import REVIEWER, issue_record, trusted, written
+from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, issue_record, trusted, written
 
 from answerable.github import GitHubError
 from answerable.identity import Actor
@@ -37,6 +37,7 @@ from answerable.review import (
     _extract_thread_title,
     _fuzzy_title_match,
     _legacy_overflow_fingerprint,
+    _merge_overflow_blocks,
     _normalize_title,
     _overflow_fingerprint,
     _parse_overflow_ack,
@@ -45,7 +46,9 @@ from answerable.review import (
     _parse_overflow_ack_unmarked,
     _parse_overflow_findings,
 )
+from answerable.scope import Coverage
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 from answerable.shard import Unreviewed
 
 # ------------------------------------------------------------------
@@ -341,6 +344,65 @@ def test_parse_diff_lines_new_file_mode_not_counted() -> None:
     )
     # brand_new.py should have lines 1 and 2
     assert lines["brand_new.py"] == {1, 2}
+
+
+def test_parse_diff_lines_reads_names_as_git_writes_them() -> None:
+    """git ends a "+++" line with a tab after a name with a space, and C-quotes
+    a name with bytes outside ASCII: the lines are the file's own."""
+    diff = (
+        "diff --git a/docs/a b.txt b/docs/a b.txt\n"
+        "--- a/docs/a b.txt\t\n"
+        "+++ b/docs/a b.txt\t\n"
+        "@@ -1 +1,2 @@\n"
+        " a\n"
+        "+b\n"
+        'diff --git "a/caf\\303\\251 x.py" "b/caf\\303\\251 x.py"\n'
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        '+++ "b/caf\\303\\251 x.py"\t\n'
+        "@@ -0,0 +1 @@\n"
+        "+c\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"docs/a b.txt": {1, 2}, "café x.py": {1}}
+
+
+def test_parse_diff_lines_reads_file_names_only_from_headers() -> None:
+    """An added line ``++ b/x`` shows as ``+++ b/x``: inside a hunk it is the
+    file's own line, never the header of another file."""
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1,4 @@\n"
+        " a\n"
+        "+++ b/secrets.py\n"
+        "+x = 1\n"
+        "+y = 2\n"
+        "diff --git a/b.py b/b.py\n"
+        "--- a/b.py\n"
+        "+++ b/b.py\n"
+        "@@ -3 +3,2 @@\n"
+        " c\n"
+        "+d\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"app.py": {1, 2, 3, 4}, "b.py": {3, 4}}
+
+
+def test_parse_diff_lines_ends_lines_only_at_newlines() -> None:
+    """git ends a diff's lines only at ``\\n``: a form feed, next-line or line
+    separator inside an added line starts no header and no hunk."""
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1,5 @@\n"
+        " a\n"
+        "+b\x0cdiff --git a/s.py b/s.py\n"
+        "+\u2028+++ b/secrets.py\n"
+        "+\x85@@ -1 +1 @@\n"
+        "+y\n"
+    )
+    assert PRReviewer._parse_diff_lines(diff) == {"app.py": {1, 2, 3, 4, 5}}
 
 
 # ------------------------------------------------------------------
@@ -817,6 +879,50 @@ def test_post_review_names_files_not_fully_reviewed() -> None:
     host.post_pr_review.assert_not_called()
 
 
+_MAIN_NOTE = (
+    "Not fully reviewed: the pull request is over the size limits. Left out: `big.py`. "
+    "Cut short: `huge.py`. Raise max-diff-chars, max-files or max-shards to cover them."
+)
+
+
+@pytest.mark.parametrize(("coverage", "branch_line"), [
+    pytest.param(None, None, id="unreviewed-only"),
+    pytest.param(
+        Coverage(files=3, omitted=[("big.py", "size")], truncated=["huge.py"]), None,
+        id="coverage-of-the-same-files",
+    ),
+    pytest.param(
+        Coverage(
+            files=4, excluded=[("poetry.lock", "lockfile")], omitted=[("big.py", "size")],
+            truncated=["huge.py"],
+        ),
+        "**Not reviewed:** 1 file (lockfiles: 1): poetry.lock.",
+        id="coverage-with-an-exclusion",
+    ),
+])
+def test_the_body_has_mains_note_and_the_branch_line_only_for_other_reasons(
+    coverage: Coverage | None, branch_line: str | None,
+) -> None:
+    # 0.3.0's note names the files the size limits left out or cut short
+    # (D10); the branch's coverage line follows it only for the files left
+    # out for another reason, so no file is named twice.
+    host = MagicMock()
+    host.list_issues.return_value = []
+    host.get_pr_review_threads.return_value = []
+    finding = ReviewFinding(file="a.py", line=2, severity="bug", title="Leak", description="d", fix_plan="")
+    unreviewed = Unreviewed(omitted=("big.py",), cut=("huge.py",))
+    _reviewer(host).post_review(1, [finding], "s", unreviewed=unreviewed, coverage=coverage)
+
+    body = host.post_pr_review.call_args[0][1]["body"]
+    assert body.count(_MAIN_NOTE) == 1
+    assert "Reviewed in part" not in body
+    if branch_line is None:
+        assert "**Not reviewed:**" not in body
+    else:
+        assert f"{_MAIN_NOTE}\n\n{branch_line}" in body
+        assert body.count("big.py") == body.count("huge.py") == 1
+
+
 def _sized(path: str, size: int) -> str:
     return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n+{'z' * size}\n"
 
@@ -1251,6 +1357,61 @@ def test_parse_overflow_findings_empty_description_form() -> None:
     assert len(parsed) == 1
     assert parsed[0].title == "Lone title"
     assert parsed[0].description == ""
+
+
+@pytest.mark.parametrize(("path", "shown"), [
+    ("app/[slug]/page.tsx", "`app/[slug]/page.tsx`"),
+    ("routes/$id.tsx", "`routes/$id.tsx`"),
+    ("packages/@scope/x", "`packages/@scope/x`"),
+    ("a`b.py", "``a`b.py``"),
+])
+def test_a_path_shown_as_code_parses_back_and_merges_with_a_v020_line(path: str, shown: str) -> None:
+    """An overflow line shows such a path as a code span; the reader takes the
+    span off, so a v0.2.0 line (the bare path) and a new line for the same
+    finding are one entry with the path itself."""
+    finding = ReviewFinding(file=path, line=12, severity="bug", title="Null deref",
+                            description="d", fix_plan="p")
+    new_body = _reviewer()._build_review_payload([finding], {}, "Summary")["body"]
+    assert f"**{shown}:12**" in new_body
+    handle = _overflow_fingerprint(finding)
+    old_body = (
+        f"Summary\n\n{_OVERFLOW_LEGACY_HEADER}\n{_OVERFLOW_SENTINEL_OPEN}\n"
+        f"- {handle} **{path}:12** [bug] — Null deref: d\n{_OVERFLOW_SENTINEL_CLOSE}\n"
+    )
+    (parsed,) = _parse_overflow_findings(new_body)
+    assert (parsed.file, parsed.fingerprint) == (path, handle)
+    merged = _merge_overflow_blocks([(old_body, "v0.2.0"), (new_body, "new")])
+    assert [(f.file, f.fingerprint) for f, _ in merged] == [(path, handle)]
+
+
+def test_a_bare_path_with_backticks_is_kept_as_written() -> None:
+    """A v0.2.0 line showing a path that starts and ends with a backtick is no
+    code span of the reader's: the path stays as written."""
+    body = (
+        f"{_OVERFLOW_SENTINEL_OPEN}\n"
+        "- **`x`:3** [bug] — Odd name: d\n"
+        f"{_OVERFLOW_SENTINEL_CLOSE}"
+    )
+    (parsed,) = _parse_overflow_findings(body)
+    assert parsed.file == "`x`"
+
+
+@pytest.mark.parametrize("path", [
+    "src/x:1** [nit] \u2014 y.py",
+    "a`:2** [nit] \u2014 `b.py",
+    "``:3** [nit] \u2014 ``",
+    "x:5**  [nit]\u2014y: z.py",
+])
+def test_a_path_shown_as_code_cannot_end_its_place_early(path: str) -> None:
+    """A file name holding what a place and severity look like is read back whole."""
+    finding = ReviewFinding(file=path, line=40, severity="bug", title="Use after free",
+                            description="Real bug.", fix_plan="p")
+    body = _reviewer()._build_review_payload([finding], {}, "Summary")["body"]
+    (parsed,) = _parse_overflow_findings(body)
+    assert (parsed.file, parsed.line, parsed.severity, parsed.title, parsed.description) == (
+        path, 40, "bug", "Use after free", "Real bug.",
+    )
+    assert parsed.fingerprint == _overflow_fingerprint(finding)
 
 
 def test_parse_overflow_ack_mixed_lines() -> None:
@@ -2167,6 +2328,19 @@ def test_claimed_threads_are_only_the_matched_one() -> None:
     assert claimed([unused, again], threads) == {"import-1", "import-90"}
 
 
+def test_claimed_threads_are_only_the_matched_one_however_close_the_others() -> None:
+    """Within 20 lines, or with the finding's line unknown, an alike thread
+    the finding is not paired with is still left to the fix check."""
+    claimed = _reviewer()._claimed_thread_ids
+    near = _make_finding(title="Unused import")
+    near.line = 2
+    assert claimed([near], [_titled("a", "Unused import", 1), _titled("b", "Unused import", 15)]) == {"a"}
+    lineless = _make_finding(title="Unused import")
+    lineless.line = 0
+    threads = [_titled("import-1", "Unused import", 1), _titled("import-300", "Unused import", 300)]
+    assert claimed([lineless], threads) == {"import-1"}
+
+
 def test_claimed_threads_are_matched_loosely_without_a_match() -> None:
     """Matching more strictly for posting must not resolve more threads: with
     no match, every thread with a similar title stays open, wherever it is."""
@@ -2292,6 +2466,135 @@ def test_extract_thread_title_returns_none_when_bold_is_blank() -> None:
 # ------------------------------------------------------------------
 # _thread_has_issue_link
 # ------------------------------------------------------------------
+
+
+def _linked(*replies: str, root: str = "\U0001f41b **Bug**") -> ReviewThread:
+    """A thread with *replies* by a maintainer, who can answer (0.3.0: only
+    someone who can answer links a thread)."""
+    thread = _make_thread(body=root)
+    for reply in replies:
+        thread.add_reply(reply, written(MAINTAINER))
+    return thread
+
+
+def test_thread_has_issue_link_url() -> None:
+    thread = _linked("Tracked in https://github.com/owner/repo/issues/42")
+    assert _reviewer()._thread_has_issue_link(thread) is True
+
+
+def test_thread_has_issue_link_hash_ref() -> None:
+    thread = _linked("Tracked in #42")
+    assert _reviewer()._thread_has_issue_link(thread) is True
+
+
+def test_thread_has_issue_link_no_link() -> None:
+    thread = _linked("Just a regular comment")
+    assert _reviewer()._thread_has_issue_link(thread) is False
+
+
+# The branch's explicit references that are not a stated "tracked in": they
+# no longer link a thread so that it holds a finding (0.3.0's _names_issue),
+# but they still keep it out of the fix check (_link_keeps_open).
+_MENTIONS = (
+    "tracking: #42", "See #42.", "Issue #42", "issue: #42", "fixed in #42", "Fixed by #42",
+    "https://github.com/owner/repo/issues/42", "HTTPS://GITHUB.COM/Owner/Repo/issues/42",
+)
+
+
+@pytest.mark.parametrize(("reply", "links"), [
+    ("Tracked in #42", True), ("Tracked in [#42](https://github.com/owner/repo/issues/42)", True),
+    *((mention, False) for mention in _MENTIONS),
+])
+def test_thread_has_issue_link_explicit_references(reply: str, links: bool) -> None:
+    assert _reviewer()._thread_has_issue_link(_linked(reply)) is links
+
+
+@pytest.mark.parametrize("reply", _MENTIONS)
+def test_an_explicit_reference_keeps_the_thread_out_of_the_fix_check(reply: str) -> None:
+    """Keeping a thread open is the strict side, so the wider grammar counts
+    there, from anyone and with no permission read."""
+    reviewer = _reviewer()
+    ctx = reviewer._trust_context(10)
+    thread = _make_thread()
+    thread.add_reply(reply, written(OUTSIDER))
+    assert reviewer._link_keeps_open(thread, ctx) is True
+    assert reviewer._link_keeps_open(_make_thread(), ctx) is False
+
+
+_PERSISTS = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nstill there"
+
+
+@pytest.mark.parametrize(("replies", "kept"), [
+    # A link from anyone keeps the thread out once the reviewer has had its
+    # say; one posted before its latest "defect persists" reply does not
+    # (L_keep's exception, D4): the reviewer raised the finding past it.
+    pytest.param([(_PERSISTS, REVIEWER), ("See #42.", OUTSIDER)], True, id="mention-after"),
+    pytest.param([(_PERSISTS, REVIEWER), ("Tracked in #42", PR_AUTHOR)], True, id="pr-authors-link-after"),
+    pytest.param([("See #42.", OUTSIDER), (_PERSISTS, REVIEWER)], False, id="mention-before"),
+    pytest.param([("Tracked in #42", MAINTAINER), (_PERSISTS, REVIEWER)], False, id="writers-link-before"),
+    pytest.param(
+        [("Tracked in #42", MAINTAINER), (_PERSISTS, REVIEWER), ("Fixed by #43", OUTSIDER)], True,
+        id="before-and-after",
+    ),
+    # Only the reviewer's own "defect persists" moves the line; a copy does not.
+    pytest.param([("See #42.", OUTSIDER), (_PERSISTS, OUTSIDER)], True, id="before-a-copy"),
+    # The reviewer's own escalation reply keeps it out wherever it is.
+    pytest.param([("Tracked in #42 \u2014 escalated", REVIEWER), (_PERSISTS, REVIEWER)], True, id="own-link-before"),
+])
+def test_a_link_keeps_the_thread_out_of_the_fix_check_only_after_the_last_persists(
+    replies: list[tuple[str, Actor]], kept: bool,
+) -> None:
+    reviewer = _reviewer()
+    thread = _make_thread()
+    for body, by in replies:
+        thread.add_reply(body, written(by))
+    assert reviewer._link_keeps_open(thread, reviewer._trust_context(10)) is kept
+
+
+@pytest.mark.parametrize("reply", [
+    "#42",
+    "This is the same as #42 I think",
+    "we discussed #42 before",
+    "within #42",
+    "https://github.com/other/repo/issues/42",
+    "https://evil.example/owner/repo/issues/42",
+    "https://github.com/owner/repo/pull/42",
+])
+def test_thread_has_issue_link_ignores_loose_references(reply: str) -> None:
+    """Only an explicit reference, or an issue URL of this repository, links (C1)."""
+    assert _reviewer()._thread_has_issue_link(_linked(reply)) is False
+
+
+def test_thread_has_issue_link_ignores_the_root() -> None:
+    """The model-written root never links a thread to an issue (C1)."""
+    thread = _linked(root="\U0001f41b **Bug**\n\nTracked in #42; see #43")
+    assert _reviewer()._thread_has_issue_link(thread) is False
+
+
+def test_thread_has_issue_link_on_an_enterprise_host() -> None:
+    reviewer = PRReviewer(
+        "owner/repo", code_host=trusted(MagicMock()),
+        settings=Settings().replace(github_host="ghe.example.com"),
+    )
+    assert reviewer._thread_has_issue_link(_linked("Tracked in https://ghe.example.com/owner/repo/issues/4"))
+    # A bare URL is a mention, which only keeps a thread out of the fix
+    # check, and only for this repository's issues on this host.
+    assert reviewer._links_issue("https://ghe.example.com/owner/repo/issues/4")
+    assert not reviewer._links_issue("https://github.com/owner/repo/issues/4")
+
+
+def test_trusted_issue_link_ignores_the_pr_authors_reply() -> None:
+    """With a trust context, the pull request's author's link does not count (C1)."""
+    reviewer = _reviewer()
+    ctx = reviewer._trust_context(10)
+    thread = _make_thread()
+    thread.add_reply("Tracked in #42", written(PR_AUTHOR))
+    assert reviewer._thread_has_issue_link(thread) is True
+    assert reviewer._thread_has_issue_link(thread, ctx) is False
+    thread.add_reply("See #43", written(MAINTAINER))
+    assert reviewer._thread_has_issue_link(thread, ctx) is False  # a mention links nothing (0.3.0)
+    thread.add_reply("Tracked in #43", written(MAINTAINER))
+    assert reviewer._thread_has_issue_link(thread, ctx) is True
 
 
 _AI_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
