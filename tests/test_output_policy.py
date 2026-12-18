@@ -59,6 +59,22 @@ def test_unsafe_suggestions_are_refused(code: object) -> None:
     assert OutputPolicy().suggestion(code, "src/a.py") is None
 
 
+# Hidden characters beyond the direction and zero-width marks: the Arabic
+# letter mark (a direction control), the Mongolian vowel separator, the word
+# joiner and the invisible operators, a soft hyphen, a tag, a variation
+# selector, an escape and a lone surrogate.  Cleaning removes each of them.
+@pytest.mark.parametrize("hidden", [
+    "\u061c", "\u180e", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\u00ad",
+    "\U000e0041", "\ufe0f", "\x1b", "\ud800",
+])
+def test_a_suggestion_with_a_hidden_character_is_refused(hidden: str) -> None:
+    assert OutputPolicy().suggestion(f"if is_admin{hidden}:\n    pass", "src/a.py") is None
+
+
+def test_a_suggestion_keeps_its_tabs_and_line_breaks() -> None:
+    assert OutputPolicy().suggestion("if a:\n\treturn x", "src/a.py") == "if a:\n\treturn x"
+
+
 @pytest.mark.parametrize("file", [
     ".github/workflows/ci.yml", "package-lock.json", "CODEOWNERS", "answerable.toml",
 ])

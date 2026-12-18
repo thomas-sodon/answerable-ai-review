@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 
 from answerable.gitattributes import unquote_c
+from answerable.sanitize import has_hidden
 
 # File patterns to skip when truncating or sharding large diffs.
 _SKIP_PATTERNS = re.compile(
@@ -276,8 +277,14 @@ def file_name(chunk: str) -> str:
 
 
 def display_name(name: str) -> str:
-    """Return *name* safe to show in a log line, an annotation or a code span."""
-    return _UNSAFE_NAME_RE.sub("?", name)[:_NAME_CHARS]
+    """Return *name* safe to show in a log line, an annotation or a code span.
+
+    Every hidden character (:func:`~answerable.sanitize.has_hidden`) becomes
+    ``?`` too, so a body that names the file passes
+    :func:`~answerable.sanitize.is_postable`.
+    """
+    shown = _UNSAFE_NAME_RE.sub("?", name)
+    return "".join("?" if has_hidden(ch) else ch for ch in shown)[:_NAME_CHARS]
 
 
 @dataclass(frozen=True)
