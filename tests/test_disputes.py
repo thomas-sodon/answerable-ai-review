@@ -1720,17 +1720,12 @@ def _fixed_by_many(n: int, *, long: bool = True) -> list[dict[str, Any]]:
     return threads
 
 
-@pytest.mark.parametrize("where", ["last", "reordered"])
-def test_a_busy_fix_check_past_the_budget_fails_only_where_the_budget_changed_what_it_left_out(where: str) -> None:
-    # 55 long threads of the reviewer's, each with a "Fixed in" by someone
-    # different who can't answer, fill the context budget; lead's honest
-    # dispute, read within the budget, comes after them ("last").  Those
-    # past the budget dispute nothing, so either reading of them shows the
-    # fix check what 0.3.0 would: lead's dispute is left out and stands
-    # unjudged, and the review passes.  It used to fail on every run (B1).
-    # "reordered": lead's dispute is on a finding-shaped thread someone else
-    # started, which 0.3.0's order shows first; past the budget the
-    # reviewer's threads go first and push it out, so the review fails.
+def _busy_review(where: str) -> tuple[MagicMock, PRReviewer, ReviewResult, str]:
+    """Review a PR with 55 long threads of the reviewer's from
+    :func:`_fixed_by_many`, which fill the fix check's context budget, and
+    T1 with lead's dispute: after them (``last``), or first and started by
+    dev (``reordered``).  Returns the host, the reviewer, the result and the
+    fix check's prompt."""
     busy = _fixed_by_many(55)
     node = _node(("lead", SHORT), by="dev" if where == "reordered" else "reviewer[bot]")
     host = _host(node)
@@ -1743,8 +1738,23 @@ def test_a_busy_fix_check_past_the_budget_fails_only_where_the_budget_changed_wh
             _answer({"verdicts": [{"id": i, "verdict": "unsure", "reason": ""} for i in range(56)]}),
         ]
         result = asyncio.run(reviewer.review(1))
+    return host, reviewer, result, _prompt(query.await_args_list[1])
+
+
+@pytest.mark.parametrize("where", ["last", "reordered"])
+def test_a_busy_fix_check_past_the_budget_fails_only_where_the_budget_changed_what_it_left_out(where: str) -> None:
+    # 55 long threads of the reviewer's, each with a "Fixed in" by someone
+    # different who can't answer, fill the context budget; lead's honest
+    # dispute, read within the budget, comes after them ("last").  Those
+    # past the budget dispute nothing, so either reading of them shows the
+    # fix check what 0.3.0 would: lead's dispute is left out and stands
+    # unjudged, and the review passes.  It used to fail on every run (B1).
+    # "reordered": lead's dispute is on a finding-shaped thread someone else
+    # started, which 0.3.0's order shows first; past the budget the
+    # reviewer's threads go first and push it out, so the review fails.
+    host, reviewer, result, prompt = _busy_review(where)
     assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
-    assert SHORT not in query.await_args_list[1].kwargs["prompt"]
+    assert SHORT not in prompt
     assert result.rejected == []
     if where == "last":
         assert result.incomplete == []
@@ -1773,6 +1783,59 @@ def test_a_fix_check_stopped_at_a_cap_past_the_budget_only_warns_when_the_budget
     assert _shown(SHORT, 55) in _prompt(query.await_args_list[1])
     assert result.incomplete == ["fix check"]
     assert _gate(result) == (0, Result.PASSED)
+
+
+def _dispute_check_messages(result: ReviewResult, caplog: pytest.LogCaptureFixture) -> tuple[str, str]:
+    """The CLI's warning that *result* is incomplete, and the gate's error."""
+    report = RunReport()
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        cli._note_incomplete(result, logging.getLogger("test"), report)
+        note = caplog.text
+        caplog.clear()
+        cli._exit_inputs("review", None, report, result)
+        return note, caplog.text
+
+
+def test_a_dispute_left_out_past_the_budget_is_named_with_its_cause_and_what_clears_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The warning used to give both causes, a context budget or a session
+    # cap, name no thread, and say nothing of what would let the next run
+    # pass (B3).  Only the context budget left lead's dispute out here.
+    _, _, result, _ = _busy_review("reordered")
+    assert result.incomplete == ["dispute check"]
+    note, error = _dispute_check_messages(result, caplog)
+    assert "context budget left out the disputes on a.py:2 (Division by zero)" in note
+    assert "session cap" not in note and "max-turns" not in note
+    assert "past the 50-person permission budget" in note
+    assert "resolve" in note.split("To clear it")[1]
+    assert "which fails the review whatever fail-on-incomplete says" in error
+    assert "a.py:2 (Division by zero)" in error and "To clear it" in error
+
+
+def test_a_capped_dispute_check_past_the_budget_names_the_cap_and_the_threads(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The fix check stopped at max-turns with lead's dispute shown beside
+    # two by puppets past the budget: only the cap is the cause, and raising
+    # it is what clears it (B3).
+    node = _node(("q0", RISK + "0"), ("q1", RISK + "1"), ("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [_fifty_fixed(), node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": []}), SessionCapError("turns", "after 10 turn(s)"),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    assert result.incomplete == ["fix check", "dispute check"]
+    note, error = _dispute_check_messages(result, caplog)
+    assert "stopped at the max-turns cap before checking the disputes on a.py:2 (Division by zero)" in note
+    assert "context budget" not in note.split("dispute check:")[1]
+    assert "raise max-turns" in note.split("To clear it")[1]
+    assert "a.py:2 (Division by zero)" in error and "raise max-turns" in error
 
 
 # ------------------------------------------------------------------

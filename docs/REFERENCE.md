@@ -1016,8 +1016,8 @@ candidate.
   Threads past the 60,000-character context budget are not checked and stay
   open, and their disputes stand unchecked. Once someone is past the
   [50-person budget](#who-can-answer) this run, the threads the reviewer
-  started go first, and their disputes, checked too, may be what filled the
-  context budget or made the session reach a
+  started go first, and the disputes of people past it, checked too, may be
+  what filled the context budget or made the session reach a
   [session cap](#models-effort-and-caps), while a dispute left unchecked still
   answers its thread. So the review is incomplete (`dispute check` in
   `incomplete_passes`) and fails (`failed-incomplete`, even beside blocking
@@ -1027,7 +1027,11 @@ candidate.
   theirs after it would end it), or would be checked in the usual order if no
   one past the budget had disputed or kept a dispute standing; or a fix check
   stopped at a cap with a dispute shown was shown anything else than it would
-  be then. Otherwise a dispute left out stands unchecked, and a cap only
+  be then. The warning names each such thread, says which of the two left its
+  dispute unchecked, and what clears it: someone who can answer resolving the
+  thread or answering it with something other than a dispute, resolving open
+  threads that need no more work so that fewer are checked before it, or
+  raising the cap. Otherwise a dispute left out stands unchecked, and a cap only
   warns, as within the budget.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,

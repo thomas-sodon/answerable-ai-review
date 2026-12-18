@@ -481,11 +481,21 @@ _INCOMPLETE_EFFECTS = {
 # The one pass the review marks incomplete for another reason, and what it kept.
 # It fails the review whatever fail-on-incomplete says (_exit_inputs).
 _DISPUTES_LEFT_OUT = "dispute check"
+# What it kept and what clears it, when the result names no thread
+# (_dispute_check_text says which threads, and why, when it does).
 _DISPUTES_LEFT_OUT_EFFECT = (
     "the fix check's context budget left disputes unchecked, or the fix check reached a "
     "session cap before judging them, while someone was past the 50-person permission "
     "budget, so they still answer their threads"
 )
+_DISPUTES_LEFT_OUT_REMEDY = (
+    "To clear it, have someone who can answer resolve each disputed thread, or answer there "
+    "with something other than a dispute, such as \"Fixed in <commit>\"; resolve open threads "
+    "that need no more work, so that fewer are checked before them; or raise the session cap "
+    "the fix check reached"
+)
+# How many threads a dispute-check message names.
+_UNJUDGED_NAMED = 10
 
 
 # The flags of v0.2.0.  argparse takes any prefix only one flag starts with,
@@ -1327,9 +1337,63 @@ def _note_coverage(
     report.annotate("warning", "coverage", message)
 
 
+def _named_threads(entries: list[Any]) -> str:
+    """``path:line (title)`` of each of *entries*, at most :data:`_UNJUDGED_NAMED`."""
+    named = [f"{u.where} ({u.title})" for u in entries[:_UNJUDGED_NAMED]]
+    if len(entries) > _UNJUDGED_NAMED:
+        named.append(f"{len(entries) - _UNJUDGED_NAMED} more")
+    return ", ".join(named[:-1]) + (" and " if len(named) > 1 else "") + named[-1]
+
+
+def _dispute_check_text(result: Any) -> tuple[str, str]:
+    """What a ``dispute check`` kept, and what clears it: the threads the
+    fix check left a dispute unjudged on, by cause
+    (:class:`~answerable.review.UnjudgedDispute`), or, when *result* names
+    none, both causes it may have had."""
+    raw = getattr(result, "unjudged_disputes", None)
+    entries = [
+        u for u in (raw if isinstance(raw, list) else [])
+        if all(isinstance(getattr(u, name, None), str) for name in ("where", "title", "cause"))
+    ]
+    if not entries:
+        return _DISPUTES_LEFT_OUT_EFFECT, _DISPUTES_LEFT_OUT_REMEDY + "."
+    context = [u for u in entries if u.cause == "context"]
+    capped = [u for u in entries if u.cause != "context"]
+    caps = " or ".join(dict.fromkeys(u.cause for u in capped))
+    effects: list[str] = []
+    remedies: list[str] = []
+    if context:
+        effects.append(
+            "the fix check's 60,000-character context budget left out the disputes on "
+            + _named_threads(context)
+        )
+        remedies.append(
+            ("for the disputes left out, " if capped else "")
+            + "have someone who can answer resolve each of those threads, or answer there "
+            "with something other than a dispute, such as \"Fixed in <commit>\"; or resolve "
+            "open threads that need no more work, so that fewer are checked before them"
+        )
+    if capped:
+        effects.append(
+            f"the fix check stopped at the {caps} cap before checking the disputes on "
+            + _named_threads(capped)
+        )
+        remedies.append(
+            ("for the disputes the cap stopped, " if context else "")
+            + f"raise {caps}, or set it to 0 for no limit"
+        )
+    effect = (
+        "; and ".join(effects)
+        + ", while someone was past the 50-person permission budget, so they still answer "
+        "their threads"
+    )
+    return effect, "To clear it, " + ". And ".join(remedies) + "."
+
+
 def _note_incomplete(result: Any, log: logging.Logger, report: RunReport) -> None:
     """Warn once about passes that stopped at a session cap, and about
-    disputes the fix check left unchecked past the permission budget."""
+    disputes the fix check left unchecked past the permission budget: on
+    which threads, why, and what clears it (:func:`_dispute_check_text`)."""
     raw = getattr(result, "incomplete", None)
     passes = [name for name in raw if isinstance(name, str)] if isinstance(raw, list) else []
     if not passes:
@@ -1346,7 +1410,8 @@ def _note_incomplete(result: Any, log: logging.Logger, report: RunReport) -> Non
             f"(max-turns, max-cost-usd or session-timeout-minutes). {effects}."
         )
     if _DISPUTES_LEFT_OUT in passes:
-        parts.append(f"{_DISPUTES_LEFT_OUT}: {_DISPUTES_LEFT_OUT_EFFECT}.")
+        effect, remedy = _dispute_check_text(result)
+        parts.append(f"{_DISPUTES_LEFT_OUT}: {effect}. {remedy}")
     message = "The review is incomplete: " + " ".join(parts)
     log.warning("%s", message)
     report.annotate("warning", "incomplete", message)
@@ -1694,10 +1759,12 @@ def _exit_inputs(
     # fail-on-incomplete says: the budget never relaxes the gate (X5).
     unjudged = _DISPUTES_LEFT_OUT in report.incomplete
     if unjudged:
+        effect, remedy = _dispute_check_text(result)
         logging.getLogger("answerable.cli").log(
             logging.WARNING if gate.observe else logging.ERROR,
             "The fix check left a dispute unchecked while someone was past the "
-            "permission budget, which fails the review whatever fail-on-incomplete says",
+            "permission budget, which fails the review whatever fail-on-incomplete says: "
+            "%s. %s", effect, remedy,
         )
     elif incomplete and gate.fail_on_incomplete:
         logging.getLogger("answerable.cli").log(

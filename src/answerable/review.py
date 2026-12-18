@@ -1917,6 +1917,20 @@ class FixedThread:
     dispute: str | None = None
 
 
+@dataclass(frozen=True)
+class UnjudgedDispute:
+    """A thread whose dispute the fix check left unjudged where the
+    permission budget may be why (``dispute check``,
+    :meth:`PRReviewer._check_fixed_candidates`): its place (``path:line``),
+    its title, and *cause*: ``"context"`` when the fix check's context
+    budget left the dispute out, else the setting of the session cap the
+    fix check reached (``max-turns`` and so on)."""
+
+    where: str
+    title: str
+    cause: str
+
+
 @dataclass
 class ReviewResult:
     """Complete review output.
@@ -1948,7 +1962,8 @@ class ReviewResult:
     dispute out, or it stopped at a cap with a dispute shown, while someone
     was past the permission budget and the budget may be why
     (:meth:`PRReviewer._check_fixed_candidates`), which fails the run
-    whatever ``fail-on-incomplete`` says; ``unreviewed`` names the
+    whatever ``fail-on-incomplete`` says, with ``unjudged_disputes`` naming
+    each thread so left and why; ``unreviewed`` names the
     files the size limits left out or cut short.  ``suppressed`` holds the verified findings the noise settings
     keep from being posted (:class:`~answerable.noise.NoisePolicy`); they
     still keep the threads they match open.
@@ -1970,6 +1985,7 @@ class ReviewResult:
     rejected: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    unjudged_disputes: list[UnjudgedDispute] = field(default_factory=list)
     # The files the size limits left out or cut short, by name, in diff order
     # (:meth:`PRReviewer._fit_diff`; noise not named).
     unreviewed: Unreviewed = field(default_factory=Unreviewed)
@@ -3982,12 +3998,15 @@ class PRReviewer:
 
     @staticmethod
     def _absorb(target: ReviewResult, source: ReviewResult) -> None:
-        """Add *source*'s usage and unusable passes to *target*'s.
+        """Add *source*'s usage, and its unusable and incomplete passes, to *target*'s.
 
         Cost stays ``None`` if both are.
         """
         target.unusable.extend(u for u in source.unusable if u not in target.unusable)
         target.incomplete.extend(u for u in source.incomplete if u not in target.incomplete)
+        target.unjudged_disputes.extend(
+            u for u in source.unjudged_disputes if u not in target.unjudged_disputes
+        )
         target.tokens_used += source.tokens_used
         if source.cost_usd is not None:
             target.cost_usd = (target.cost_usd or 0.0) + source.cost_usd
@@ -5563,12 +5582,12 @@ class PRReviewer:
             )
         ]
         if unjudged:
+            left = self._unjudged(result, [t for t, _ in unjudged], "context")
             logger.warning(
                 "Someone was past the permission budget, so the %d dispute(s) the "
-                "fix check's context budget left out make the review incomplete",
-                len(unjudged),
+                "fix check's context budget left out make the review incomplete: %s",
+                len(unjudged), ", ".join(left),
             )
-            result.incomplete.append("dispute check")
         # No title or description: the check needs neither (rule S4).
         prompt = fix_check_prompt(
             fence=self.fence, context=self.context, diff=truncated_diff, threads=thread_text,
@@ -5590,13 +5609,13 @@ class PRReviewer:
             if (
                 past and any(d is not None for _, d in shown)
                 and (least is None or {(t.thread_id, d) for t, d in shown} != least)
-                and "dispute check" not in result.incomplete
             ):
+                left = self._unjudged(result, [t for t, d in shown if d is not None], exc.setting)
                 logger.warning(
                     "Someone was past the permission budget, so the disputes the fix "
-                    "check stopped before judging make the review incomplete",
+                    "check stopped before judging make the review incomplete: %s",
+                    ", ".join(left),
                 )
-                result.incomplete.append("dispute check")
             return
         except Exception as exc:
             logger.warning(
@@ -5652,6 +5671,23 @@ class PRReviewer:
                 )
         result.fixed.extend(e for e in fixed if e.thread.thread_id not in contradicted)
         result.rejected.extend(rejected)
+
+    @staticmethod
+    def _unjudged(result: ReviewResult, threads: list[ReviewThread], cause: str) -> list[str]:
+        """Record that *threads* had disputes the fix check left unjudged for
+        *cause* (:class:`UnjudgedDispute`), which makes *result* incomplete
+        (``dispute check``); return their places, each thread once."""
+        if "dispute check" not in result.incomplete:
+            result.incomplete.append("dispute check")
+        places: list[str] = []
+        for thread in {t.thread_id: t for t in threads}.values():
+            where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
+            title = _extract_thread_title(thread.body or "") or "(untitled)"
+            entry = UnjudgedDispute(where=where, title=title, cause=cause)
+            if entry not in result.unjudged_disputes:
+                result.unjudged_disputes.append(entry)
+            places.append(where)
+        return places
 
     def _floor_shown(
         self, candidates: list[ReviewThread],
