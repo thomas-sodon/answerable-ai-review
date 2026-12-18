@@ -69,7 +69,8 @@ _HEADER_FILE_CAP = 20
 _NOTE_FILE_CAP = 20
 _NAME_CHARS = 200
 
-# Characters :func:`display_name` replaces.  The PR's author picks file names,
+# Characters :func:`display_name` replaces, besides every hidden character
+# (:func:`~answerable.sanitize.has_hidden`).  The PR's author picks file names,
 # and one is shown on a single line, inside a code span, in a review body that
 # :func:`~answerable.review._parse_overflow_findings` reads back: so no control
 # or text-direction characters, no backtick, and none of ``<``, ``>`` and ``*``,
