@@ -43,6 +43,8 @@ class FakeResult:
     fixed: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    # Only True reads as a review of the whole diff (cli._exit_inputs).
+    complete: bool = False
 
 
 @dataclass
@@ -363,6 +365,51 @@ class TestCaps:
         )
         assert (run.record["blocking"], run.record["unusable_passes"]) == (1, ["dedupe"])
 
+    @pytest.mark.skipif(shutil.which("jq") is None, reason="needs jq")
+    @pytest.mark.parametrize(("complete", "passes"), [
+        pytest.param(False, [], id="files-left-out"),
+        pytest.param(True, ["verification"], id="verification-cap"),
+        pytest.param(True, ["fix check"], id="fix-check-cap"),
+    ])
+    def test_fail_on_incomplete_fails_the_quickstart_beside_a_blocking_finding(
+        self, tmp_path: Path, actions: None, complete: bool, passes: list[str],
+    ) -> None:
+        # The README's quickstart passes its review job on failure_reason
+        # "findings", since the replies job holds findings.  It holds only
+        # the findings posted, never what the review did not read, so with
+        # fail-on-incomplete on, a blocking finding posted beside an
+        # incomplete review must not turn its failure into "findings".
+        bug = ReviewFinding(file="z.py", line=7, severity="bug", title="T", description="D", fix_plan="F")
+        alone = _main(tmp_path, "--fail-on-incomplete", result=FakeResult(incomplete=passes, complete=complete))
+        assert (alone.code, alone.record["result"], alone.record["failure_reason"]) == (
+            1, "failed-incomplete", "incomplete",
+        )
+        assert _quickstart_review_check(alone.record) is False
+        result = FakeResult(findings=[bug], incomplete=passes, complete=complete)
+        run = _main(tmp_path, "--fail-on-incomplete", posted=[bug], result=result)
+        assert (run.code, run.record["result"], run.record["failure_reason"]) == (
+            1, "failed-findings", "incomplete",
+        )
+        assert run.record["blocking"] == 1
+        assert _quickstart_review_check(run.record) is False
+        observed = _main(tmp_path, "--observe", "--fail-on-incomplete", posted=[bug], result=result)
+        assert (observed.code, observed.record["result"], observed.record["failure_reason"]) == (
+            0, "observe-would-fail", "incomplete",
+        )
+        # Without fail-on-incomplete an incomplete review only warns, and
+        # with the whole review done the findings are the reason.
+        warned = _main(tmp_path, posted=[bug], result=result)
+        assert (warned.code, warned.record["result"], warned.record["failure_reason"]) == (
+            1, "failed-findings", "findings",
+        )
+        assert _quickstart_review_check(warned.record) is True
+        whole = FakeResult(findings=[bug], complete=True)
+        done = _main(tmp_path, "--fail-on-incomplete", posted=[bug], result=whole)
+        assert (done.code, done.record["result"], done.record["failure_reason"]) == (
+            1, "failed-findings", "findings",
+        )
+        assert _quickstart_review_check(done.record) is True
+
     @pytest.mark.parametrize(("flags", "incomplete", "reason"), [
         pytest.param((), ["dispute check"], "incomplete", id="dispute-check"),
         pytest.param(("--fail-on-incomplete",), ["dispute check"], "incomplete", id="dispute-check-fail-on-incomplete"),
@@ -371,7 +418,7 @@ class TestCaps:
             ("--no-fail-on-new-findings", "--fail-on-incomplete"), ["verification"], "incomplete",
             id="incomplete-findings-off",
         ),
-        pytest.param(("--fail-on-incomplete",), ["verification"], "findings", id="findings-then-incomplete"),
+        pytest.param(("--fail-on-incomplete",), ["verification"], "incomplete", id="findings-then-incomplete"),
         pytest.param((), [], "findings", id="findings"),
     ])
     def test_observe_records_the_reason_the_run_would_fail_on(

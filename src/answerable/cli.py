@@ -1645,15 +1645,19 @@ def _note_failure(report: RunReport, inputs: ExitInputs, decision: ExitDecision)
     an unusable answer, as they always have.  A dispute the fix check left
     out past the permission budget wins over them
     (:func:`~answerable.gate.decide_exit` gives ``failed-incomplete``, or
-    ``failed-error`` beside an unusable answer): a workflow that passes the
-    review on ``findings`` must still fail it.
+    ``failed-error`` beside an unusable answer), and so does an incomplete
+    review under ``fail_on_incomplete`` (the result stays
+    ``failed-findings``, or ``failed-error``): a workflow that passes the
+    review on ``findings`` leaves them to the replies check, which holds
+    only the findings posted, so it must still fail it.
     """
     cause = decision.result
     if cause is Result.OBSERVE_WOULD_FAIL:
         cause = decide_exit(replace(inputs, observe=False)).result
     if inputs.blocking_posted and cause in (Result.FAILED_FINDINGS, Result.FAILED_ERROR):
         # Unjudged here means an unusable answer failed the run first.
-        report.failure_reason = "incomplete" if inputs.unjudged else "findings"
+        held = inputs.unjudged or (inputs.incomplete and inputs.fail_on_incomplete)
+        report.failure_reason = "incomplete" if held else "findings"
     elif report.failure_reason is not None:
         return
     elif cause is Result.FAILED_INCOMPLETE:
