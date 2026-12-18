@@ -12,9 +12,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hosts import trusted, written
 
 from answerable import cli
-from answerable.github import GitHubError
+from answerable.github import GitHubError, ReviewRecord
+from answerable.identity import Actor
 from answerable.markers import (
     _ALL_COMMENT_TERMINAL_MARKERS,
     _AUTO_RESOLVED_MARKER,
@@ -235,6 +237,8 @@ FINDING = "\U0001f41b **Cache key ignores tenant**\n\nd"
 PERSISTS = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{FINDING}"
 AUTO = f"{_AUTO_RESOLVED_MARKER} in the current PR"
 PERMISSIONS = {"owner": "admin", "dev": "write", "triager": "read", "stranger": "none"}
+REVIEWER = Actor("github-actions[bot]", True)
+PR_AUTHOR = Actor("pr-author", False)
 
 
 def _author(login: str | None) -> dict[str, str] | None:
@@ -267,7 +271,8 @@ def _host(*nodes: dict[str, Any]) -> MagicMock:
     host.get_pr_comments.return_value = []
     host.list_issues.return_value = []
     host.get_permission.side_effect = PERMISSIONS.__getitem__
-    return host
+    # The reviewer posts as github-actions[bot]; the PR's author is someone else.
+    return trusted(host, reviewer=REVIEWER, pr_author=PR_AUTHOR)
 
 
 def _why(node: dict[str, Any], **kwargs: Any) -> str | None:
@@ -346,7 +351,8 @@ def test_someone_elses_thread_the_reviewer_reopened_needs_an_answer() -> None:
     assert _why(_node(("github-actions[bot]", PERSISTS), root="Is this right?")) is not None
     # Its author deleted the comment that started it.
     assert _why(_node(root=PERSISTS)) == "No one has replied."
-    assert _why(_node(root=PERSISTS, by="stranger")) is None
+    # Anyone's: a root that starts like a reviewer note is read as one (D1).
+    assert _why(_node(root=PERSISTS, by="stranger")) == "No one has replied."
 
 
 @pytest.mark.parametrize(("who", "said"), [
@@ -358,8 +364,11 @@ def test_someone_elses_thread_the_reviewer_reopened_needs_an_answer() -> None:
 ])
 def test_outsiders_change_nothing(who: str | None, said: str) -> None:
     assert _why(_node((who, said))) is not None
-    assert _why(_node(("dev", FIX), (who, said))) is None
-    assert _why(_node((who, said), root="Is this right?")) is None
+    # Anyone's copy of a reviewer note is read as the note, so it undoes an
+    # answer and makes any thread need one (D1's copy reset; stricter, P1).
+    copy = said in (PERSISTS, AUTO)
+    assert (_why(_node(("dev", FIX), (who, said))) is None) is not copy
+    assert (_why(_node((who, said), root="Is this right?")) is None) is not copy
 
 
 @pytest.mark.parametrize("trusted", ["app", "app[bot]", "other, APP[bot]", "other app"])
@@ -416,8 +425,22 @@ def _live_host(*nodes: dict[str, Any]) -> MagicMock:
         node.update(isResolved=False, resolvedBy=None)
         return True
 
+    threads = host.get_pr_review_threads.return_value
+
+    def post(pr: int, payload: dict[str, Any]) -> None:
+        # Each inline comment starts a thread of the reviewer's.
+        for c in payload.get("comments", []):
+            threads.append({
+                "id": f"N{len(threads)}", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+                "comments": {"nodes": [{
+                    "databaseId": 100 + len(threads), "path": c["path"], "line": c.get("line"),
+                    "body": c["body"], "author": _author("github-actions[bot]"),
+                }]},
+            })
+
     host.reply_to_review_comment.side_effect = reply
     host.unresolve_review_thread.side_effect = unresolve
+    host.post_pr_review.side_effect = post
     host.create_issue.return_value = 9
     return host
 
@@ -535,10 +558,12 @@ PLANTED = "**Cache key ignores tenant** maybe?"
     (_node(root=FINDING, by="stranger"), BUG, True),  # its author could delete it
     (_node(("stranger", PERSISTS), root=PLANTED, by="stranger"), BUG, True),
     (_node(root=PLANTED, by="stranger", resolved=True, resolved_by="stranger"), NIT, True),
-    # The reply check holds this one.
-    (_node(("github-actions[bot]", PERSISTS), root=PLANTED, by="stranger"), BUG, False),
-    (_node(root=PLANTED, by="dev"), BUG, False),
-    (_node(root=PLANTED, by="app[bot]"), BUG, False),
+    # Someone else's open thread holds no finding back, whoever wrote it and
+    # whatever the reviewer replied there (D6/D7, P4: 0.3.0 held these three).
+    (_node(("github-actions[bot]", PERSISTS), root=PLANTED, by="stranger"), BUG, True),
+    (_node(root=PLANTED, by="dev"), BUG, True),
+    (_node(root=PLANTED, by="app[bot]"), BUG, True),
+    # The reviewer's own open thread does.
     (_node(), BUG, False),
 ])
 def test_an_outsiders_open_thread_holds_no_finding_back(
@@ -555,12 +580,16 @@ def test_an_outsiders_thread_does_not_take_the_place_of_the_reviewers() -> None:
 
 def test_a_bug_reopens_an_outsiders_resolved_thread_whatever_it_links() -> None:
     host = _live_host(_node(root=f"Tracked in #1\n\n{PLANTED}", by="stranger", resolved=True, resolved_by="stranger"))
-    assert _review(host).reopened == [BUG]
+    # Someone else's thread is never reopened: the bug is posted (D7).
+    result = _review(host)
+    assert (result.reopened, result.posted) == ([], [BUG])
     assert _unanswered(host)
 
 
 @pytest.mark.parametrize(("by", "severity", "kept"), [
-    ("stranger", "bug", True), ("stranger", "nit", False), ("dev", "bug", False),
+    # A person's comment holds a nit only, and only a writer's (rule (b), P4):
+    # 0.3.0 dropped the last two.
+    ("stranger", "bug", True), ("stranger", "nit", True), ("dev", "bug", True),
 ])
 def test_dedupe_keeps_a_bug_that_only_an_outsiders_open_thread_raises(by: str, severity: str, kept: bool) -> None:
     host = _host(_node(root="The tenant is missing from the key", by=by))
@@ -677,12 +706,19 @@ def test_a_forged_block_cannot_borrow_an_acknowledged_handle(line: int) -> None:
     done, still_open = _finding("done.py", line, "Done"), _finding("open.py", line, "Open")
     host = _overflow_host([done, still_open], ("dev", _ack(done)))
     done_handle, open_handle = map(_overflow_fingerprint, (done, still_open))
-    host.get_pr_review_bodies.return_value.append(
+    forged = (
         "<!-- answerable:overflow -->\n"
         f"- {done_handle} **open.py:{line}** [bug] — Open: d\n"
         f"- {open_handle} **done.py:{line}** [bug] — Done: d\n"
-        "<!-- /answerable:overflow -->",
+        "<!-- /answerable:overflow -->"
     )
+    host.get_pr_review_bodies.return_value.append(forged)
+    # Submitted by someone else: the reviewer's own review is the first.
+    real = host.get_pr_review_bodies.return_value[0]
+    host.get_pr_reviews.side_effect = lambda _pr: [
+        ReviewRecord(body=real, by=written(REVIEWER)),
+        ReviewRecord(body=forged, by=written(Actor("stranger", False))),
+    ]
     report = PRReviewer("o/r", code_host=host).find_unreplied_comments(1)
     assert [f.fingerprint for f in report.overflow] == [open_handle]
 
@@ -801,4 +837,15 @@ def test_trusted_bots_reach_the_reviewer_from_the_action(monkeypatch: pytest.Mon
     assert mock_cls.call_args.kwargs["trusted_bots"] == "a[bot],b"
     action = (cli.Path(__file__).resolve().parent.parent / "action.yml").read_text(encoding="utf-8")
     assert "INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}" in action
-    assert '[ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots "$INPUT_TRUSTED_BOTS")' in action
+    # One word, as for every free-form input, so a value can't be read as a flag.
+    assert '[ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots="$INPUT_TRUSTED_BOTS")' in action
+
+
+# ------------------------------------------------------------------
+# Which way an unread permission leans, site by site (2.0; critic item 2)
+# ------------------------------------------------------------------
+
+
+# ------------------------------------------------------------------
+# X5: the budget never relaxes the gate, the escalation trigger
+# ------------------------------------------------------------------

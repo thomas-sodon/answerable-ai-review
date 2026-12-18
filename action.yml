@@ -23,67 +23,347 @@ inputs:
     required: false
     default: ${{ github.repository }}
   pr-number:
-    description: Pull request number. Defaults to the PR that triggered the workflow.
+    description: Pull request number. Defaults to the PR that triggered the workflow (or the one a comment is on). Not needed with mode command or on a merge_group event, which name their PR themselves.
     required: false
-    default: ${{ github.event.pull_request.number }}
+    default: ${{ github.event.pull_request.number || github.event.issue.number }}
   mode:
-    description: "'review' (review the diff and post findings) or 'replies' (read-only check that fails while a reviewer finding is neither resolved nor answered; needs no Claude credential)."
+    description: "'review' (review the diff and post findings), 'replies' (read-only check that fails while a reviewer finding is neither resolved nor answered; needs no Claude credential) or 'command' (run the /answerable comment command of an issue_comment event; needs actions: write, no Claude credential and no checkout). On a merge_group event every mode runs the replies check."
     required: false
     default: review
-  trusted-bots:
-    description: "Bot logins, comma-separated, whose answers, issue links and disputes count (empty = none; only people with write access)."
+  dry-run:
+    description: "'true' prints findings to the log instead of posting them. Empty means false."
     required: false
     default: ""
-  dry-run:
-    description: "'true' prints findings to the log instead of posting them."
-    required: false
-    default: "false"
   verify-findings:
-    description: "'true' runs a second, fresh Claude session that tries to disprove each finding and drops the ones it refutes; 'false' posts findings unverified."
+    description: "'true' runs a second, fresh Claude session that tries to disprove each finding and drops the ones it refutes; 'false' posts findings unverified. Empty means the settings file decides, else true."
     required: false
-    default: "true"
+    default: ""
   dedupe-findings:
-    description: "'true' runs a fresh Claude session that drops findings repeating feedback already on the PR (humans, other agents, earlier reviews); 'false' skips it."
+    description: "'true' runs a fresh Claude session that drops findings repeating feedback already on the PR (humans, other agents, earlier reviews); 'false' skips it. Empty means the settings file decides, else true."
     required: false
-    default: "true"
+    default: ""
   resolve-fixed-threads:
-    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; 'false' skips it."
+    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; 'false' skips it. Empty means the settings file decides, else true."
     required: false
-    default: "true"
+    default: ""
+  profile:
+    description: "A preset of the noise settings: standard (none), quiet (min-severity bug, min-confidence medium, max-findings 5), balanced (min-severity suggestion, max-findings 15) or thorough (effort xhigh). A setting given anywhere wins over it. Empty means the settings file decides, else standard."
+    required: false
+    default: ""
+  min-severity:
+    description: "Post only findings of this severity or higher: nit, suggestion or bug. Empty means the settings file decides, else nit (all)."
+    required: false
+    default: ""
+  min-confidence:
+    description: "Post only findings the verifier is at least this sure of: low, medium or high. Bugs, and findings with no confidence, are always posted. Empty means the settings file decides, else low (all)."
+    required: false
+    default: ""
+  ignore-categories:
+    description: "Finding categories not to post, comma or newline separated, from logic, security, concurrency, error-handling, performance, data, api, test and other. Bugs are always posted. Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  pre-existing:
+    description: "Findings in code the pull request does not change: block posts them like any other, non-blocking posts them without failing the review, omit does not post them. Empty means the settings file decides, else block."
+    required: false
+    default: ""
+  max-findings:
+    description: "Most new findings posted per run. Bugs are always posted; the lowest severities are left out first. Empty means the settings file decides, else 0 (no limit)."
+    required: false
+    default: ""
+  agent-prompt:
+    description: "'true' adds a collapsed 'Prompt for AI agents' block to each finding comment. Empty means the settings file decides, else false."
+    required: false
+    default: ""
   max-diff-chars:
-    description: Maximum diff characters sent to the model (empty = tool default).
+    description: Maximum diff characters sent to the model (empty = the settings file, else 80000).
     required: false
     default: ""
   max-files:
-    description: Maximum number of files included from the diff (empty = tool default).
+    description: Maximum number of files included from the diff (empty = the settings file, else 50).
     required: false
     default: ""
   max-shards:
-    description: Review a diff too large for one review in up to this many parts instead of dropping its largest files (empty = tool default, 1 = off).
+    description: Review a diff too large for one review in up to this many parts instead of dropping its largest files (empty = the settings file, else 1 = off).
     required: false
     default: ""
   gh-timeout:
-    description: Timeout in seconds for each gh CLI call (empty = tool default).
+    description: Timeout in seconds for each gh CLI call (empty = the settings file, else 30).
+    required: false
+    default: ""
+  config:
+    description: "Where the settings file comes from. Empty or 'default-branch' reads config-path from the repository's default branch, at one commit, through the API; changes a pull request makes to it apply after merge. 'off' reads no settings file, as up to 0.2.0."
+    required: false
+    default: ""
+  config-path:
+    description: Path of the settings file on the default branch (empty = answerable.toml).
+    required: false
+    default: ""
+  job-summary:
+    description: "'false' writes no job summary. Empty means the settings file decides, else true."
+    required: false
+    default: ""
+  allowed-link-domains:
+    description: Hosts, besides the GitHub host, that links in posted model text may point to, comma or newline separated (empty = the settings file, else none). Links to any other host are shown as code.
+    required: false
+    default: ""
+  sensitive-paths:
+    description: Path globs added to the built-in sensitive paths, comma or newline separated (empty = the settings file, else none). See the reference for the built-in list.
+    required: false
+    default: ""
+  sensitive-paths-policy:
+    description: "'flag' lists the sensitive files a pull request changes in the job summary and warns once; 'off' does not (empty = the settings file, else flag)."
+    required: false
+    default: ""
+  include-paths:
+    description: Review only the files matching one of these path globs, comma or newline separated (empty = the settings file, else every file).
+    required: false
+    default: ""
+  exclude-paths:
+    description: Leave the files matching these path globs out of the review, comma or newline separated (empty = the settings file, else none).
+    required: false
+    default: ""
+  gitattributes-filter:
+    description: "'generated' leaves out the files the default branch's root .gitattributes marks linguist-generated; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  skip-drafts:
+    description: "'true' skips the review of a draft pull request: the step exits 0 with result skipped. The workflow's pull_request types must include ready_for_review. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  skip-authors:
+    description: Skip the review when the pull request's author and every commit's author and committer are among these logins, such as dependabot[bot], and every commit is verified. Comma or newline separated (empty = the settings file, else none).
+    required: false
+    default: ""
+  skip-labels:
+    description: Skip the review when the pull request has one of these labels, comma or newline separated (empty = the settings file, else none). The workflow's pull_request types must include labeled and unlabeled.
+    required: false
+    default: ""
+  require-labels:
+    description: Skip the review unless the pull request has one of these labels, comma or newline separated (empty = the settings file, else none). The workflow's pull_request types must include labeled and unlabeled.
+    required: false
+    default: ""
+  base-branches:
+    description: Skip the review unless the pull request's base branch matches one of these globs, comma or newline separated (empty = the settings file, else any branch). The workflow's pull_request types must include edited.
+    required: false
+    default: ""
+  model:
+    description: Model ID for every Claude session (empty = the settings file, else the built-in model with provider anthropic). Every other provider needs one of its own IDs.
+    required: false
+    default: ""
+  fallback-model:
+    description: Model ID Claude Code switches to when the model is overloaded or unavailable; must differ from model (empty = the settings file, else none).
+    required: false
+    default: ""
+  light-model:
+    description: Model ID for the dedupe session only; the review, verification and fix check always use model (empty = the settings file, else model).
+    required: false
+    default: ""
+  effort:
+    description: "Reasoning effort for every session: low, medium, high, xhigh or max (empty = the settings file, else high)."
+    required: false
+    default: ""
+  max-turns:
+    description: Most turns per Claude session (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  max-cost-usd:
+    description: Most estimated cost of all the run's Claude sessions, in US dollars (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  session-timeout-minutes:
+    description: Most minutes per Claude session (empty = the settings file, else 0 = no limit). A review session that reaches it fails the run.
+    required: false
+    default: ""
+  provider:
+    description: "Where Claude sessions are served from: anthropic, bedrock, vertex or foundry (empty = anthropic). Every provider but anthropic needs model, and its credentials in the job's environment instead of anthropic-api-key."
+    required: false
+    default: ""
+  anthropic-base-url:
+    description: Base URL of an LLM gateway in front of the Anthropic API (empty = none). With it, ANTHROPIC_AUTH_TOKEN in the step's env can replace anthropic-api-key.
+    required: false
+    default: ""
+  github-host:
+    description: GitHub host for the gh CLI, such as a GitHub Enterprise Server's (empty = the host of github.server_url).
+    required: false
+    default: ""
+  marker-key:
+    description: Secret key, at least 16 characters, that signs the hidden marker on each review Answerable posts. Pass it from a secret, the same in both modes. Empty means review markers are not signed.
+    required: false
+    default: ""
+  tamper-check:
+    description: "What replies mode does when someone else edited Answerable's own reviews or comments, or one of its reviews holds fewer inline comments or overflow findings than it was posted with (a deleted reply on a thread is not noticed): warn or fail (empty = the settings file, else warn)."
+    required: false
+    default: ""
+  fail-on:
+    description: "Lowest severity that fails the check: nit, suggestion or bug. In review mode it applies to the findings posted, in replies mode to the unanswered ones (empty = the settings file, else nit)."
+    required: false
+    default: ""
+  fail-on-new-findings:
+    description: "'false' lets the review pass after it posts blocking findings; errors still fail it. Empty means the settings file decides, else true."
+    required: false
+    default: ""
+  observe:
+    description: "'true' never fails the check on findings or an incomplete review, in either mode; the result is observe-would-fail instead. Errors still fail, and so does a replies check at a head commit that a fork's pull request shares with one from this repository. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  on-error:
+    description: "'warn' lets a review pass, with a warning, when it could not run because of an Anthropic credential, credit or quota error, or because GitHub failed while the pull request was read; 'fail' does not. Never in replies mode (empty = the settings file, else fail)."
+    required: false
+    default: ""
+  fail-on-incomplete:
+    description: "'true' fails the review when it did not read the whole diff or a pass after it stopped at a cap (a dispute the fix check left unchecked past the permission budget fails it anyway). Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  resolvers:
+    description: "'can-answer' counts a finding thread as answered when someone who can answer resolves it; 'has-reply' also needs a stated answer on it. Outdated threads are never exempt. Empty means the settings file decides, else can-answer."
+    required: false
+    default: ""
+  trusted-bots:
+    description: "Bot logins, comma-separated, such as my-app[bot], whose answers, acknowledgements, resolves, disputes and issue links count. Never read from the settings file. Empty means none: only people with write access can answer."
+    required: false
+    default: ""
+  review-instructions:
+    description: The team's review instructions, for the review and verification sessions. Free text, up to 20 KB. Empty means the settings file decides, else none.
+    required: false
+    default: ""
+  instructions-file:
+    description: "File of review instructions, read from the default branch through the API, up to 20 KB. Empty means the settings file decides, else REVIEW.md, then .github/answerable/REVIEW.md. 'off' reads none."
+    required: false
+    default: ""
+  learnings-file:
+    description: "File of known non-defects and team decisions, read from the default branch, up to 20 KB. Empty means the settings file decides, else .github/answerable/learnings.md. 'off' reads none."
+    required: false
+    default: ""
+  exclusions:
+    description: "What the review should not report, one per line. '[id] text' gives one an id; the rest are E1, E2, ... Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  agent-guidelines:
+    description: "'default-branch' shows the review AGENTS.md, CLAUDE.md and .github/copilot-instructions.md from the default branch, as background; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  linked-issues:
+    description: "'on' shows the review the issues in this repository that the pull request says it closes; 'off' does not (empty = the settings file, else off)."
+    required: false
+    default: ""
+  language:
+    description: Language the model writes the summary, findings and reasons in, such as Japanese. Empty means the settings file decides, else English.
+    required: false
+    default: ""
+  linters:
+    description: "The linters, formatters and type checkers the project runs, such as 'ruff and mypy', whose findings the review leaves to them. One line. Empty means the settings file decides, else none."
+    required: false
+    default: ""
+  context-paths:
+    description: Directories outside the working directory that the model may also read, comma or newline separated, such as a checkout of a shared library. Each must exist and may not be the workspace or in or above it, the home directory, RUNNER_TEMP or a system directory. Never read from the settings file. Empty means none.
+    required: false
+    default: ""
+  context-paths-on-forks:
+    description: "'true' gives the model context-paths for pull requests from forks too. Empty means false: a fork's pull request gets none."
+    required: false
+    default: ""
+  allow-credentials-in-checkout:
+    description: "'true' runs the review even when credentials are readable in the working directory, where the model can read them. Unsafe. Empty means false."
+    required: false
+    default: ""
+  findings-file:
+    description: "Absolute path of a JSON file to write every finding of the review to, with what became of it (posted, suppressed, refuted, revised, a duplicate) and why, such as a file in runner.temp. Must lead outside the working directory and the context paths. Written only when a review ran. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Absolute path of a SARIF 2.1.0 file to write the review's standing findings to, for github/codeql-action/upload-sarif, such as a file in runner.temp. Must lead outside the working directory and the context paths. Written only when a review ran. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
+  debug-transcript-dir:
+    description: "Absolute path of a directory to write each Claude session's messages to, one JSONL file per session, for debugging. Must lead outside the working directory and the context paths. The files hold the prompts, the pull request's text and diff and the files the model read, with credentials scrubbed: do not upload them from a pull request run on a public repository. Never read from the settings file. Empty means none."
+    required: false
+    default: ""
+  full-review:
+    description: "'true' always reviews the diff afresh. 'false' lets a review on a pull_request event, at its first attempt and with marker-key set, carry forward the verdict of the last complete review of the same diff and start no Claude session. Empty means the settings file decides, else false."
+    required: false
+    default: ""
+  review-check-name:
+    description: The name of the review check (its job's name) that the /answerable review comment command re-runs. Empty means the settings file decides, else review.
+    required: false
+    default: ""
+  replies-check-name:
+    description: The name of the replies check (its job's name) that the /answerable recheck comment command re-runs. Empty means the settings file decides, else replies.
+    required: false
+    default: ""
+  working-directory:
+    description: Directory to run in, relative to the workspace, such as the subdirectory the pull request is checked out into. The model can read every file under it (empty = the workspace).
     required: false
     default: ""
   python-version:
-    description: Python version used to run the reviewer.
+    description: Python version used to run the reviewer, as actions/setup-python reads it. 3.14 takes the newest 3.14 release setup-python finds, so the interpreter and the pip it bundles can change between runs; give a full version, such as 3.14.2, to run the same one every time.
     required: false
     default: "3.14"
+
+outputs:
+  outcome:
+    description: "'passed' (the step exited 0) or 'failed'."
+    value: ${{ steps.answerable.outputs.outcome }}
+  result:
+    description: "What the run ended as: passed, failed-findings, failed-unanswered, failed-error, failed-incomplete, observe-would-fail, error-allowed, carried-forward, withheld or skipped."
+    value: ${{ steps.answerable.outputs.result }}
+  findings-count:
+    description: Findings left after verification and dedupe (review), or unanswered findings (replies). Empty if the run ended first.
+    value: ${{ steps.answerable.outputs.findings-count }}
+  posted-count:
+    description: Findings newly posted or reopened. 0 in a dry run and in replies mode. Empty if the run ended first.
+    value: ${{ steps.answerable.outputs.posted-count }}
+  blocking-count:
+    description: Findings that fail the check (posted or reopened, would be in a dry run, or unanswered). A pre-existing finding posted with pre-existing non-blocking does not count. Empty if the run ended first.
+    value: ${{ steps.answerable.outputs.blocking-count }}
+  unanswered-count:
+    description: Unanswered findings (replies mode only).
+    value: ${{ steps.answerable.outputs.unanswered-count }}
+  omitted-files-count:
+    description: Changed files the review could not read, past the size limits or with no diff from GitHub (files the noise and path rules leave out do not count). Empty if no review ran.
+    value: ${{ steps.answerable.outputs.omitted-files-count }}
+  cost-usd:
+    description: Estimated cost of the Claude sessions in US dollars. Empty if none reported one.
+    value: ${{ steps.answerable.outputs.cost-usd }}
+  reviewed-sha:
+    description: The head commit the review read and posted against. Empty in replies mode, or if the run ended first.
+    value: ${{ steps.answerable.outputs.reviewed-sha }}
+  run-record-path:
+    description: Path of the run record JSON.
+    value: ${{ steps.answerable.outputs.run-record-path }}
+  skipped-reason:
+    description: "Why the review was skipped: draft, base-branch, missing-label, label or author. Empty when it was not."
+    value: ${{ steps.answerable.outputs.skipped-reason }}
+  findings-file-path:
+    description: The findings file written (findings-file). Empty if none was written.
+    value: ${{ steps.answerable.outputs.findings-file-path }}
+  sarif-file-path:
+    description: The SARIF file written (sarif-file). Empty if none was written.
+    value: ${{ steps.answerable.outputs.sarif-file-path }}
 
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v6
+    # A full commit SHA: a moving tag would change what runs in the job,
+    # before the step that holds the secrets, with each release.
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
       with:
         python-version: ${{ inputs.python-version }}
 
     - name: Install answerable
       shell: bash
       # -I: plain "python -m pip" would run a pip/ package from the PR checkout.
-      run: python -I -m pip install --quiet "${{ github.action_path }}"
+      # constraints.txt pins the Agent SDK (and the Claude Code it bundles),
+      # every package it needs, and the setuptools that builds answerable, so
+      # a new release reaches the action only with a new version of the
+      # action. pip does not apply --constraint to an isolated build
+      # environment, which would take the newest setuptools, so the pinned
+      # one is installed first and the build uses it.
+      run: |
+        python -I -m pip install --quiet --constraint "${{ github.action_path }}/constraints.txt" setuptools
+        python -I -m pip install --quiet --no-build-isolation --constraint "${{ github.action_path }}/constraints.txt" "${{ github.action_path }}"
 
     - name: Run answerable
+      id: answerable
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
@@ -92,45 +372,219 @@ runs:
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_PR: ${{ inputs.pr-number }}
         INPUT_MODE: ${{ inputs.mode }}
-        INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}
         INPUT_DRY_RUN: ${{ inputs.dry-run }}
         INPUT_VERIFY_FINDINGS: ${{ inputs.verify-findings }}
         INPUT_DEDUPE_FINDINGS: ${{ inputs.dedupe-findings }}
         INPUT_RESOLVE_FIXED_THREADS: ${{ inputs.resolve-fixed-threads }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_MIN_SEVERITY: ${{ inputs.min-severity }}
+        INPUT_MIN_CONFIDENCE: ${{ inputs.min-confidence }}
+        INPUT_IGNORE_CATEGORIES: ${{ inputs.ignore-categories }}
+        INPUT_PRE_EXISTING: ${{ inputs.pre-existing }}
+        INPUT_MAX_FINDINGS: ${{ inputs.max-findings }}
+        INPUT_AGENT_PROMPT: ${{ inputs.agent-prompt }}
         INPUT_MAX_DIFF_CHARS: ${{ inputs.max-diff-chars }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_MAX_SHARDS: ${{ inputs.max-shards }}
         INPUT_GH_TIMEOUT: ${{ inputs.gh-timeout }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_CONFIG_PATH: ${{ inputs.config-path }}
+        INPUT_JOB_SUMMARY: ${{ inputs.job-summary }}
+        INPUT_ALLOWED_LINK_DOMAINS: ${{ inputs.allowed-link-domains }}
+        INPUT_SENSITIVE_PATHS: ${{ inputs.sensitive-paths }}
+        INPUT_SENSITIVE_PATHS_POLICY: ${{ inputs.sensitive-paths-policy }}
+        INPUT_INCLUDE_PATHS: ${{ inputs.include-paths }}
+        INPUT_EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        INPUT_GITATTRIBUTES_FILTER: ${{ inputs.gitattributes-filter }}
+        INPUT_SKIP_DRAFTS: ${{ inputs.skip-drafts }}
+        INPUT_SKIP_AUTHORS: ${{ inputs.skip-authors }}
+        INPUT_SKIP_LABELS: ${{ inputs.skip-labels }}
+        INPUT_REQUIRE_LABELS: ${{ inputs.require-labels }}
+        INPUT_BASE_BRANCHES: ${{ inputs.base-branches }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_FALLBACK_MODEL: ${{ inputs.fallback-model }}
+        INPUT_LIGHT_MODEL: ${{ inputs.light-model }}
+        INPUT_EFFORT: ${{ inputs.effort }}
+        INPUT_MAX_TURNS: ${{ inputs.max-turns }}
+        INPUT_MAX_COST_USD: ${{ inputs.max-cost-usd }}
+        INPUT_SESSION_TIMEOUT_MINUTES: ${{ inputs.session-timeout-minutes }}
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
+        INPUT_GITHUB_HOST: ${{ inputs.github-host }}
+        INPUT_MARKER_KEY: ${{ inputs.marker-key }}
+        INPUT_TAMPER_CHECK: ${{ inputs.tamper-check }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_NEW_FINDINGS: ${{ inputs.fail-on-new-findings }}
+        INPUT_OBSERVE: ${{ inputs.observe }}
+        INPUT_ON_ERROR: ${{ inputs.on-error }}
+        INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
+        INPUT_RESOLVERS: ${{ inputs.resolvers }}
+        INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}
+        INPUT_REVIEW_INSTRUCTIONS: ${{ inputs.review-instructions }}
+        INPUT_INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}
+        INPUT_LEARNINGS_FILE: ${{ inputs.learnings-file }}
+        INPUT_EXCLUSIONS: ${{ inputs.exclusions }}
+        INPUT_AGENT_GUIDELINES: ${{ inputs.agent-guidelines }}
+        INPUT_LINKED_ISSUES: ${{ inputs.linked-issues }}
+        INPUT_LANGUAGE: ${{ inputs.language }}
+        INPUT_LINTERS: ${{ inputs.linters }}
+        INPUT_CONTEXT_PATHS: ${{ inputs.context-paths }}
+        INPUT_CONTEXT_PATHS_ON_FORKS: ${{ inputs.context-paths-on-forks }}
+        INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT: ${{ inputs.allow-credentials-in-checkout }}
+        INPUT_FINDINGS_FILE: ${{ inputs.findings-file }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_DEBUG_TRANSCRIPT_DIR: ${{ inputs.debug-transcript-dir }}
+        INPUT_FULL_REVIEW: ${{ inputs.full-review }}
+        INPUT_REVIEW_CHECK_NAME: ${{ inputs.review-check-name }}
+        INPUT_REPLIES_CHECK_NAME: ${{ inputs.replies-check-name }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         # The PR could otherwise switch its own review off in answerable.toml.
         ANSWERABLE_IGNORE_REPO_CONFIG: "1"
       run: |
         set -euo pipefail
-        if [ -z "$INPUT_PR" ]; then
+        # A merge queue run and a comment command name their pull request
+        # themselves (the merge queue branch, the event payload).
+        own_pr=false
+        if [ "${GITHUB_EVENT_NAME:-}" = merge_group ] || [ "$INPUT_MODE" = command ]; then
+          own_pr=true
+        fi
+        if [ -z "$INPUT_PR" ] && [ "$own_pr" != true ]; then
           echo "::error::pr-number is empty; run on a pull_request event or pass pr-number explicitly"
           exit 1
         fi
         # Drop empty credentials so the SDK does not see a blank variable.
         [ -n "$ANTHROPIC_API_KEY" ] || unset ANTHROPIC_API_KEY
         [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || unset CLAUDE_CODE_OAUTH_TOKEN
-        args=(--repo "$INPUT_REPO" --pr "$INPUT_PR")
+        # gh talks to this host. A GitHub Enterprise Server's token is read
+        # from GH_ENTERPRISE_TOKEN, not GH_TOKEN.
+        gh_host="$INPUT_GITHUB_HOST"
+        if [ -z "$gh_host" ]; then
+          gh_host="${GITHUB_SERVER_URL:-https://github.com}"
+          gh_host="${gh_host#*://}"
+          gh_host="${gh_host%%/*}"
+        fi
+        export GH_HOST="$gh_host"
+        case "$gh_host" in
+          github.com | *.ghe.com) ;;
+          *) export GH_ENTERPRISE_TOKEN="${GH_ENTERPRISE_TOKEN:-${GH_TOKEN:-}}" ;;
+        esac
+        args=(--repo "$INPUT_REPO")
+        [ -n "$INPUT_PR" ] && args+=(--pr "$INPUT_PR")
+        # A true/false input: true -> --NAME, false -> --no-NAME, empty -> no
+        # flag, so the settings file or the built-in default decides.
+        bool_arg() {
+          case "$2" in
+            "") ;;
+            true) args+=("--$1") ;;
+            false) args+=("--no-$1") ;;
+            *) echo "::error::$1 must be true, false or empty"; exit 1 ;;
+          esac
+        }
         case "$INPUT_MODE" in
           review)
-            if [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-              echo "::error::mode 'review' needs anthropic-api-key or claude-code-oauth-token"
-              exit 1
-            fi
+            provider="${INPUT_PROVIDER:-${ANSWERABLE_PROVIDER:-anthropic}}"
+            base_url="${INPUT_ANTHROPIC_BASE_URL:-${ANSWERABLE_ANTHROPIC_BASE_URL:-}}"
+            case "$provider" in
+              anthropic)
+                # answerable fails the run without a credential, after the
+                # skip rules, so a skipped pull request needs none. A merge
+                # queue run checks the replies and needs none either.
+                if [ "$own_pr" != true ] \
+                  && [ -z "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] \
+                  && { [ -z "$base_url" ] || [ -z "${ANTHROPIC_AUTH_TOKEN:-}" ]; }; then
+                  args+=(--missing-anthropic-credential)
+                fi
+                ;;
+              # answerable checks the provider's own variables before any session.
+              bedrock | vertex | foundry) ;;
+              *) echo "::error::provider must be anthropic, bedrock, vertex, foundry or empty"; exit 1 ;;
+            esac
+            args+=(--mode review)
             ;;
-          replies) args+=(--require-comment-replies) ;;
-          *) echo "::error::unknown mode '$INPUT_MODE' (expected 'review' or 'replies')"; exit 1 ;;
+          replies) args+=(--mode replies) ;;
+          command) args+=(--mode command) ;;
+          *) echo "::error::unknown mode '$INPUT_MODE' (expected 'review', 'replies' or 'command')"; exit 1 ;;
         esac
-        [ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots "$INPUT_TRUSTED_BOTS")
-        [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
-        [ "$INPUT_VERIFY_FINDINGS" = "false" ] && args+=(--skip-verification)
-        [ "$INPUT_DEDUPE_FINDINGS" = "false" ] && args+=(--skip-dedupe)
-        [ "$INPUT_RESOLVE_FIXED_THREADS" = "false" ] && args+=(--skip-resolve-fixed)
+        case "$INPUT_CONFIG" in
+          "" | default-branch) args+=(--config-source default-branch) ;;
+          off) args+=(--config-source local) ;;
+          *) echo "::error::config must be default-branch, off or empty"; exit 1 ;;
+        esac
+        case "$INPUT_DRY_RUN" in
+          "" | false) ;;
+          true) args+=(--dry-run) ;;
+          *) echo "::error::dry-run must be true, false or empty"; exit 1 ;;
+        esac
+        bool_arg verify-findings "$INPUT_VERIFY_FINDINGS"
+        bool_arg dedupe-findings "$INPUT_DEDUPE_FINDINGS"
+        bool_arg resolve-fixed-threads "$INPUT_RESOLVE_FIXED_THREADS"
+        # A free-form value (text, a list, a path, a name) goes as --flag=value,
+        # so one that starts with '-' stays a value. No choice starts with '-',
+        # and argparse reads a negative number as a value.
+        [ -n "$INPUT_PROFILE" ] && args+=(--profile "$INPUT_PROFILE")
+        [ -n "$INPUT_MIN_SEVERITY" ] && args+=(--min-severity "$INPUT_MIN_SEVERITY")
+        [ -n "$INPUT_MIN_CONFIDENCE" ] && args+=(--min-confidence "$INPUT_MIN_CONFIDENCE")
+        [ -n "$INPUT_IGNORE_CATEGORIES" ] && args+=(--ignore-categories="$INPUT_IGNORE_CATEGORIES")
+        [ -n "$INPUT_PRE_EXISTING" ] && args+=(--pre-existing "$INPUT_PRE_EXISTING")
+        [ -n "$INPUT_MAX_FINDINGS" ] && args+=(--max-findings "$INPUT_MAX_FINDINGS")
+        bool_arg agent-prompt "$INPUT_AGENT_PROMPT"
+        bool_arg job-summary "$INPUT_JOB_SUMMARY"
         [ -n "$INPUT_MAX_DIFF_CHARS" ] && args+=(--max-diff-chars "$INPUT_MAX_DIFF_CHARS")
         [ -n "$INPUT_MAX_FILES" ] && args+=(--max-files "$INPUT_MAX_FILES")
         [ -n "$INPUT_MAX_SHARDS" ] && args+=(--max-shards "$INPUT_MAX_SHARDS")
         [ -n "$INPUT_GH_TIMEOUT" ] && args+=(--gh-timeout "$INPUT_GH_TIMEOUT")
+        [ -n "$INPUT_CONFIG_PATH" ] && args+=(--config-path="$INPUT_CONFIG_PATH")
+        [ -n "$INPUT_ALLOWED_LINK_DOMAINS" ] && args+=(--allowed-link-domains="$INPUT_ALLOWED_LINK_DOMAINS")
+        [ -n "$INPUT_SENSITIVE_PATHS" ] && args+=(--sensitive-paths="$INPUT_SENSITIVE_PATHS")
+        [ -n "$INPUT_SENSITIVE_PATHS_POLICY" ] && args+=(--sensitive-paths-policy "$INPUT_SENSITIVE_PATHS_POLICY")
+        [ -n "$INPUT_INCLUDE_PATHS" ] && args+=(--include-paths="$INPUT_INCLUDE_PATHS")
+        [ -n "$INPUT_EXCLUDE_PATHS" ] && args+=(--exclude-paths="$INPUT_EXCLUDE_PATHS")
+        [ -n "$INPUT_GITATTRIBUTES_FILTER" ] && args+=(--gitattributes-filter "$INPUT_GITATTRIBUTES_FILTER")
+        bool_arg skip-drafts "$INPUT_SKIP_DRAFTS"
+        [ -n "$INPUT_SKIP_AUTHORS" ] && args+=(--skip-authors="$INPUT_SKIP_AUTHORS")
+        [ -n "$INPUT_SKIP_LABELS" ] && args+=(--skip-labels="$INPUT_SKIP_LABELS")
+        [ -n "$INPUT_REQUIRE_LABELS" ] && args+=(--require-labels="$INPUT_REQUIRE_LABELS")
+        [ -n "$INPUT_BASE_BRANCHES" ] && args+=(--base-branches="$INPUT_BASE_BRANCHES")
+        [ -n "$INPUT_MODEL" ] && args+=(--model="$INPUT_MODEL")
+        [ -n "$INPUT_FALLBACK_MODEL" ] && args+=(--fallback-model="$INPUT_FALLBACK_MODEL")
+        [ -n "$INPUT_LIGHT_MODEL" ] && args+=(--light-model="$INPUT_LIGHT_MODEL")
+        [ -n "$INPUT_EFFORT" ] && args+=(--effort "$INPUT_EFFORT")
+        [ -n "$INPUT_MAX_TURNS" ] && args+=(--max-turns "$INPUT_MAX_TURNS")
+        [ -n "$INPUT_MAX_COST_USD" ] && args+=(--max-cost-usd "$INPUT_MAX_COST_USD")
+        [ -n "$INPUT_SESSION_TIMEOUT_MINUTES" ] && args+=(--session-timeout-minutes "$INPUT_SESSION_TIMEOUT_MINUTES")
+        [ -n "$INPUT_PROVIDER" ] && args+=(--provider "$INPUT_PROVIDER")
+        [ -n "$INPUT_ANTHROPIC_BASE_URL" ] && args+=(--anthropic-base-url="$INPUT_ANTHROPIC_BASE_URL")
+        [ -n "$INPUT_GITHUB_HOST" ] && args+=(--github-host="$INPUT_GITHUB_HOST")
+        # A secret: passed in the environment, never on the command line.
+        [ -n "$INPUT_MARKER_KEY" ] && export ANSWERABLE_MARKER_KEY="$INPUT_MARKER_KEY"
+        [ -n "$INPUT_TAMPER_CHECK" ] && args+=(--tamper-check "$INPUT_TAMPER_CHECK")
+        [ -n "$INPUT_FAIL_ON" ] && args+=(--fail-on "$INPUT_FAIL_ON")
+        bool_arg fail-on-new-findings "$INPUT_FAIL_ON_NEW_FINDINGS"
+        bool_arg observe "$INPUT_OBSERVE"
+        [ -n "$INPUT_ON_ERROR" ] && args+=(--on-error "$INPUT_ON_ERROR")
+        bool_arg fail-on-incomplete "$INPUT_FAIL_ON_INCOMPLETE"
+        [ -n "$INPUT_RESOLVERS" ] && args+=(--resolvers "$INPUT_RESOLVERS")
+        [ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots="$INPUT_TRUSTED_BOTS")
+        [ -n "$INPUT_REVIEW_INSTRUCTIONS" ] && args+=(--review-instructions="$INPUT_REVIEW_INSTRUCTIONS")
+        [ -n "$INPUT_INSTRUCTIONS_FILE" ] && args+=(--instructions-file="$INPUT_INSTRUCTIONS_FILE")
+        [ -n "$INPUT_LEARNINGS_FILE" ] && args+=(--learnings-file="$INPUT_LEARNINGS_FILE")
+        [ -n "$INPUT_EXCLUSIONS" ] && args+=(--exclusions="$INPUT_EXCLUSIONS")
+        [ -n "$INPUT_AGENT_GUIDELINES" ] && args+=(--agent-guidelines "$INPUT_AGENT_GUIDELINES")
+        [ -n "$INPUT_LINKED_ISSUES" ] && args+=(--linked-issues "$INPUT_LINKED_ISSUES")
+        [ -n "$INPUT_LANGUAGE" ] && args+=(--language="$INPUT_LANGUAGE")
+        [ -n "$INPUT_LINTERS" ] && args+=(--linters="$INPUT_LINTERS")
+        [ -n "$INPUT_CONTEXT_PATHS" ] && args+=(--context-paths="$INPUT_CONTEXT_PATHS")
+        bool_arg context-paths-on-forks "$INPUT_CONTEXT_PATHS_ON_FORKS"
+        bool_arg allow-credentials-in-checkout "$INPUT_ALLOW_CREDENTIALS_IN_CHECKOUT"
+        [ -n "$INPUT_FINDINGS_FILE" ] && args+=(--findings-file="$INPUT_FINDINGS_FILE")
+        [ -n "$INPUT_SARIF_FILE" ] && args+=(--sarif-file="$INPUT_SARIF_FILE")
+        [ -n "$INPUT_DEBUG_TRANSCRIPT_DIR" ] && args+=(--debug-transcript-dir="$INPUT_DEBUG_TRANSCRIPT_DIR")
+        bool_arg full-review "$INPUT_FULL_REVIEW"
+        [ -n "$INPUT_REVIEW_CHECK_NAME" ] && args+=(--review-check-name="$INPUT_REVIEW_CHECK_NAME")
+        [ -n "$INPUT_REPLIES_CHECK_NAME" ] && args+=(--replies-check-name="$INPUT_REPLIES_CHECK_NAME")
         args+=(--run-record "$RUNNER_TEMP/answerable-run-$INPUT_MODE.json")
+        # Sessions can read every file under the directory they run in.
+        if [ -n "$INPUT_WORKING_DIRECTORY" ]; then
+          cd -- "$INPUT_WORKING_DIRECTORY" || { echo "::error::working-directory is not a directory"; exit 1; }
+        fi
         answerable "${args[@]}"

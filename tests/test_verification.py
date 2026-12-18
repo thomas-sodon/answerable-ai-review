@@ -246,8 +246,9 @@ async def test_revised_finding_replaces_original_in_place() -> None:
 
 @pytest.mark.asyncio
 async def test_revision_never_carries_over_original_suggested_code() -> None:
-    """The verifier never saw the original suggested_code, so it may no longer
-    match the corrected finding — drop it unless the revision supplies one."""
+    """The verifier judged the original suggested_code against the claim as
+    reported, so it may no longer match the corrected finding — drop it unless
+    the revision supplies one."""
     verdicts = _result({"verdicts": [
         {"id": 0, "verdict": "revised", "revised": {"description": "sharper"}},
     ]})
@@ -270,7 +271,7 @@ async def test_revision_never_carries_over_original_suggested_code() -> None:
 async def test_unusable_revision_keeps_original(
     revision: object, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    entry: dict[str, object] = {"id": 0, "verdict": "revised"}
+    entry: dict[str, object] = {"id": 0, "verdict": "revised", "suggestion_ok": True}
     if revision is not None:
         entry["revised"] = revision
     with caplog.at_level(logging.WARNING, logger="answerable"):

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, issue_record, trusted, written
 
-from answerable.github import GitHubError
+from answerable.github import GitHubClient, GitHubError
+from answerable.identity import Actor, Authorship
+from answerable.markers import _DEFECT_PERSISTS_MARKER
 from answerable.review import PRReviewer, ReviewFinding, ReviewThread
 
 # ------------------------------------------------------------------
@@ -15,6 +19,7 @@ from answerable.review import PRReviewer, ReviewFinding, ReviewThread
 # ------------------------------------------------------------------
 
 LABELS = [{"name": "ai-review"}]
+DEV = Actor("dev", False)  # a writer: the bridge reads push access by default
 
 MULTI_FILE_DIFF = """\
 diff --git a/a.py b/a.py
@@ -57,15 +62,13 @@ def _graphql_thread_node(
     reply_bodies: list[str] | None = None,
 ) -> dict[str, object]:
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body,
-         "author": {"__typename": "Bot", "login": "github-actions"}},
+        {"databaseId": comment_id, "path": path, "body": body, "author": {"login": "github-actions"}},
     ]
     for i, reply in enumerate(reply_bodies or []):
         comments.append({
             "databaseId": comment_id + 1 + i,
             "path": path,
             "body": reply,
-            "author": {"__typename": "User", "login": "dev"},
         })
     return {
         "id": thread_id,
@@ -80,8 +83,7 @@ def _reviewer(host: MagicMock | None = None) -> PRReviewer:
         host = MagicMock()
         host.list_issues.return_value = []
         host.get_pr_review_threads.return_value = []
-    host.get_permission.return_value = "write"
-    return PRReviewer("owner/repo", code_host=host)
+    return PRReviewer("owner/repo", code_host=trusted(host))
 
 
 # ------------------------------------------------------------------
@@ -136,7 +138,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == []
 
@@ -148,7 +150,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="nit")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == []
 
@@ -158,7 +160,7 @@ class TestFilterTrackedFindingsAllSeverities:
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
 
-        result = reviewer._filter_tracked_findings([finding])
+        result = reviewer._filter_tracked_findings([finding], 10)
 
         assert result == [finding]
 
@@ -173,7 +175,8 @@ class TestThreadDisputesFinding:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
             body="bug",
-            reply_bodies=["Could not prove this defect with a failing test."], reply_authors=["dev"],
+            reply_bodies=["Could not prove this defect with a failing test."],
+            reply_authors=["dev"], reply_by=[written(DEV)],
         )
         assert _reviewer()._thread_disputes_finding(thread) is True
 
@@ -181,7 +184,8 @@ class TestThreadDisputesFinding:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
             body="bug",
-            reply_bodies=["Could not prove this bug with a failing test."], reply_authors=["dev"],
+            reply_bodies=["Could not prove this bug with a failing test."],
+            reply_authors=["dev"], reply_by=[written(DEV)],
         )
         assert _reviewer()._thread_disputes_finding(thread) is True
 
@@ -201,7 +205,7 @@ class TestThreadDisputesFinding:
                 "Could not prove this defect",
                 "\u23f3 Working on a fix...",
             ],
-            reply_authors=["dev", "dev"],
+            reply_authors=["dev", "dev"], reply_by=[written(DEV), written(DEV)],
         )
         assert _reviewer()._thread_disputes_finding(thread) is False
 
@@ -318,8 +322,9 @@ class TestHandleDisagreements:
             thread_id="PRRT_1", comment_id=100, path="app/review.py",
             body="\U0001f4a1 **Unused import detected**\nos is unused",
             author="github-actions[bot]",
-            reply_bodies=["Could not prove this defect."], reply_authors=["dev"],
+            reply_bodies=["Could not prove this defect."], reply_authors=["dev"], reply_by=[written(DEV)],
             is_resolved=False, is_outdated=False,
+            root_by=written(REVIEWER),
         )
         finding = _make_finding(severity="suggestion")
 
@@ -562,10 +567,9 @@ class TestHandleDisagreements:
             "isResolved": False,
             "comments": {"nodes": [
                 {"databaseId": 100, "path": "app/review.py",
-                 "body": root_body, "author": {"__typename": "Bot", "login": "github-actions"}},
+                 "body": root_body, "author": {"login": "github-actions"}},
                 {"databaseId": 101, "path": "app/review.py",
-                 "author": {"__typename": "User", "login": "dev"},
-                 "body": "Could not prove this defect with a failing test."},
+                      "body": "Could not prove this defect with a failing test."},
             ]},
         }
         host = MagicMock()
@@ -585,6 +589,73 @@ class TestHandleDisagreements:
         assert escalated == [finding_a]
         assert remaining == [finding_b]
 
+    @pytest.mark.parametrize("by", [
+        written(PR_AUTHOR),
+        written(MAINTAINER, edited_by=PR_AUTHOR),
+        written(REVIEWER),  # the reviewer's, but without the ai-review label
+        written(OUTSIDER),  # no push access
+    ])
+    def test_issue_that_may_not_track_is_not_reused(self, by: Authorship) -> None:
+        """An open issue that may not track a finding is never reused: a fresh
+        one is filed (C1)."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(
+                reply_bodies=["Could not prove this defect."],
+            ),
+        ]
+        host.create_issue.return_value = 55
+        reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda **_: [issue_record(
+            77, "review.py unused import detected", "app/review.py unused imports detected", by=by,
+        )]
+        host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = reviewer._handle_disagreements(10, [finding])
+
+        assert remaining == []
+        assert escalated == [finding]
+        host.create_issue.assert_called_once()
+        body = host.reply_to_review_comment.call_args[0][2]
+        assert "Tracked in #55" in body
+        assert "#77" not in body
+
+    @pytest.mark.parametrize(("by", "reused"), [
+        pytest.param(written(MAINTAINER), True, id="a-maintainers"),
+        pytest.param(written(PR_AUTHOR), False, id="the-pr-authors-with-write-access"),
+        pytest.param(written(OUTSIDER), False, id="an-outsiders"),
+        pytest.param(written(MAINTAINER, edited_by=OUTSIDER), False, id="edited-by-an-outsider"),
+        pytest.param(written(Actor("helper[bot]", True)), False, id="another-bots"),
+    ])
+    def test_a_look_alike_issue_is_reused_only_with_provenance(self, by: Authorship, reused: bool) -> None:
+        """The one predicate decides reuse and holding (D5): a labelled
+        issue with the finding's exact title and file is reused only when it
+        may track the finding; otherwise a new issue is filed."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]),
+        ]
+        host.create_issue.return_value = 55
+        reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda **_: [issue_record(
+            77, "AI Review: Unused import detected", "app/review.py has an unused import", by=by,
+            labels=("ai-review",),
+        )]
+        host.get_push_permission.side_effect = lambda login: login in (MAINTAINER.login, PR_AUTHOR.login)
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = reviewer._handle_disagreements(10, [finding])
+
+        assert (remaining, escalated) == ([], [finding])
+        body = host.reply_to_review_comment.call_args[0][2]
+        if reused:
+            host.create_issue.assert_not_called()
+            assert body.startswith("Tracked in #77 ")
+        else:
+            host.create_issue.assert_called_once()
+            assert body.startswith("Tracked in #55 ") and "#77" not in body
+
     def test_matching_issue_without_number_falls_through_to_creation(self) -> None:
         """If `_find_matching_issue` returns a dict missing 'number', the handler
         falls through to creating a fresh issue rather than posting 'Tracked in #None'."""
@@ -594,12 +665,21 @@ class TestHandleDisagreements:
                 reply_bodies=["Could not prove this defect."],
             ),
         ]
-        # Matching issue present but the 'number' key is absent.
-        host.list_issues.return_value = [
-            {"title": "Unused import", "body": "app/review.py", "labels": LABELS},
-        ]
+        # Matching issue present but the 'number' key is absent.  The merged
+        # reviewer reads open issues through list_open_issues, so the node
+        # goes through the client's own parser, as GitHub would send it.
+        client = GitHubClient(repo="owner/repo")
+        node = {
+            "title": "Unused import", "body": "app/review.py", "lastEditedAt": None,
+            "author": {"__typename": "User", "login": "dev"},
+            "labels": {"nodes": [{"name": "ai-review"}]}, "timelineItems": {"nodes": []},
+        }
+        page = MagicMock(stdout=json.dumps({"data": {"repository": {"issues": {
+            "nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None},
+        }}}}))
         host.create_issue.return_value = 55
         reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda **kw: _listed(client, page, **kw)
         finding = _make_finding(severity="suggestion")
 
         remaining, escalated = reviewer._handle_disagreements(10, [finding])
@@ -610,6 +690,11 @@ class TestHandleDisagreements:
         body = host.reply_to_review_comment.call_args[0][2]
         assert "Tracked in #55" in body
         assert "#None" not in body
+
+
+def _listed(client: GitHubClient, page: MagicMock, **kw: object) -> list[object]:
+    with patch.object(client, "_run", return_value=page):
+        return list(client.list_open_issues(**kw))
 
 
 # ------------------------------------------------------------------
@@ -650,6 +735,58 @@ class TestPostReviewEscalationResilience:
         assert "Unused import detected" not in posted_bodies
         assert result.disputed == [disputed]
         assert result.posted == [fresh]
+
+
+class TestPartlyPostedEscalations:
+    """A post that fails after escalating still says what it escalated."""
+
+    def _host(self, *nodes: dict[str, object]) -> MagicMock:
+        host = MagicMock()
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]), *nodes,
+        ]
+        return host
+
+    def test_a_failed_review_records_the_escalated_finding(self) -> None:
+        host = self._host()
+        host.post_pr_review.side_effect = GitHubError("HTTP 502: bad gateway")
+        reviewer = _reviewer(host)
+        disputed = _make_finding(title="Unused import detected")
+        fresh = _make_finding(title="Dead code branch")
+
+        with pytest.raises(GitHubError):
+            reviewer.post_review(10, [disputed, fresh], "Summary")
+
+        host.create_issue.assert_called_once()
+        partial = reviewer.partly_posted
+        assert partial is not None
+        assert (partial.posted, partial.reopened, partial.disputed) == ([], [], [disputed])
+
+    def test_a_failed_reopen_records_the_escalated_finding(self) -> None:
+        resolved = _graphql_thread_node(
+            thread_id="PRRT_2", is_resolved=True, comment_id=200,
+            body="\U0001f41b **Leak in close**\n\nthe file is never closed",
+        )
+        host = self._host(resolved)
+
+        def reply(_pr: int, comment_id: int, _body: str) -> None:
+            if comment_id == 200:
+                raise GitHubError("HTTP 502: bad gateway")
+
+        host.reply_to_review_comment.side_effect = reply
+        reviewer = _reviewer(host)
+        disputed = _make_finding(title="Unused import detected")
+        leak = _make_finding(title="Leak in close", severity="bug")
+
+        with pytest.raises(GitHubError):
+            reviewer.post_review(10, [disputed, leak], "Summary")
+
+        partial = reviewer.partly_posted
+        assert partial is not None
+        assert (partial.posted, partial.reopened, partial.disputed) == ([], [], [disputed])
+        host.post_pr_review.assert_not_called()
 
 
 # ------------------------------------------------------------------
@@ -755,3 +892,120 @@ class TestPostReviewDisputed:
         assert result.disputed == []
         assert result.posted == [bug]
         host.create_issue.assert_not_called()
+
+
+# ------------------------------------------------------------------
+# A dispute on a thread that went outdated since
+# ------------------------------------------------------------------
+
+
+_BUG_ROOT = "\U0001f41b **Unused import detected**\n\nos is unused"
+_DISPUTE = "Could not prove this defect: os is used by a plugin."
+_PERSISTS = _DEFECT_PERSISTS_MARKER + " in the current PR:\n\n\U0001f41b **Unused import detected**"
+
+
+class TestDisputedOutdatedThread:
+    """A finding disputed on the reviewer's own thread, which then went outdated
+    (the code under it changed), and found again by a later review."""
+
+    def _host(self, *replies: str) -> MagicMock:
+        host = MagicMock()
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(is_outdated=True, body=_BUG_ROOT, reply_bodies=list(replies)),
+        ]
+        return host
+
+    @pytest.mark.parametrize("replies", [
+        pytest.param((_DISPUTE,), id="disputed"),
+        pytest.param((_DISPUTE, _PERSISTS, _DISPUTE), id="disputed-again-after-defect-persists"),
+    ])
+    def test_a_bug_found_again_is_escalated_not_raised_again(self, replies: tuple[str, ...]) -> None:
+        host = self._host(*replies)
+        reviewer = _reviewer(host)
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        assert result.disputed == [bug]
+        assert (result.posted, result.reopened) == ([], [])
+        host.create_issue.assert_called_once()
+        host.reply_to_review_comment.assert_called_once()
+        _pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+        assert comment_id == 100
+        assert body.startswith("Tracked in #99 ")
+        host.unresolve_review_thread.assert_not_called()
+        host.post_pr_review.assert_not_called()
+
+    def test_a_bug_whose_escalation_failed_is_raised_again(self) -> None:
+        # No issue tracks the bug, and a dispute of the code as it was does
+        # not answer it in the code as it is: the thread gets the "defect
+        # persists" reply, as without the dispute, and the review fails.
+        host = self._host(_DISPUTE)
+        host.create_issue.return_value = None
+        reviewer = _reviewer(host)
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        host.create_issue.assert_called_once()
+        assert result.reopened == [bug]
+        assert (result.posted, result.skipped, result.disputed) == ([], [], [])
+        _pr, comment_id, body = host.reply_to_review_comment.call_args[0]
+        assert comment_id == 100
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_not_called()
+
+    def test_the_dry_run_leaves_it_to_its_thread(self) -> None:
+        # A dry run escalates nothing.  A real run escalates the bug, which
+        # then does not fail the review, so the dry run does not count it.
+        host = self._host(_DISPUTE)
+        bug = _make_finding(severity="bug")
+
+        new, skip, reopen = _reviewer(host)._categorize_by_thread_state(10, [bug])
+
+        assert (new, skip, reopen) == ([], [bug], [])
+
+    def test_a_dispute_that_does_not_count_does_not_hold_the_bug_back(self) -> None:
+        # A bot that is not in trusted-bots cannot answer, so its dispute is
+        # nobody's answer: the thread still needs one, so the bug is raised
+        # again there.
+        host = self._host(_DISPUTE)
+        host.get_pr_review_threads.return_value[0]["comments"]["nodes"][1]["author"] = {
+            "__typename": "Bot", "login": "helper",
+        }
+        reviewer = PRReviewer("owner/repo", code_host=trusted(host))
+        bug = _make_finding(severity="bug")
+
+        result = reviewer.post_review(10, [bug], "Summary", diff=None)
+
+        assert result.reopened == [bug]
+        host.create_issue.assert_not_called()
+        body = host.reply_to_review_comment.call_args[0][2]
+        assert body.startswith(_DEFECT_PERSISTS_MARKER)
+
+    def test_a_suggestion_found_again_is_skipped_as_before(self) -> None:
+        # An outdated thread raises only a bug again; anything else found
+        # there is skipped, with nothing to escalate.
+        host = self._host(_DISPUTE)
+        reviewer = _reviewer(host)
+        suggestion = _make_finding(severity="suggestion")
+
+        result = reviewer.post_review(10, [suggestion], "Summary", diff=None)
+
+        assert result.skipped == [suggestion]
+        assert result.disputed == []
+        host.create_issue.assert_not_called()
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_escalated_thread_is_answered_in_the_replies_check(self) -> None:
+        host = self._host(_DISPUTE)
+        reviewer = _reviewer(host)
+        reviewer.post_review(10, [_make_finding(severity="bug")], "Summary", diff=None)
+        tracked = host.reply_to_review_comment.call_args[0][2]
+
+        audit_host = self._host(_DISPUTE, tracked)
+        audit = _reviewer(audit_host).find_unreplied_comments(10)
+
+        assert audit.inline == []
