@@ -17,6 +17,7 @@ from answerable.sanitize import (
     clean_model_text,
     code_span,
     escape_annotation,
+    has_hidden,
     has_token,
     host_allowed,
     is_postable,
@@ -371,3 +372,33 @@ def test_is_postable_allows_only_listed_markers() -> None:
     assert not is_postable("a\u202eb")
     assert not is_postable("a\u200bb")
     assert is_postable("plain text")
+
+
+def test_is_postable_refuses_every_direction_control() -> None:
+    # Unicode's Bidi_Control characters, the Arabic letter mark among them.
+    for ch in "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069":
+        assert not is_postable(f"a{ch}b"), f"U+{ord(ch):04X}"
+
+
+def test_is_postable_allows_an_emoji_with_its_variation_selector() -> None:
+    assert is_postable("\u270f\ufe0f **Nit:** spacing")
+
+
+@pytest.mark.parametrize("text", [
+    "\u061c", "\u180e", "\u2060", "\u2064", "\u00ad", "\ufeff", "a\u200bb", "\U000e0041",
+    "\ufe0f", "\u3164", "\x1b", "\r", "\x85", "\ud800", "\ue000",
+])
+def test_has_hidden_finds_what_cleaning_removes(text: str) -> None:
+    assert has_hidden(text)
+    assert strip_hidden(text).strip() != text
+
+
+def test_has_hidden_allows_tabs_line_breaks_and_visible_text() -> None:
+    assert not has_hidden("")
+    assert not has_hidden("if a:\n\treturn 'caf\u00e9 \u65e5\u672c \u270f'")
+
+
+def test_has_hidden_flags_every_character_is_postable_refuses() -> None:
+    refused = [chr(cp) for cp in range(0x110000) if not is_postable(f"a{chr(cp)}b")]
+    assert "\u061c" in refused
+    assert [f"U+{ord(ch):04X}" for ch in refused if not has_hidden(ch)] == []

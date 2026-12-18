@@ -16,14 +16,10 @@ from answerable.provider import github_host
 from answerable.sanitize import (
     DEFAULT_LINK_HOSTS,
     clean_model_text,
+    has_hidden,
     has_token,
 )
 from answerable.settings import FILE_OFF, Settings
-
-# Characters that make code read differently from how it runs (Trojan Source).
-_BIDI_AND_INVISIBLE = frozenset(
-    [*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF]
-)
 
 
 @dataclass
@@ -76,15 +72,17 @@ class OutputPolicy:
     def suggestion(self, code: object, file: str) -> str | None:
         """*code* if it may be posted as a one-click suggestion on *file*, else ``None``.
 
-        Refused: a suggestion holding a code fence or ``<!--``, bidirectional
-        or invisible characters, or a credential, and any suggestion on a
-        sensitive path.  The finding then shows its fix plan instead.
+        Refused: a suggestion holding a code fence or ``<!--``, a hidden
+        character (any that cleaning removes, such as direction controls that
+        make code read differently from how it runs; tabs and line breaks are
+        fine), or a credential, and any suggestion on a sensitive path.  The
+        finding then shows its fix plan instead.
         """
         if not isinstance(code, str) or not code.strip():
             return None
         if "```" in code or "<!--" in code or has_token(code):
             return None
-        if any(ord(ch) in _BIDI_AND_INVISIBLE for ch in code):
+        if has_hidden(code):
             return None
         if self.sensitive.matches(file):
             return None
