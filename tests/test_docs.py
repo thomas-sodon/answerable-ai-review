@@ -489,6 +489,59 @@ class TestOutsiderResolvedDisputeDocs:
         ):
             assert part in item, item
 
+    def test_a_resolve_by_someone_whose_lookup_fails_keeps_the_rejection_back_this_run(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # m2-reg1-trust-2: the rejection's re-check reads the resolver again
+        # through the reply check's answer walk; when that lookup fails too,
+        # the thread is not effectively open and nothing is posted, as in
+        # 0.3.0 (X5 keeps the API-error value). The docs said it got the
+        # reply and stayed resolved.
+        import logging
+
+        from test_disputes import WRONG, _host, _node, _why
+        from test_disputes import _run as _review
+
+        from answerable.github import GitHubError
+
+        calls: dict[str, int] = {}
+
+        def permission(login: str, retry_reads: str | None) -> str:
+            calls[login] = calls.get(login, 0) + 1
+            if login == "late" and (retry_reads is None or calls[login] == 1):
+                raise GitHubError("boom")
+            return {"dev": "write", "late": retry_reads or "none"}.get(login, "none")
+
+        section = " ".join(_section(DOCS["docs/REFERENCE.md"], "### Disputed threads").split())
+        for retry_reads in (None, "write"):
+            calls.clear()
+            node = _node(("dev", "Disputed: x is checked two lines above."))
+            host = _host(node)
+            host.get_permission.side_effect = lambda login, r=retry_reads: permission(login, r)
+
+            def resolve(node: dict[str, Any] = node) -> None:
+                node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "late"})
+
+            with caplog.at_level(logging.INFO, logger="answerable"):
+                caplog.clear()
+                result, posted, _ = _review(host, WRONG, between=resolve)
+            assert [e.thread.thread_id for e in result.rejected] == ["T1"]
+            assert node["isResolved"] is True
+            if retry_reads is None:
+                assert posted.rejected == []
+            else:
+                # The retry read someone who can answer: their resolve answers it.
+                assert [t.thread_id for t in posted.rejected] == ["T1"]
+                assert "could not be read" not in caplog.text
+                assert "as whoever resolved it can answer" in caplog.text
+                host.get_permission.side_effect = {"dev": "write", "late": "write"}.__getitem__
+                assert _why(host) is None
+        assert "couldn't be read gets the reply and stays resolved" not in section
+        assert (
+            "A resolve by someone whose permission couldn't be read keeps it from being posted, as in 0.3.0; "
+            "the next run checks the thread again."
+        ) in section
+
     def test_the_escalation_is_listed_as_new_and_only_for_could_not_prove(self) -> None:
         item, where = _upgrade_item(
             "- When someone who can't answer resolves the reviewer's own thread after someone who can answer "

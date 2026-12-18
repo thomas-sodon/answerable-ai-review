@@ -3177,7 +3177,11 @@ class PRReviewer:
         there (:meth:`_escalates`).  A resolver whose permission is unread
         counts (the thread reopens) when *strict*, as it does everywhere but
         the posting-time check of a rejection (:meth:`_judged_dispute_stands`);
-        an answer that cannot be read counts either way.
+        an answer that cannot be read counts either way.  The answer walk
+        (:meth:`_unanswered_reason`) reads the resolver again: when that
+        lookup fails too, the thread is not effectively open, also for the
+        rejection, whose reply is then not posted this run (0.3.0's value:
+        it judged no resolved thread).
 
         Past the run's budget (X5: the budget never relaxes the gate), a
         resolver counts and an answer does not, so a bug found again reopens
@@ -5166,9 +5170,10 @@ class PRReviewer:
         still judged.
 
         Not *strict* (:meth:`_judged_dispute_stands`, for a rejection), a
-        reply, resolve or issue link by someone whose lookup failed counts as
-        one by someone who can't answer, as in the reply check: it does not
-        end the dispute.  The scope above stays as it is.
+        reply or issue link by someone whose lookup failed counts as one by
+        someone who can't answer, as in the reply check: it does not end the
+        dispute.  Their resolve does, unless their permission is read when
+        :meth:`_effectively_open` tries again.  The scope above stays as it is.
 
         Someone past the run's budget never relaxes the gate (X5).  With
         *stands*, the fix check's reading and the rejection's, their reply,
@@ -5728,8 +5733,9 @@ class PRReviewer:
         Someone whose lookup failed voids it only when *strict*, as for an
         accepted dispute, whose resolve relaxes.  A rejection passes
         strict=False: the reply check, with its own budget, reads them and
-        passes over what they did if they can't answer, so it still counts
-        the dispute.  Someone past the run's budget never relaxes the gate
+        passes over their reply if they can't answer, so it still counts
+        the dispute; their resolve still voids it, unless their permission
+        is read on a second try (:meth:`_effectively_open`).  Someone past the run's budget never relaxes the gate
         (X5): for an acceptance anything of theirs voids it, and for a
         rejection nothing of theirs does (``stands``), not even a dispute of
         theirs after the one judged, or 50 accounts could void the rejection.
@@ -5753,9 +5759,10 @@ class PRReviewer:
         stands until the next run.  One that someone who can't answer
         resolved (:meth:`_dispute_to_judge`) is unresolved after the reply,
         as the open thread it was, and so is one resolved by someone past
-        the run's budget, who counts as someone who can't answer (X5); one
-        resolved by someone whose lookup failed is left resolved, as it may
-        be a person who can answer.
+        the run's budget, who counts as someone who can't answer (X5).  One
+        resolved by someone whose lookup failed gets no reply, as in 0.3.0,
+        unless the second try reads them (:meth:`_effectively_open`); then
+        it is left resolved if they can answer, as their resolve answers it.
         """
         if not rejected:
             return []
@@ -5797,14 +5804,14 @@ class PRReviewer:
             done.append(thread)
             # Resolved by someone who can't answer (_dispute_to_judge): the
             # thread is the open one it was, and now needs an answer again.
-            # A resolver whose lookup failed keeps the resolve: the reply
-            # check reads them, and the rejection after it fails the thread
-            # unless they can answer.  One past the run's budget can't
-            # answer here (X5), so their resolve is undone like anyone's.
+            # A resolver whose first lookup failed and whose second
+            # (_effectively_open) read them as able to answer keeps the
+            # resolve: it answers the thread.  One past the run's budget
+            # can't answer here (X5), so their resolve is undone like anyone's.
             if thread.is_resolved and self._resolver_answers(thread, ctx, strict=True, budget=False):
                 logger.info(
-                    "Replied to the dispute of '%s' in %s; left it resolved, as the "
-                    "permission of whoever resolved it could not be read",
+                    "Replied to the dispute of '%s' in %s; left it resolved, as "
+                    "whoever resolved it can answer",
                     title, thread.path,
                 )
             elif thread.is_resolved:

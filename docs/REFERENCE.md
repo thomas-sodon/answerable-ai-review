@@ -1068,15 +1068,14 @@ For *Dispute not accepted*, that includes anyone whose permission the review
 didn't read ([past 50 people](#who-can-answer), or a failed lookup): the reply
 check reads them and still counts the dispute if they can't answer. A thread
 someone past the 50 resolved is unresolved after the reply, as one resolved by
-someone who can't answer. A thread resolved by someone whose permission
-couldn't be read gets the reply and stays resolved, and the reply check fails
-unless their resolve [answers](#what-counts-as-answered) it. *Dispute
-accepted* isn't posted after a change by either. Nor does anything by someone
-past the 50 keep a dispute from being checked: their replies, notes, resolves
-and links on the thread are passed over, and a dispute of theirs is checked,
-though never accepted, and so is the dispute before it, as the reply check may
-count either: if the code contradicts any of them, the thread gets *Dispute not
-accepted*. A disputed thread is checked even
+someone who can't answer. A resolve by someone whose permission couldn't be
+read keeps it from being posted, as in 0.3.0; the next run checks the thread
+again. *Dispute accepted* isn't posted after a change by either. Nor does
+anything by someone past the 50 keep a dispute from being checked: their
+replies, notes, resolves and links on the thread are passed over, and a dispute
+of theirs is checked, though never accepted, and so is the dispute before it,
+as the reply check may count either: if the code contradicts any of them, the
+thread gets *Dispute not accepted*. A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
