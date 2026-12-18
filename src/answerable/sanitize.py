@@ -105,6 +105,16 @@ def reveal_hidden(text: str) -> str:
     return "".join(f"<U+{ord(ch):04X}>" if _is_hidden(ch) else ch for ch in text)
 
 
+def has_hidden(text: str) -> bool:
+    """Whether *text* holds a hidden character: one that cleaning removes.
+
+    That is a control, format, private-use, unassigned or surrogate character
+    (tab and line feed aside), a variation selector, a tag or a blank-looking
+    letter: everything :func:`reveal_hidden` shows as ``<U+XXXX>``.
+    """
+    return any(_is_hidden(ch) for ch in text)
+
+
 # -- Secrets -----------------------------------------------------------------------
 
 REDACTED = "[redacted]"
@@ -737,7 +747,11 @@ def clean_model_text(
     return Cleaned(current, max(changes, 1))
 
 
-_DIRECTION_MARKS_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+# Unicode's direction controls (Bidi_Control: the Arabic letter mark, the
+# left-to-right and right-to-left marks, embeddings, overrides and isolates),
+# zero-width characters and tags.  Kept narrow on purpose: Python's own text,
+# such as the nit icon's variation selector, must pass.
+_DIRECTION_MARKS_RE = re.compile("[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 
 
 def is_postable(body: str, markers: Iterable[str] = ()) -> bool:
