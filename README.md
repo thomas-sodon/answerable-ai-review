@@ -59,7 +59,8 @@ jobs:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           # or: claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       # Findings are held by the replies job. Fail here only if the review, or a
-      # pass after it, broke.
+      # pass after it, broke, or the fix check left a dispute unchecked past the
+      # permission budget.
       - run: >-
           jq -e '(.outcome == "passed" or .failure_reason == "findings")
           and (.unusable_passes // [] | length == 0)'

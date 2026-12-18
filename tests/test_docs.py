@@ -1032,3 +1032,34 @@ class TestForkRecipe:
         replies = reference[reference.index("| `--mode replies` |"):]
         replies = replies[:replies.index("| `merge_group` event")]
         assert "a pull request from a fork beside one from this repository still does" in replies
+
+
+class TestDisputeCheckDocs:
+    """When a dispute left unchecked past the 50-person permission budget
+    fails the review (``dispute check``, review.py's
+    ``_check_fixed_candidates``): a context budget that left it out, or a
+    session cap with a dispute shown (B5)."""
+
+    def test_who_can_answer_names_both_triggers(self) -> None:
+        text = " ".join(_section(DOCS["docs/REFERENCE.md"], "### Who can answer").split())
+        assert (
+            "(if the check's context budget leaves a dispute out then, or the check stops at a "
+            "[session cap](#models-effort-and-caps) with a dispute shown, and the budget may be why, "
+            "the review fails)"
+        ) in text
+
+    def test_the_quickstarts_review_job_says_it_fails_on_a_dispute_check(self) -> None:
+        # Its jq step fails on failure_reason "incomplete", which is no
+        # breakage (cli._exit_inputs).
+        lines = DOCS["README.md"].splitlines()
+        at = next(n for n, line in enumerate(lines) if "jq -e '(.outcome == \"passed\"" in line)
+        while not lines[at].strip().startswith("#"):
+            at -= 1
+        indent = lines[at].index("#")
+        comment: list[str] = []
+        while lines[at].startswith(" " * indent + "#"):
+            comment.insert(0, lines[at].strip().removeprefix("#").strip())
+            at -= 1
+        text = " ".join(comment)
+        assert text.startswith("Findings are held by the replies job."), text
+        assert "or the fix check left a dispute unchecked past the permission budget" in text, text

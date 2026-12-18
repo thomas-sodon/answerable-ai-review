@@ -2093,8 +2093,9 @@ found again reopens a thread of the reviewer's that they resolved. Where that
 would itself let a finding through, it goes the other way. Nothing of theirs
 keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
 accepted* from being posted, and a dispute of theirs is checked too, beside the
-one before it (if the check's context budget leaves a dispute out then, and
-the budget may be why, the review fails); but no dispute is accepted after anything of theirs, and their reply or note keeps a
+one before it (if the check's context budget leaves a dispute out then, or the
+check stops at a [session cap](#models-effort-and-caps) with a dispute shown,
+and the budget may be why, the review fails); but no dispute is accepted after anything of theirs, and their reply or note keeps a
 *Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
 a bug found again there is raised again.
 
