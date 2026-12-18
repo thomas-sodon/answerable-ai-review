@@ -19,7 +19,15 @@ from answerable.markers import (
     _DISPUTE_ACCEPTED_MARKER,
     _DISPUTE_REJECTED_MARKER,
 )
-from answerable.review import _DISPUTE_CHARS, PostReviewResult, PRReviewer, ReviewResult, _states_dispute
+from answerable.review import (
+    _DISPUTE_CHARS,
+    PostReviewResult,
+    PRReviewer,
+    ReviewFinding,
+    ReviewResult,
+    WithheldFinding,
+    _states_dispute,
+)
 from answerable.sdk import QueryResult, QueryUsage
 
 DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n x = 1\n+y = x / 1\n z = 2\n"
@@ -451,3 +459,336 @@ def test_resolving_again_after_an_accepted_dispute_takes_someone_who_counts(by: 
     _resolve(node, by)
     _, posted, _ = _run(_host(node), finding=BUG)
     assert bool(posted.reopened) is reopened
+
+
+# ------------------------------------------------------------------
+# An overruled rejection is escalated (X1): the hold rests on part (c)
+# ------------------------------------------------------------------
+
+
+def _overruled(*extra: tuple[str, str], resolver: str = "dev") -> dict[str, Any]:
+    """The reviewer's own thread: a writer's dispute, the reviewer's
+    rejection, *extra*, then resolved by *resolver*."""
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", REJECTED), *extra)
+    _resolve(node, resolver)
+    return node
+
+
+def _bug_finding() -> ReviewFinding:
+    return ReviewFinding(**BUG)
+
+
+def test_an_overruled_rejection_is_held_by_the_issue_it_is_escalated_to() -> None:
+    node = _overruled()
+    host = _host(node)
+    _, posted, _ = _run(host, finding=BUG)
+    host.create_issue.assert_called_once()
+    title, body = host.create_issue.call_args.args[:2]
+    assert title == "AI Review: Division by zero"
+    assert "- **File:** `a.py`" in body
+    assert host.create_issue.call_args.kwargs["labels"][0] == "ai-review"
+    assert _last(node).startswith("Tracked in #9 ")
+    assert (len(posted.disputed), posted.reopened, posted.posted, posted.audited) == (1, [], [], [])
+    assert node["isResolved"]
+    host.unresolve_review_thread.assert_not_called()
+    # The next run finds the reviewer's own "Tracked in #9" reply, which holds
+    # the bug (part (c)): no second issue, no reopen.
+    _, again, _ = _run(host, finding=BUG)
+    host.create_issue.assert_called_once()
+    assert (len(again.skipped), again.disputed, again.reopened, again.posted) == (1, [], [], [])
+    assert node["isResolved"]
+    assert _why(host) is None
+
+
+def test_an_overruled_rejection_whose_issue_cannot_be_filed_reopens() -> None:
+    node = _overruled()
+    host = _host(node)
+    host.create_issue.return_value = None
+    _, posted, _ = _run(host, finding=BUG)
+    assert (len(posted.reopened), posted.disputed, posted.skipped) == (1, [], [])
+    assert _last(node).startswith(_DEFECT_PERSISTS_MARKER)
+    assert not node["isResolved"]
+    assert _why(host) is not None
+
+
+def test_the_resolve_alone_holds_nothing_in_the_audit() -> None:
+    """Without the issue and the reviewer's reply, the hold audit posts the
+    bug a step held back on the overruled thread: only (c) holds it."""
+    node = _overruled()
+    host = _host(node)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    bug = _bug_finding()
+    threads = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert [a.reason for a in reviewer._audit_holds(1, [WithheldFinding(bug, "escalated")], threads)] == [
+        "not-gating",
+    ]
+    # With the reviewer's own "Tracked in #9" reply on the thread, it holds.
+    node["comments"]["nodes"].append({"body": "Tracked in #9 \u2014 escalated", "author": _author("reviewer[bot]")})
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    threads = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert reviewer._audit_holds(1, [WithheldFinding(bug, "escalated")], threads) == []
+    # So does the issue this run filed for it, with no reply on the thread.
+    node["comments"]["nodes"].pop()
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    threads = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    reviewer._hold_issue(bug, 9)
+    assert reviewer._audit_holds(1, [WithheldFinding(bug, "escalated")], threads) == []
+
+
+@pytest.mark.parametrize(("replies", "resolver"), [
+    # main's guards on the rejected half of _dispute_settled, on the
+    # reviewer's own notes: any one missing reopens, and no issue is filed.
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", REJECTED)], "stranger", id="resolver-cannot-answer"),
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", REJECTED)], "evil[bot]", id="resolver-untrusted-bot"),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", REJECTED), ("dev", "Fixed in abc1234")], "dev", id="fixed-since",
+    ),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", REJECTED), ("dev", "Reopened: still there")], "dev", id="reopened-since",
+    ),
+    pytest.param([("dev", DISPUTE), ("stranger", REJECTED)], "dev", id="a-strangers-copy-of-the-rejection"),
+    pytest.param([("dev", DISPUTE), ("evil[bot]", REJECTED)], "dev", id="another-bots-copy-of-the-rejection"),
+    pytest.param([("stranger", DISPUTE), ("reviewer[bot]", REJECTED)], "dev", id="disputer-cannot-answer"),
+    pytest.param([("reviewer[bot]", REJECTED)], "dev", id="no-dispute-before-it"),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", REJECTED), ("reviewer[bot]", f"{_DEFECT_PERSISTS_MARKER} in the PR")],
+        "dev", id="persists-since",
+    ),
+])
+def test_an_overruled_rejection_escalates_only_under_mains_guards(
+    replies: list[tuple[str, str]], resolver: str,
+) -> None:
+    node = _node(*replies)
+    _resolve(node, resolver)
+    host = _host(node)
+    _, posted, _ = _run(host, finding=BUG)
+    host.create_issue.assert_not_called()
+    assert (len(posted.reopened), posted.disputed) == (1, [])
+    assert not node["isResolved"]
+
+
+def test_a_writers_tracked_in_since_the_rejection_holds_the_bug_instead() -> None:
+    # Not an overruled rejection any more (a "tracked" since ends it), so it
+    # is not escalated; the writer's link holds the bug by part (b') (X2).
+    node = _overruled(("dev", "tracked in #4"))
+    host = _host(node)
+    _, posted, _ = _run(host, finding=BUG)
+    host.create_issue.assert_not_called()
+    assert (len(posted.skipped), posted.reopened, posted.disputed, posted.audited) == (1, [], [], [])
+    assert node["isResolved"]
+
+
+def test_an_overruled_rejection_off_the_findings_place_reopens() -> None:
+    # Paired (within 20 lines) but not at the finding's place: the rejection
+    # overruled there was about another line.
+    node = _overruled()
+    host = _host(node)
+    _, posted, _ = _run(host, finding={**BUG, "line": 12})
+    host.create_issue.assert_not_called()
+    assert len(posted.reopened) == 1 and not node["isResolved"]
+
+
+def test_an_edited_rejection_is_reported_and_reopens() -> None:
+    node = _overruled()
+    note = node["comments"]["nodes"][2]
+    note.update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author("dev"))
+    host = _host(node)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    assert [t.kind for t in reviewer.check_tampering(1) or []] == ["edited"]
+    _, posted, _ = _run(host, finding=BUG)
+    host.create_issue.assert_not_called()
+    assert len(posted.reopened) == 1
+
+
+def test_a_trusted_bots_resolve_overrules_a_rejection() -> None:
+    node = _overruled(resolver="app[bot]")
+    host = _host(node)
+    _, posted, _ = _run(host, finding=BUG, trusted_bots="app")
+    host.create_issue.assert_called_once()
+    assert (len(posted.disputed), posted.reopened) == (1, [])
+
+
+# ------------------------------------------------------------------
+# Judging scope and the effect of a verdict, by thread kind (D9, 2.2)
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("by", ["stranger", "evil[bot]", "dev"])
+def test_a_wrong_dispute_on_a_finding_someone_else_posted_is_judged(by: str) -> None:
+    # main's scope: any finding-shaped root, whoever wrote it.  An unjudged
+    # wrong dispute would answer it.
+    node = _node(("dev", DISPUTE), by=by)
+    host = _host(node)
+    assert _why(host) is None
+    _, posted, prompt = _run(host, WRONG)
+    assert _shown(DISPUTE) in prompt
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert not node["isResolved"]
+    assert "code contradicts it" in (_why(host) or "")
+
+
+@pytest.mark.parametrize("by", ["stranger", "evil[bot]"])
+def test_a_right_dispute_on_a_finding_someone_else_posted_resolves_it_but_holds_nothing(by: str) -> None:
+    node = _node(("dev", DISPUTE), by=by)
+    host = _host(node)
+    _, posted, _ = _run(host, RIGHT, finding=BUG)
+    assert node["isResolved"] and _last(node).startswith(_DISPUTE_ACCEPTED_MARKER)
+    # The bug this run found there is posted: a thread someone else started
+    # holds nothing (D7), the accepted dispute included.
+    assert (len(posted.posted), posted.skipped, posted.reopened) == (1, [], [])
+    # Found again later, it is posted again rather than held or reopened.
+    _, again, _ = _run(host, finding=BUG)
+    assert (len(again.posted), again.skipped, again.reopened) == (1, [], [])
+    assert node["isResolved"]
+
+
+def _unknown(host: MagicMock) -> MagicMock:
+    host.get_viewer.side_effect = GitHubError("no viewer")
+    return host
+
+
+def test_with_the_reviewer_unknown_a_right_dispute_is_replied_to_and_left_open() -> None:
+    node = _node(("dev", DISPUTE))
+    host = _unknown(_host(node))
+    _, posted, prompt = _run(host, RIGHT)
+    assert _shown(DISPUTE) in prompt
+    assert _last(node).startswith(_DISPUTE_ACCEPTED_MARKER)
+    host.resolve_review_thread.assert_not_called()
+    assert not node["isResolved"] and posted.resolved == []
+    # Its resolve would count for nothing; someone who can answer must.
+    assert _why(host) is not None
+
+
+@pytest.mark.parametrize("verdict", [RIGHT, WRONG])
+def test_with_the_reviewer_unknown_its_earlier_rejection_stops_a_second_reply(verdict: dict[str, Any]) -> None:
+    node = _node(("dev", DISPUTE), ("reviewer[bot]", REJECTED))
+    host = _unknown(_host(node))
+    _, _, prompt = _run(host, verdict)
+    assert "[key]\n" not in prompt
+    host.reply_to_review_comment.assert_not_called()
+
+
+@pytest.mark.parametrize("copier", ["stranger", "pr-author"])
+def test_a_copied_rejection_does_not_stop_judging(copier: str) -> None:
+    node = _node(("dev", DISPUTE), (copier, REJECTED))
+    host = _host(node)
+    known = host.get_permission.side_effect
+    host.get_permission.side_effect = lambda login: "read" if login == "pr-author" else known(login)
+    _, _, prompt = _run(host, WRONG)
+    assert _shown(DISPUTE) in prompt
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+    assert host.reply_to_review_comment.call_count == 1
+
+
+# ------------------------------------------------------------------
+# Part (a'): an accepted dispute holds a bug only with every clause
+# ------------------------------------------------------------------
+
+
+def _accepted(*replies: tuple[str, str], resolver: str = "dev") -> dict[str, Any]:
+    node = _node(*replies)
+    _resolve(node, resolver)
+    return node
+
+
+@pytest.mark.parametrize(("replies", "line", "reopened"), [
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", ACCEPTED)], 2, False, id="every-clause"),
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", ACCEPTED)], 6, False, id="four-lines-away"),
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", ACCEPTED)], 12, True, id="off-place"),
+    pytest.param([("stranger", DISPUTE), ("reviewer[bot]", ACCEPTED)], 2, True, id="disputer-cannot-answer"),
+    pytest.param([("evil[bot]", DISPUTE), ("reviewer[bot]", ACCEPTED)], 2, True, id="disputer-untrusted-bot"),
+    pytest.param([("reviewer[bot]", ACCEPTED)], 2, True, id="no-dispute"),
+    pytest.param([("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("dev", "Fixed in abc1234")], 2, True, id="fixed"),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("dev", "Reopened: it is back")], 2, True, id="reopened",
+    ),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("stranger", "Fixed in abc1234")], 2, False,
+        id="a-stranger-takes-nothing-back",
+    ),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("reviewer[bot]", f"{_DEFECT_PERSISTS_MARKER} in the PR")],
+        2, True, id="persists-since",
+    ),
+    pytest.param(
+        [("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("dev", f"{_AUTO_RESOLVED_MARKER} in the PR")],
+        2, True, id="a-writers-copy-since",
+    ),
+])
+def test_an_accepted_dispute_holds_a_bug_only_with_every_clause(
+    replies: list[tuple[str, str]], line: int, reopened: bool,
+) -> None:
+    node = _accepted(*replies)
+    host = _host(node)
+    _, posted, _ = _run(host, finding={**BUG, "line": line})
+    assert bool(posted.reopened) is reopened
+    assert bool(posted.skipped) is not reopened
+    assert posted.posted == [] and posted.audited == []
+    host.create_issue.assert_not_called()
+
+
+def test_a_writers_tracked_in_after_an_accepted_dispute_still_holds_the_bug() -> None:
+    # It takes the dispute back, and holds the bug itself by part (b') (X2).
+    node = _accepted(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("dev", "tracked in #4"))
+    _, posted, _ = _run(_host(node), finding=BUG)
+    assert (len(posted.skipped), posted.reopened) == (1, [])
+
+
+@pytest.mark.parametrize("editor", ["dev", "stranger"])
+def test_an_accepted_dispute_edited_by_anyone_else_holds_nothing(editor: str) -> None:
+    node = _accepted(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED))
+    node["comments"]["nodes"][2].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author(editor))
+    host = _host(node)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    assert [t.kind for t in reviewer.check_tampering(1) or []] == ["edited"]
+    _, posted, _ = _run(host, finding=BUG)
+    assert len(posted.reopened) == 1
+
+
+def test_a_dispute_a_stranger_edited_holds_nothing() -> None:
+    node = _accepted(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED))
+    node["comments"]["nodes"][1].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author("stranger"))
+    _, posted, _ = _run(_host(node), finding=BUG)
+    assert len(posted.reopened) == 1
+
+
+def test_the_pr_authors_own_dispute_judged_right_holds_a_bug_found_again() -> None:
+    """X3, as in 0.3.0: the hold rests on the reviewer's own verdict note."""
+    node = _node(("pr-author", DISPUTE))
+    host = _host(node)
+    host.get_permission.side_effect = {"dev": "write", "stranger": "none", "pr-author": "write"}.__getitem__
+    _, _, prompt = _run(host, RIGHT)
+    assert _shown(DISPUTE) in prompt
+    assert node["isResolved"] and _last(node).startswith(_DISPUTE_ACCEPTED_MARKER)
+    _, posted, _ = _run(host, finding=BUG)
+    assert (len(posted.skipped), posted.reopened, posted.posted) == (1, [], [])
+
+
+# ------------------------------------------------------------------
+# Deleted dispute notes (2.7): strict, or judged once more
+# ------------------------------------------------------------------
+
+
+def test_a_deleted_rejection_lets_the_dispute_be_judged_once_more() -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    _run(host, WRONG)
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+    node["comments"]["nodes"].pop()
+    assert _why(host) is None  # the dispute stands again, as before it was judged
+    _, _, prompt = _run(host, WRONG)
+    assert _shown(DISPUTE) in prompt
+    assert host.reply_to_review_comment.call_count == 2
+    assert _last(node).startswith(_DISPUTE_REJECTED_MARKER)
+
+
+def test_a_deleted_acceptance_lets_a_bug_found_again_reopen_the_thread() -> None:
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    _run(host, RIGHT)
+    assert node["isResolved"]
+    del node["comments"]["nodes"][-1]
+    _, posted, _ = _run(host, finding=BUG)
+    assert (len(posted.reopened), posted.skipped) == (1, [])
+    assert not node["isResolved"]
