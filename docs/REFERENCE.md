@@ -1395,9 +1395,9 @@ Markdown could read as markup is put in code, with hidden characters shown as `ï
 ### Code suggestions
 
 A one-click suggestion is dropped, and the finding shows its fix plan instead, when the suggested code holds
-` ``` `, `<!--`, a credential, or a direction or zero-width character, or when the finding is on a
-[sensitive path](#sensitive-paths). With verification on, it is also dropped unless the verifier judged it correct
-(see [Adversarial verification](#adversarial-verification)).
+` ``` `, `<!--`, a credential, or a hidden character (any that cleaning removes; tabs and line breaks are fine), or
+when the finding is on a [sensitive path](#sensitive-paths). With verification on, it is also dropped unless the
+verifier judged it correct (see [Adversarial verification](#adversarial-verification)).
 
 ### Body size
 
@@ -3200,9 +3200,9 @@ And some things are new or wider:
   a suggestion is posted only when the verify pass judged it a correct,
   minimal fix, and never on a [sensitive path](#sensitive-paths) such as a
   workflow, `CODEOWNERS`, `REVIEW.md` or a lockfile, nor when its code holds a
-  code fence, a hidden comment or a credential; the finding shows its fix plan
-  instead. A pull request that changes a sensitive path also gets a warning
-  and a list in the job summary.
+  code fence, a hidden comment, a hidden character or a credential; the finding
+  shows its fix plan instead. A pull request that changes a sensitive path also
+  gets a warning and a list in the job summary.
 - A finding comment has an italic line under its title with its category,
   *pre-existing* when the code was already there, and the team rule it
   applies; a **Trigger:** line when the reviewer gave one; and a hidden marker
