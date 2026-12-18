@@ -2941,6 +2941,18 @@ And some things are new or wider:
 - When someone who can answer replies *Could not prove this defect* on the
   reviewer's own outdated thread, a bug found again there is escalated to an
   issue.
+- When someone who can't answer resolves the reviewer's own thread after
+  someone who can answer replied *Could not prove this defect*, the thread
+  is treated as the open thread it was (0.3.0 skipped it). The [dispute
+  check](#disputed-threads) checks that reply: a reason that holds up gets
+  *Dispute accepted* and the reviewer's own resolve, and one the code
+  contradicts gets *Dispute not accepted* and the thread is unresolved, so it
+  needs an answer again. When the check leaves the dispute standing, a
+  finding found again there is escalated to an `ai-review` issue (filed, or
+  an open one reused) with a *Tracked in #N* reply, as on the open thread:
+  any severity on a current thread, only a bug on an outdated one. If the
+  issue can't be filed, the finding is held on a current thread, and on an
+  outdated one the bug reopens it.
 - `trusted-bots` can also be set with `ANSWERABLE_TRUSTED_BOTS`. It is still
   never read from a settings file.
 - Under [`resolvers: has-reply`](#gate-policy) no hint offers to resolve the
