@@ -578,3 +578,24 @@ class TestUpgradeAndFeatureMapDocs:
     def test_no_doc_says(self, claim: str) -> None:
         for name, text in {**DOCS, "docs/COMPETITOR-FEATURES.md": MAP}.items():
             assert claim not in " ".join(text.split()), name
+
+
+class TestForkRecipe:
+    """The fork recipe skips the review job, and a skipped job passes: the
+    docs say that this passes every pull request at the same head commit,
+    and what the replies check does about it (tests/test_gate_policy.py)."""
+
+    def test_the_recipe_says_a_skipped_review_passes_every_pr_at_the_head(self) -> None:
+        readme = " ".join(DOCS["README.md"].split())
+        recipe = readme[readme.index("**Pull requests from forks.**"):readme.index("**Sign the markers.**")]
+        assert "if: github.event.pull_request.head.repo.full_name == github.repository" in recipe
+        assert "passes the `review` check of any other pull request at the same head commit" in recipe
+        assert "fails (result `withheld`) while a pull request from your repository is open at its head" in recipe
+
+    def test_the_reference_says_so_where_skips_and_shared_heads_are_described(self) -> None:
+        reference = DOCS["docs/REFERENCE.md"]
+        skipping = " ".join(_section(reference, "## Skipping a review").split())
+        assert "a skip also passes the review check of every other pull request at that commit" in skipping
+        policy = " ".join(reference[reference.index("**Same head commit.**"):].split())
+        policy = policy[:policy.index("This is always on.")]
+        assert "When the pull request comes from a fork, any of them that comes from this repository" in policy

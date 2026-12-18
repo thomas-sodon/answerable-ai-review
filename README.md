@@ -83,7 +83,8 @@ Every run also does these, with no setting:
   of them a bug, and anyone else's feedback a finding that doesn't fail the
   check); see the [Security model](#security-model).
 - `mode: replies` also fails while another open pull request at the same head
-  commit has a blocking unanswered finding.
+  commit has a blocking unanswered finding, and, for a pull request from a
+  fork, while one from your repository is open at its head commit.
 
 The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
@@ -203,7 +204,15 @@ neither:
 ```
 
 The replies job above still runs. With no review there are no findings, so it
-passes: review a fork's pull request yourself.
+passes: review a fork's pull request yourself. A skipped job passes its check
+too, and GitHub counts only the newest run of a workflow on a commit, so the
+fork's skipped review also passes the `review` check of any other pull request
+at the same head commit. So the replies check of a fork's pull request fails
+(result `withheld`) while a pull request from your repository is open at its
+head commit; that pull request's own checks count again once its workflow runs
+again. Don't open a pull request from your repository at a fork's head commit
+(to review it with secrets, say) while the fork's is open: add a commit so the
+heads differ.
 
 **Sign the markers.** Set `marker-key` from a secret in both jobs. It signs the
 hidden marker on each review, which lets a review on an unchanged diff carry
