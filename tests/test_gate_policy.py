@@ -50,6 +50,8 @@ from answerable.identity import UNKNOWN_AUTHORSHIP, Actor, Authorship
 from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
     _DEFECT_PERSISTS_MARKER,
+    _DISPUTE_ACCEPTED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
     MAX_PRE_HANDLES,
     MAX_REVIEW_MARKER_BYTES,
     REVIEW_MARKER,
@@ -2067,6 +2069,65 @@ class TestFoundAgainOnANonBlockingOverflowLine:
         reworded = _finding(line=7, severity="suggestion", title="Unclear parameter naming")
         _, result = await self._dedupe([old], reworded, fail_on="suggestion")
         assert result.findings == [reworded] and len(result.reposted) == 1
+
+
+class TestDisputeNotesAndGateFacts:
+    """The reviewer's dispute notes never change what a thread blocks as
+    (D13: the reviewer-reply tuple stays two markers).  A "Dispute not
+    accepted" or "Dispute accepted" after a "defect persists" leaves the
+    thread a bug; a root that starts with a dispute note is not the
+    reviewer's own thread (critic item 4)."""
+
+    _REJECTED = _DISPUTE_REJECTED_MARKER + ", so this thread needs another answer.\n\nr"
+    _ACCEPTED = _DISPUTE_ACCEPTED_MARKER + ", so this thread was resolved.\n\nr"
+
+    @pytest.mark.parametrize("note", [_REJECTED, _ACCEPTED])
+    @pytest.mark.parametrize(("root", "values"), [
+        pytest.param(_root("nit"), {"fail_on": "bug"}, id="nit-root-at-fail-on-bug"),
+        pytest.param(_root("suggestion"), {"fail_on": "bug"}, id="suggestion-root-at-fail-on-bug"),
+        pytest.param(
+            _root("bug", marker=finding_marker("bug", pre_existing=True)), {"pre_existing": "non-blocking"},
+            id="pre-existing-root-non-blocking",
+        ),
+    ])
+    def test_a_dispute_note_after_defect_persists_keeps_the_thread_a_bug(
+        self, root: dict[str, Any], values: dict[str, str], note: str,
+    ) -> None:
+        persists = comment_node(_DP, by=REVIEWER, databaseId=102)
+        assert _counts(_audit(_host([_thread(root)]), **values)) == (0, 1, 0, 0)
+        assert _counts(_audit(_host([_thread(root, persists)]), **values)) == (1, 0, 0, 0)
+        disputed = [
+            _thread(root, persists, _reply("Disputed: the caller checks it first.", by=MAINTAINER),
+                    comment_node(note, by=REVIEWER, databaseId=103)),
+        ]
+        assert _counts(_audit(_host(disputed), **values)) == (1, 0, 0, 0)
+        # The gate facts read through the same path, directly.
+        reviewer = _reviewer(_host(disputed), **values)
+        (thread,) = reviewer._parse_review_threads(disputed)
+        assert PRReviewer._thread_gate_facts(thread, reviewer._trust_context(1)) == ("bug", False)
+
+    @pytest.mark.parametrize("note", [_REJECTED, _ACCEPTED])
+    def test_a_dispute_note_alone_leaves_the_roots_facts(self, note: str) -> None:
+        threads = [_thread(_root("nit"), comment_node(note, by=REVIEWER, databaseId=102))]
+        reviewer = _reviewer(_host(threads), fail_on="bug")
+        (thread,) = reviewer._parse_review_threads(threads)
+        assert PRReviewer._thread_gate_facts(thread, reviewer._trust_context(1)) == ("nit", False)
+
+    @pytest.mark.parametrize("note", [_REJECTED, _ACCEPTED, _DP, _AR])
+    def test_a_root_that_starts_with_a_reviewer_note_is_not_its_own_thread(self, note: str) -> None:
+        root = comment_node(note + "\n\n" + _root()["body"], by=REVIEWER, databaseId=100, path="a.py", line=2)
+        threads = [_thread(root)]
+        host = _host(threads)
+        reviewer = _reviewer(host)
+        (thread,) = reviewer._parse_review_threads(threads)
+        ctx = reviewer._trust_context(1)
+        assert not PRReviewer._is_own_thread(thread, ctx)
+        own = reviewer._parse_review_threads([_thread(_root())])[0]
+        assert PRReviewer._is_own_thread(own, ctx)
+        # It holds nothing back, and needs an answer itself.
+        result = _reviewer(host).post_review(1, [_finding()], "Summary", diff=None)
+        assert result.skipped == [] and len(result.posted) == 1
+        assert _counts(_audit(_host(threads))) == (1, 0, 0, 0)
 
 
 class TestDisputes:
