@@ -3003,9 +3003,47 @@ reviewer's own finding.
 ### From 0.3.0: fewer things hold a finding back
 
 The reply check reads answers as 0.3.0 does, and a few things that used to hold
-a finding back, or keep a thread shut, no longer do. Pull requests can turn red
-where 0.3.0 passed them:
+a finding back, or keep a thread shut, no longer do. The action also reads
+more from the default branch, and checks more before a review. Pull requests
+can turn red where 0.3.0 passed them, and some workflows need a change:
 
+- **The action reads `answerable.toml` from the default branch.** 0.3.0's
+  action never read it. Now its settings apply in every mode, unless
+  `ANSWERABLE_CONFIG` names another file, so a file you kept for the command
+  line can change what the review posts and what fails. `config: off` reads
+  none ([Where the settings file comes
+  from](#where-the-settings-file-comes-from)).
+- **Every mode reads the default branch.** The token needs `contents: read`
+  in every job, as the quickstart gives it. If the read fails, or the settings
+  file there is over 64 KB, a symlink or a directory, the run stops with exit
+  1; a file that doesn't parse only shows an error. `config: off` skips the
+  read.
+- **The review follows `REVIEW.md` from the default branch.** It reads
+  `REVIEW.md` (else `.github/answerable/REVIEW.md`) and
+  `.github/answerable/learnings.md` there and gives them to Claude as the
+  team's [instructions](#team-instructions-and-context); 0.3.0 read neither,
+  so a `REVIEW.md` kept for people can change what is found. One over 20 KB,
+  or not text, is left out with a warning. If one can't be read, the review
+  stops with exit 1. `instructions-file: off` and `learnings-file: off` read
+  none, as does `config: off`.
+- **Credentials in the checkout stop the review.** Before any Claude session,
+  the review and `--dry-run` look for credentials Claude could read in the
+  working directory: the token `actions/checkout` leaves in `.git/config`
+  without `persist-credentials: false`, a remote URL with a password or a
+  token, the same in other checkouts up to four directories down, and cloud
+  credential files such as `gha-creds-*.json`. If one is there, or more than
+  50,000 directories to search, the run stops with exit 1, on the command
+  line too ([Claude sessions](#claude-sessions)). Check out with
+  `persist-credentials: false`, as the quickstart does. The reply check
+  doesn't look.
+- **True-or-false inputs are checked.** `dry-run`, `verify-findings`,
+  `dedupe-findings` and `resolve-fixed-threads` take `true`, `false` or
+  nothing. Any other value, such as `True` or `yes`, stops the run with exit
+  1; 0.3.0 quietly used the default.
+- **`ANSWERABLE_REQUIRE_COMMENT_REPLIES` no longer turns a review step into
+  the reply check.** The action always names its mode, so that variable, and
+  `require_comment_replies` in a settings file, are ignored there. Use
+  `mode: replies`.
 - **Copies of the reviewer's notes reset a thread.** A reply by anyone that
   starts like *defect persists*, *resolved automatically*, *Dispute accepted*
   or *Dispute not accepted* makes the thread need an answer again; 0.3.0
@@ -3027,14 +3065,26 @@ where 0.3.0 passed them:
   person with write access, or by a bot, no longer keeps a finding from being
   posted, and the reviewer no longer reopens a resolved thread someone else
   started: a bug found again there is posted as a new comment. Threads 0.3.0
-  reopened are still audited, and the fix check can still resolve them. A
-  person's thread or comment that the [dedupe
-  session](#dedupe-against-existing-feedback) matches holds a nit or
-  suggestion only.
+  reopened are still audited, and the fix check can still resolve them.
+- **Fewer comments hold a nit or suggestion back.** A thread or comment the
+  [dedupe session](#dedupe-against-existing-feedback) matches holds one back,
+  never a bug, only when a person with write access who isn't the pull
+  request's author wrote it. A bot's, the author's, or one by someone without
+  write access no longer does, and the reviewer's own review summary does
+  only when its *Additional findings* lines at the finding's place fail the
+  check too. Such a nit is posted and fails the review; one that doesn't fail
+  the check ([`fail-on`](#gate-policy)) is still dropped as a repeat of
+  anything.
 - **A finding is held back only at its place**: the reviewer's own thread at
   most 5 lines away, or by its title on an outdated thread. Findings pair with
   the reviewer's threads up to 20 lines away, as in 0.3.0, but one 6 to 20
   lines from a thread that isn't outdated is posted.
+- **A bug found again on the reviewer's own outdated thread is raised
+  again.** The thread gets a *defect persists* reply and stays open, the
+  review fails as for a new finding, and the reply check needs a new answer
+  there: one given before that reply no longer counts. 0.3.0 skipped the bug,
+  so the old answer still held. When the thread's last reply is *Could not
+  prove this defect*, the bug is escalated to an issue instead (below).
 - **The pull request's author's links hold nothing.** A `tracked in` reply by
   the pull request's author no longer holds a finding back; one by another
   person with write access, or a trusted bot, still does, as [Issue
@@ -3074,6 +3124,41 @@ where 0.3.0 passed them:
   finding back and its own resolves don't count.
 - **A dispute the reviewer accepts on a thread it didn't start** resolves the
   thread but holds nothing back.
+- **Different files are left out as noise.** A lockfile is left out by its
+  exact name in any directory, which now includes `pnpm-lock.yaml`, `go.sum`,
+  `npm-shrinkwrap.json`, `bun.lockb`, `packages.lock.json` and a nested
+  `package-lock.json`; any other `*.lock` file is now reviewed. A `.min.js`,
+  `.min.css` or `.map` file is left out only when its added lines average over
+  300 characters, and a generated one (`.generated.`, `*.pb.go` and the like)
+  only when it adds a *generated ... do not edit* line in its first 10 lines;
+  0.3.0 left out every `.min.js`, `.min.css` and `.generated.` file by its
+  name. A pull request that changes only such files starts no Claude session
+  ([Diff scope](#diff-scope)).
+- **The reply check looks at other pull requests at the same commit.** It
+  fails, with result `withheld`, while another open pull request at that
+  commit has a blocking finding nobody answered, and while a pull request
+  from a fork and one from this repository share it: anyone can open a fork's
+  pull request at your head. It reads the repository's whole list of open
+  pull requests, so more than 5,000 of them, or more than 10 others at the
+  commit, stop it with exit 1 (*Same head commit* under [Gate
+  policy](#gate-policy)).
+- **Long lists are read in full, up to a limit.** The run reads every page of
+  the pull request's reviews, threads and comments. If one of them, or the
+  threads' replies together, need more than 50 pages of 100, the run stops
+  with exit 1 rather than act on part of it. 0.3.0 had no limit.
+- **The review is posted against the commit it read.** It reads the pull
+  request's head before and after the diff and posts with that commit, so
+  after an ordinary push its comments still land on the lines it reviewed. If
+  GitHub refuses the commit, because a force-push took it out of the pull
+  request, nothing is posted and the run fails with exit 1, as it does when
+  the head moves during each of three reads of the diff. 0.3.0 posted on
+  whatever the head was by then ([The reviewed
+  commit](#the-reviewed-commit)).
+- **The fix check needs the pull request's commit checked out.** It runs only
+  when the working directory's `HEAD` is the reviewed commit, or the merge
+  commit `actions/checkout` checks out for a `pull_request` event. Otherwise,
+  or when git can't tell, the review warns and resolves no fixed thread, so
+  those threads still need an answer ([The checkout](#the-checkout)).
 
 And some things are new or wider:
 
@@ -3097,6 +3182,38 @@ And some things are new or wider:
   thread alone. Under the defaults the footer and the hints read as in 0.3.0.
 - The review body names files left out for other reasons than size, such as
   lockfiles, on a line of its own after the *Not fully reviewed* note.
+- A pull request whose diff GitHub refuses as too large is reviewed from its
+  list of changed files ([What the review covered](#what-the-review-covered)):
+  a file GitHub gives no patch for is named as not reviewed, and when none has
+  one, no review runs and the run passes with a warning. 0.3.0 failed such a
+  run; `fail-on-incomplete: true` still fails it.
+- On a `merge_group` event the action, in any mode, runs the reply check for
+  the queued pull request ([Merge queue](#merge-queue)). 0.3.0 stopped there
+  with *pr-number is empty*, so the job was red; it now passes, or fails on
+  unanswered findings.
+- Claude's text is [cleaned](#cleaning-model-text) before it is posted: HTML
+  shows as text, an image becomes a link, `@mentions`, `/commands`,
+  `owner/repo#123` references and email addresses become code, a link to a
+  host other than GitHub (or one in `allowed-link-domains`) becomes code, and
+  anything that looks like a credential reads `[redacted]`.
+- Fewer one-click suggestions are posted. With verification on (the default),
+  a suggestion is posted only when the verify pass judged it a correct,
+  minimal fix, and never on a [sensitive path](#sensitive-paths) such as a
+  workflow, `CODEOWNERS`, `REVIEW.md` or a lockfile, nor when its code holds a
+  code fence, a hidden comment or a credential; the finding shows its fix plan
+  instead. A pull request that changes a sensitive path also gets a warning
+  and a list in the job summary.
+- A finding comment has an italic line under its title with its category,
+  *pre-existing* when the code was already there, and the team rule it
+  applies; a **Trigger:** line when the reviewer gave one; and a hidden marker
+  at its end. Each review body has a hidden marker too ([How a finding comment
+  reads](#how-a-finding-comment-reads)). A tool that reads the comments' text
+  may need a change.
+- Every review body, comment and reply is kept within 65,536 bytes, as GitHub
+  refuses one over 65,536 characters: Claude's text is clipped to fit, and
+  *Additional findings* lines that still don't fit go into more reviews posted
+  right after it ([Body size](#body-size)). In 0.3.0 GitHub could refuse such
+  a post, failing the run.
 - Everything else in this reference that 0.3.0 doesn't describe is new, such
   as [Diff scope](#diff-scope), [Findings and noise](#findings-and-noise),
   [Trust and markers](#trust-and-markers), the [Gate policy](#gate-policy)
