@@ -172,7 +172,14 @@ and `replies` (the job names), and every job `review` needs, each with
 status can stand in for them. A pull request runs the
 workflow files it changes, so also require a code owner's review for
 `.github/workflows/` (a `CODEOWNERS` line) or block changes to it in the
-ruleset.
+ruleset. A check belongs to a commit, and GitHub counts only the newest run
+of a workflow on it, so for a pull request whose head commit is another's
+head too, any other pull request's review at the same head commit (passed,
+skipped, carried forward or error-allowed) stands in for its `review` check,
+though it read another diff. Don't keep two open pull requests at one head
+commit, such as a hotfix branch opened into both `main` and `develop`: add a
+commit to one of them so the heads differ ([Same head
+commit](docs/REFERENCE.md#gate-policy)).
 
 **Skip rules need the right events.** A skipped review passes until the
 workflow runs again, so add the `pull_request` types the rules you use need

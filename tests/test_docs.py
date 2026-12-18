@@ -656,6 +656,49 @@ class TestUpgradeAndFeatureMapDocs:
             assert claim not in " ".join(text.split()), name
 
 
+class TestSameHeadReviews:
+    """A check belongs to a commit, so any other pull request's review at the
+    same head commit stands in for this one's review check, whatever its
+    result. The replies check reads only unanswered findings and origins
+    (tests/test_gate_policy.py), so the docs say not to keep two open pull
+    requests at one head commit."""
+
+    @staticmethod
+    def _policy() -> str:
+        reference = " ".join(DOCS["docs/REFERENCE.md"].split())
+        return reference[reference.index("**Same head commit.**"):reference.index("## Exit codes")]
+
+    def test_the_reference_says_any_review_at_the_head_stands_in_for_this_ones(self) -> None:
+        policy = self._policy()
+        assert (
+            "any run of the review job for another pull request at the same head commit becomes "
+            "the `review` check of every pull request at that commit, whether it passed, was "
+            "skipped, carried a verdict forward or was allowed by `on-error: warn`"
+        ) in policy, policy
+        assert "That review read the other pull request's diff, against its own base" in policy
+        assert "a hotfix branch opened into both `main` and `develop`" in policy
+        assert "add a commit to one of them so the heads differ" in policy
+        assert "Closing or merging the other pull request does not restore the `review` check" in policy
+
+    def test_the_on_error_setting_says_an_allowed_error_passes_the_other_prs_at_the_head(self) -> None:
+        reference = " ".join(DOCS["docs/REFERENCE.md"].split())
+        bullet = reference[reference.index("- `on_error` (`on-error`):"):reference.index("- `fail_on_incomplete`")]
+        assert (
+            "An allowed error leaves a passing `review` check on the head commit, so it also passes "
+            "the `review` check of every other pull request at that commit"
+        ) in bullet, bullet
+
+    def test_the_readme_says_so_where_the_checks_are_made_required(self) -> None:
+        readme = " ".join(DOCS["README.md"].split())
+        section = readme[readme.index("**Make the checks required.**"):readme.index("**Skip rules need the right events.**")]
+        assert (
+            "any other pull request's review at the same head commit (passed, skipped, carried "
+            "forward or error-allowed) stands in for its `review` check"
+        ) in section, section
+        assert "a hotfix branch opened into both `main` and `develop`" in section
+        assert "add a commit to one of them so the heads differ" in section
+
+
 class TestForkRecipe:
     """The fork recipe skips the review job, and a skipped job passes: the
     docs say that this passes every pull request at the same head commit,

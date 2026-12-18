@@ -1631,7 +1631,10 @@ error.
   large, a head that moved, a session cap, a tool call outside the session
   limits, an unusable answer, a failed post, a settings or instructions
   file that can't be read. Replies mode, and a run on a `merge_group`
-  event, never relax on errors. The default is `fail`.
+  event, never relax on errors. The default is `fail`. An allowed error
+  leaves a passing `review` check on the head commit, so it also passes the
+  `review` check of every other pull request at that commit (*Same head
+  commit* below).
 - `fail_on_incomplete` (`fail-on-incomplete`): `true` fails the review
   (result `failed-incomplete`) when it did not read the whole diff
   ([What the review covered](#what-the-review-covered)) or a pass after it
@@ -1700,6 +1703,20 @@ A read that fails, an event payload that cannot be read or names no
 head commit, more than 5,000 open pull requests to read, or more than 10
 other pull requests at the commit, fails the check too (`failed-error`).
 This is always on.
+
+The replies check reads only those findings and origins, never another
+check. So any run of the review job for another pull request at the same
+head commit becomes the `review` check of every pull request at that commit,
+whether it passed, was skipped, carried a verdict forward or was allowed by
+`on-error: warn`. That review read the other pull request's diff, against its
+own base. A pull request whose review failed with nothing posted (an error, a
+session cap, `fail-on-incomplete`) then passes both checks once the other's
+review runs after it, as with a hotfix branch opened into both `main` and
+`develop`, whose two reviews read two different diffs. Closing or merging the
+other pull request does not restore the `review` check on that commit. Don't
+keep two open pull requests at one head commit: add a commit to one of them so
+the heads differ, or re-run a pull request's own review job from the Actions
+tab right before you merge it.
 
 ## Exit codes
 
