@@ -5758,7 +5758,9 @@ class PRReviewer:
         one is skipped instead if it is gone or the dispute judged no longer
         stands (:meth:`_judged_dispute_stands`), whether a finding matches it
         or not; when it stands but for a reading of someone past the run's
-        permission budget, the log says so, as the dry run does.
+        permission budget, or of a copy of one of the reviewer's notes by
+        someone who can't answer that judging passes over, the log says which
+        (:meth:`_past_budget_on`), as the dry run does.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -5789,12 +5791,21 @@ class PRReviewer:
                 and not self._judged_dispute_stands(entry, thread, ctx)
                 and self._judged_dispute_stands(entry, thread, ctx, stands=True)
             ):
-                # Only a reading of someone past the budget voids it (X5).
-                logger.info(
-                    "Not accepting the dispute of '%s' in %s: someone's permission was not "
-                    "read (past the %d-person permission budget), so it stands",
-                    title, entry.thread.path, MAX_ANSWER_LOOKUPS,
-                )
+                # Only a reading of someone past the budget voids it (X5), or
+                # a copy of a note that judging passes over (_unanswered_reason).
+                if self._past_budget_on(thread):
+                    logger.info(
+                        "Not accepting the dispute of '%s' in %s: someone's permission was not "
+                        "read (past the %d-person permission budget), so it stands",
+                        title, entry.thread.path, MAX_ANSWER_LOOKUPS,
+                    )
+                else:
+                    logger.info(
+                        "Not accepting the dispute of '%s' in %s: someone who can't answer "
+                        "posted a copy of the reviewer's note after it, so the thread needs "
+                        "another answer",
+                        title, entry.thread.path,
+                    )
                 continue
             if (
                 thread is None
@@ -5925,6 +5936,24 @@ class PRReviewer:
         judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
         now = self._disputes_to_judge(thread, ctx, stands=stands)
         return judged is not None and judged in now
+
+    def _past_budget_on(self, thread: ReviewThread) -> bool:
+        """Whether anyone who wrote, edited or resolved anything on *thread*
+        had their permission go unread for the run's budget.
+
+        The fix check's reading of a dispute and the acceptance's
+        (:meth:`_judged_dispute_stands`) differ for them (X5), and otherwise
+        only for a copy of one of the reviewer's notes by someone who can't
+        answer on a thread such a person resolved, which judging passes over
+        (:meth:`_unanswered_reason`): this tells the two apart when a right
+        dispute is not accepted."""
+        if not self._answerers.past_budget:
+            return False
+        people: list[Actor | str | None] = [thread.root_login(), thread.resolved_by, thread.resolver]
+        for by in (thread.root_by, *(by for _, by in thread.replies())):
+            people += [by.author, by.editor]
+        people += [login for _, login in thread.reply_logins()]
+        return any(self._answerers.unread(who) == "budget" for who in people if who)
 
     def _reject_disputes(
         self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],

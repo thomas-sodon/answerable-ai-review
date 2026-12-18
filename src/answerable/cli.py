@@ -2027,14 +2027,19 @@ def _once(entries: list[Any]) -> list[Any]:
     return kept
 
 
-def _dry_run_disputes(reviewer: PRReviewer, pr: int, result: Any) -> tuple[str, list[Any], list[Any], list[Any]]:
+def _dry_run_disputes(
+    reviewer: PRReviewer, pr: int, result: Any,
+) -> tuple[str, list[Any], list[Any], list[Any], list[Any]]:
     """What a real run would do with the fix check's dispute verdicts, each
     thread once: the heading for the right ones it would act on, those, the
     right ones it would not (the posting-time check of an acceptance,
     :meth:`~answerable.review.PRReviewer._judged_dispute_stands`, voids a
-    dispute after anything by someone past the permission budget), and the
-    wrong ones it would reply to.  With the reviewer's identity unknown it
-    answers a right one and leaves the thread open."""
+    dispute after anything by someone past the permission budget, or after
+    a copy of one of the reviewer's notes by someone who can't answer, which
+    judging passes over), split as the real run's log tells them apart
+    (:meth:`~answerable.review.PRReviewer._past_budget_on`), and the wrong
+    ones it would reply to.  With the reviewer's identity unknown it answers
+    a right one and leaves the thread open."""
     log = logging.getLogger("answerable.cli")
     right = [ft for ft in result.fixed if ft.disputed]
     wrong = _once(list(getattr(result, "rejected", None) or []))
@@ -2049,8 +2054,10 @@ def _dry_run_disputes(reviewer: PRReviewer, pr: int, result: Any) -> tuple[str, 
     taken = {ft.thread.thread_id for ft in accepted}
     acted = {id(ft) for ft in stands}
     not_accepted = _once([ft for ft in right if id(ft) not in acted and ft.thread.thread_id not in taken])
+    budget = [ft for ft in not_accepted if reviewer._past_budget_on(ft.thread)]
+    copied = [ft for ft in not_accepted if not reviewer._past_budget_on(ft.thread)]
     heading = "Rightly disputed (would reply and leave it open)" if left_open else "Rightly disputed (would resolve)"
-    return heading, accepted, not_accepted, wrong
+    return heading, accepted, budget, copied, wrong
 
 
 def _finish_dry_run(
@@ -2182,11 +2189,12 @@ def _finish_dry_run(
                 f"(disputed on {d.existing}): {d.reason}"
             )
     # Settling a thread posts no finding, so it never fails the run.
-    right_heading, right, not_accepted, wrong = _dry_run_disputes(reviewer, args.pr, result)
+    right_heading, right, not_read, copied, wrong = _dry_run_disputes(reviewer, args.pr, result)
     for heading, settled in (
         ("Fixed in the current code (would resolve)", [ft for ft in result.fixed if not ft.disputed]),
         (right_heading, right),
-        ("Rightly disputed, not accepted (someone's permission was not read)", not_accepted),
+        ("Rightly disputed, not accepted (someone's permission was not read)", not_read),
+        ("Rightly disputed, not accepted (a copy of the reviewer's note came after it)", copied),
         ("Wrongly disputed (would reply)", wrong),
     ):
         if settled:

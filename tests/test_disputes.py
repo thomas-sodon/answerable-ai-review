@@ -2020,6 +2020,36 @@ def test_a_real_run_says_why_it_does_not_accept_a_right_dispute_past_the_budget(
     assert "it changed since the fix check" not in caplog.text
 
 
+def test_a_right_dispute_not_accepted_for_a_copied_note_does_not_blame_the_permission_budget(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # dev's right dispute on T1, after which the PR's author, who can't
+    # answer, posted a copy of "Dispute not accepted" and resolved T1.  The
+    # fix check judges the dispute (22adcba), and the acceptance's reading,
+    # for which the copy means the thread needs another answer, voids it.
+    # No one is past the permission budget, yet the real run logged, and the
+    # dry run said, that someone's permission was not read
+    # (b4-misattributed-budget-log).
+    node = _node(("dev", DISPUTE), ("pr-author", REJECTED))
+    _resolve(node, "pr-author")
+    host = _copied_over(node)
+    reviewer, result = _reviewed(host, RIGHT)
+    assert not reviewer._answerers.past_budget
+    assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", True)]
+    out = _dry_run(reviewer, result, capsys)
+    assert "permission was not read" not in out, out
+    assert "Rightly disputed, not accepted (a copy of the reviewer's note came after it): 1" in out, out
+    with caplog.at_level(logging.INFO, logger="answerable"):
+        posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert posted.resolved == []
+    assert (
+        "Not accepting the dispute of 'Division by zero' in a.py: someone who can't answer "
+        "posted a copy of the reviewer's note after it" in caplog.text
+    )
+    assert "permission budget" not in caplog.text
+    assert "@pr-author resolved it" in (_why(host) or "")
+
+
 def test_a_dry_run_says_a_right_dispute_is_left_open_with_the_reviewer_unknown(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
