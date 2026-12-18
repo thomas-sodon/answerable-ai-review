@@ -2012,8 +2012,10 @@ def _run_replies(
     _note_other_marker_writers(unreplied_report, log, report)
     withheld = _items(getattr(unreplied_report, "withheld", []), int)
     displaced = _items(getattr(unreplied_report, "displaced", []), int)
+    forks = _items(getattr(unreplied_report, "forks", []), int)
     report.withheld_prs = withheld
     report.displaced_prs = displaced
+    report.fork_prs = forks
 
     gate = GatePolicy.from_settings(settings)
     unreplied = len(unreplied_report.inline) + len(unreplied_report.overflow)
@@ -2031,7 +2033,7 @@ def _run_replies(
         )
     else:
         log.info("No blocking unreplied comments on PR #%d", args.pr)
-    if (withheld or displaced) and not unreplied:
+    if (withheld or displaced or forks) and not unreplied:
         report.failure_reason = "withheld"
     if withheld:
         log.log(
@@ -2043,6 +2045,11 @@ def _run_replies(
         log.log(
             logging.WARNING if gate.observe else logging.ERROR,
             "%s", _DISPLACED_HELP.format(numbers=", ".join(f"#{n}" for n in displaced)),
+        )
+    if forks:
+        log.log(
+            logging.WARNING if gate.observe else logging.ERROR,
+            "%s", _FORKS_HELP.format(numbers=", ".join(f"#{n}" for n in forks)),
         )
     tampered = _note_tampering(getattr(unreplied_report, "tampering", False), log, report)
     fail_on_tamper = (
@@ -2059,18 +2066,38 @@ def _run_replies(
         )
     _exit(report, decide_exit(ExitInputs(
         mode="replies", blocking_unanswered=unreplied, tampered=fail_on_tamper,
-        withheld=len(set(withheld) | set(displaced)), observe=gate.observe,
+        withheld=len(set(withheld) | set(displaced) | set(forks)), observe=gate.observe,
     )), always=True)
 
 
+# What restores the review check of a pull request from this repository that
+# a fork's skipped review job stood in for (_DISPLACED_HELP, _FORKS_HELP).
+_RESTORE_REVIEW_HELP = (
+    "Closing the fork's pull request, or a push to it, does not restore that review check: it "
+    "stays the fork's skipped one, which the replies check cannot tell. Before merging, push a "
+    "commit to the pull request from this repository, or re-run its own review job from the "
+    "Actions tab; a replies-only run, /answerable recheck and /answerable review (which takes "
+    "the newest review check on the commit, the fork's) do not restore it."
+)
+
 # Why a fork's replies check fails while a pull request from this repository
-# is open at its head commit (PRReviewer._same_head_displaced).
+# is open at its head commit (PRReviewer._same_head_origins).
 _DISPLACED_HELP = (
     "This pull request comes from a fork, and pull requests from this repository are open at "
     "its head commit: {numbers}. A check belongs to a commit and branch protection reads only "
     "the newest run of a workflow on it, so a review job skipped for the fork would pass their "
-    "review check. This check fails while they are open at this commit, and their own checks "
-    "count again once their workflow runs again; a commit that makes the heads differ ends it."
+    "review check. This check, which is theirs too, fails while they are open at this commit. "
+    + _RESTORE_REVIEW_HELP
+)
+
+# Why the replies check of a pull request from this repository fails while a
+# fork's is open at its head commit (PRReviewer._same_head_origins).
+_FORKS_HELP = (
+    "This pull request comes from this repository, and pull requests from forks are open at "
+    "its head commit: {numbers}. A check belongs to a commit and branch protection reads only "
+    "the newest run of a workflow on it, so a review job skipped for a fork would pass this "
+    "pull request's review check. This check fails while they are open at this commit. "
+    + _RESTORE_REVIEW_HELP
 )
 
 

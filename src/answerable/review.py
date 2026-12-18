@@ -1565,8 +1565,12 @@ class UnrepliedComments:
     # When this pull request comes from a fork, the other open ones at the
     # same head commit that come from this repository: a fork's run may skip
     # its review job, which passes their review check too
-    # (:meth:`PRReviewer._same_head_displaced`).
+    # (:meth:`PRReviewer._same_head_origins`).
     displaced: list[int] = field(default_factory=list)
+    # When this pull request comes from this repository, the other open ones
+    # at the same head commit that come from a fork, whose skipped review
+    # passes this one's review check (:meth:`PRReviewer._same_head_origins`).
+    forks: list[int] = field(default_factory=list)
     # Who wrote the markers of blocking unanswered findings, when the
     # reviewer (``reviewer_login``, the account of this run's token) wrote no
     # marker on the pull request: most likely the review job runs under
@@ -5991,9 +5995,10 @@ class PRReviewer:
         It also lists tampering with the reviewer's own reviews and comments
         (:meth:`_tampering`), the other open pull requests at the same
         head commit, or at :attr:`event_head`, that have blocking unanswered
-        findings (:meth:`_same_head_withheld`), and, for a pull request from
-        a fork, those of them that come from this repository
-        (:meth:`_same_head_displaced`).
+        findings (:meth:`_same_head_withheld`), and those of them whose
+        origin differs from this one's: from this repository for a pull
+        request from a fork, from a fork for one from this repository
+        (:meth:`_same_head_origins`).
 
         :meth:`CodeHost.check_connectivity` is probed first, and it and every
         read raise :class:`~answerable.github.GitHubError` on failure, so the
@@ -6003,7 +6008,7 @@ class PRReviewer:
         audit = self._audit_replies(pr_number, details=True)
         meta, others = self._same_head_prs(pr_number, self.event_head)
         audit.withheld = self._same_head_withheld(others)
-        audit.displaced = self._same_head_displaced(meta, others)
+        audit.displaced, audit.forks = self._same_head_origins(meta, others)
         return audit
 
     def _audit_replies(self, pr_number: int, *, details: bool) -> UnrepliedComments:
@@ -6343,9 +6348,9 @@ class PRReviewer:
                 withheld.append(other)
         return withheld
 
-    def _same_head_displaced(self, meta: object, others: list[int]) -> list[int]:
-        """When *meta*'s pull request comes from a fork, those of *others*
-        (:meth:`_same_head_prs`) that come from this repository.
+    def _same_head_origins(self, meta: object, others: list[int]) -> tuple[list[int], list[int]]:
+        """Those of *others* (:meth:`_same_head_prs`) whose origin differs
+        from that of *meta*'s pull request, as ``(displaced, forks)``.
 
         A fork's run may skip its review job, as the README's fork recipe
         does, and a skipped job passes its check.  Branch protection reads
@@ -6353,24 +6358,50 @@ class PRReviewer:
         review check stands in for the review check of every pull request
         at the commit.  One from this repository whose review failed with
         nothing posted (an error, a session cap, ``fail-on-incomplete``) has
-        nothing unanswered, so only this check can keep it from merging.
+        nothing unanswered, so only the replies check can keep it from
+        merging, and every replies run at the commit has to fail, whichever
+        of the two pull requests it is for: a later run for the one from
+        this repository (on a reply or a review, say) would otherwise pass
+        the commit's replies check again while the fork's skipped review
+        still stands in for its own.
 
-        An origin that is not known counts as a fork for *meta* and as this
-        repository for the others; a failed read raises
+        * *displaced*: when *meta*'s pull request comes from a fork, those
+          of *others* that come from this repository.
+        * *forks*: when it comes from this repository, those of *others*
+          that come from a fork.
+
+        An origin that is not known counts as differing from the other's:
+        as a fork's and as this repository's alike.  A failed read raises
         :class:`~answerable.github.GitHubError`.
+
+        Once the fork's pull request is closed, or moves off the commit,
+        nothing here sees it, while its skipped review may still be the
+        commit's review check: the docs say to push a commit to the other
+        pull request, or re-run its own review job, before merging it.
+        Telling from the commit's checks would need the ``checks`` and
+        ``actions`` read permissions in every replies job.
         """
-        if getattr(meta, "is_cross_repository", None) is False:
-            return []
+        mine = getattr(meta, "is_cross_repository", None)
         displaced: list[int] = []
+        forks: list[int] = []
         for other in others:
-            if getattr(self._host.get_pr_meta(other), "is_cross_repository", None) is not True:
+            theirs = getattr(self._host.get_pr_meta(other), "is_cross_repository", None)
+            if mine is not False and theirs is not True:
                 logger.error(
                     "PR #%d comes from this repository and is at the same head commit as this "
                     "pull request from a fork, whose skipped review would pass its review check",
                     other,
                 )
                 displaced.append(other)
-        return displaced
+            if mine is not True and theirs is not False:
+                logger.error(
+                    "PR #%d comes from a fork and is at the same head commit as this pull "
+                    "request from this repository, whose review check its skipped review "
+                    "would pass",
+                    other,
+                )
+                forks.append(other)
+        return displaced, forks
 
     def _tampering(
         self,

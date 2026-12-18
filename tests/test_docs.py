@@ -599,3 +599,20 @@ class TestForkRecipe:
         policy = " ".join(reference[reference.index("**Same head commit.**"):].split())
         policy = policy[:policy.index("This is always on.")]
         assert "When the pull request comes from a fork, any of them that comes from this repository" in policy
+
+    def test_a_pr_from_this_repository_beside_a_fork_fails_too_and_what_restores_its_review(self) -> None:
+        readme = " ".join(DOCS["README.md"].split())
+        recipe = readme[readme.index("**Pull requests from forks.**"):readme.index("**Sign the markers.**")]
+        assert "and so does the replies check of that pull request" in recipe
+        assert "Closing the fork's pull request, or a push to it, does not restore the `review` check" in recipe
+        assert "push a commit to it, or re-run its own review job" in recipe
+        reference = DOCS["docs/REFERENCE.md"]
+        policy = " ".join(reference[reference.index("**Same head commit.**"):].split())
+        policy = policy[:policy.index("This is always on.")]
+        assert "when it comes from this repository, does any of them that comes from a fork" in policy
+        assert "Closing the fork's pull request, or a push to it, does not restore the `review` check" in policy
+        # A replies-only run restores the commit's replies check, never its review check.
+        for name, text in DOCS.items():
+            flat = " ".join(text.split())
+            assert "count again once its workflow runs again" not in flat, name
+            assert "a commit that makes the heads differ ends it" not in flat, name

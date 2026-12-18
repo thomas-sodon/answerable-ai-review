@@ -1661,14 +1661,22 @@ is the commit the check is posted on: the pull request's head may have
 moved on since. If any of them has a blocking unanswered
 finding, the check fails with result `withheld`, and the job summary names
 them. When the pull request comes from a fork, any of them that comes from
-this repository fails the check the same way, finding or not: the fork's run
-may skip its review job, as the README's fork recipe does, and a skipped job
-passes its check. GitHub counts only the newest run of a workflow on a
-commit, so the fork's skipped review also passes the `review` check of every
-pull request at that commit, one whose review failed with nothing posted
-included. That pull request's own checks count again once its workflow runs
-again; a commit that makes the heads differ ends it. A pull request whose
-origin can't be read counts as this repository's, and this one as a fork's.
+this repository fails the check the same way, finding or not, and so, when it
+comes from this repository, does any of them that comes from a fork: the
+fork's run may skip its review job, as the README's fork recipe does, and a
+skipped job passes its check. GitHub counts only the newest run of a workflow
+on a commit, so the fork's skipped review also passes the `review` check of
+every pull request at that commit, one whose review failed with nothing
+posted included, and every replies run at that commit fails, whichever of
+them it is for and whichever event runs it. Closing the fork's pull request,
+or a push to it, does not restore the `review` check on that commit: it stays
+the fork's skipped one, and the replies check does not read other checks, so
+it can't tell. Before merging the pull request from this repository, push a
+commit to it, or re-run its own review job from the Actions tab; a
+replies-only run, `/answerable recheck` and `/answerable review` (which takes
+the newest `review` check on the commit, the fork's, and re-runs nothing when
+it was skipped) do not restore it. An origin that can't be read counts as
+differing from the other's: as a fork's and as this repository's alike.
 A read that fails, an event payload that cannot be read or names no
 head commit, more than 5,000 open pull requests to read, or more than 10
 other pull requests at the commit, fails the check too (`failed-error`).
@@ -1680,7 +1688,7 @@ This is always on.
 |---|---|---|
 | Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open and gates no less strictly (or was resolved with an issue link: for a bug, the reviewer's own *Tracked in #N* reply). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when GitHub refuses the reviewed commit after a force-push ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
 | `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
-| `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding (or, for a pull request from a fork, comes from this repository). With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one, or, for a pull request from a fork, comes from this repository ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
+| `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding (or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork). With `observe`, unanswered findings never fail it | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
 | `--mode command` | The command ran, was refused (not a person with push access, the reviewer itself, a fork), or had nothing to do (not a command, no such check, a skipped check, the head moved) | The event is not `issue_comment` or its payload cannot be read; a GitHub read or write failed; or the check's workflow run did not finish within 40 minutes ([Comment commands](#comment-commands)) |
 | `--local` | Nothing blocking was found, by the same gate policy as a review | At least one blocking finding; **or** the diff cannot be read (not a git repository, an unknown `--base`, objects missing from a partial clone); **or** the review failed, as above ([Local review](#local-review)) |
@@ -1830,7 +1838,7 @@ review:
 | `repo`, `pr`, `version` | Repository, PR number and Answerable version |
 | `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
-| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
+| `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
 | `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
@@ -1839,7 +1847,7 @@ review:
 | `blocking` | Findings that fail the check: posted or reopened, would be in a dry run, or unanswered. A finding below `fail_on`, or a pre-existing finding with `pre_existing = "non-blocking"`, does not count; `null` if the run failed first |
 | `unanswered` | Unanswered findings in `replies` mode, blocking or not; `null` in the other modes |
 | `non_blocking_unanswered` | Unanswered findings in `replies` mode that do not block |
-| `withheld` | Other open pull requests at the same head commit with blocking unanswered findings, or, for a pull request from a fork, from this repository (`replies` mode) |
+| `withheld` | Other open pull requests at the same head commit with blocking unanswered findings, or, for a pull request from a fork, from this repository, or, for one from this repository, from a fork (`replies` mode) |
 | `error_allowed` | What `on-error: warn` allowed: `anthropic`, `github` or `credential`; `null` otherwise |
 | `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, with no diff from GitHub, or files `--local --uncommitted` left out. `null` if no review ran |
 | `excluded_files` | Changed files the [diff scope](#diff-scope) rules left out; `null` if no review ran |

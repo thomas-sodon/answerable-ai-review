@@ -1262,17 +1262,56 @@ class TestForkAtTheHeadOfAPrFromThisRepository:
     def test_another_fork_is_not_displaced(self) -> None:
         host = _same_head_host({}, [1, 2])
         host.get_pr_meta.side_effect = _origins({1: True, 2: True})
-        assert _audit(host).displaced == []
+        audit = _audit(host)
+        assert (audit.displaced, audit.forks) == ([], [])
 
-    def test_a_pr_from_this_repository_beside_a_fork_is_not_withheld(self) -> None:
+    def test_a_pr_from_this_repository_beside_a_fork_is_withheld(self) -> None:
+        # The fork's skipped review is the commit's review check, so a replies
+        # run for #1 (on a reply or an approval) must not pass the commit's
+        # replies check again: #1's own review may have failed with nothing
+        # posted.
         host = _same_head_host({}, [1, 2])
         host.get_pr_meta.side_effect = _origins({2: True})
-        assert _audit(host).displaced == []
+        audit = _audit(host)
+        assert (audit.inline, audit.withheld, audit.displaced, audit.forks) == ([], [], [], [2])
 
-    def test_a_fork_alone_at_its_head(self) -> None:
+    def test_every_replies_run_at_the_shared_head_fails_whichever_pr_it_is_for(self) -> None:
+        # #1 from this repository, #2 from a fork, both at the commit. The
+        # fork's run fails the commit's replies check; a later run for #1 must
+        # not pass it again.
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({2: True})
+        fork_run = _reviewer(host)
+        fork_run.event_head = HEAD_SHA
+        fork = fork_run.find_unreplied_comments(2)
+        assert (fork.displaced, fork.forks) == ([1], [])
+        own_run = _reviewer(host)
+        own_run.event_head = HEAD_SHA
+        own = own_run.find_unreplied_comments(1)
+        assert (own.inline, own.overflow, own.withheld) == ([], [], [])
+        assert (own.displaced, own.forks) == ([], [2])
+
+    def test_a_fork_at_the_commit_the_event_names(self) -> None:
+        event_head, moved = "a" * 40, "b" * 40
+        host = _same_head_host({}, [])
+        host.get_open_prs_for_commit.side_effect = lambda sha: {event_head: [1, 2], moved: [2]}[sha]
+        host.get_pr_meta.side_effect = lambda pr: pr_meta(head_sha=moved, is_cross_repository=pr == 1)
+        reviewer = _reviewer(host)
+        reviewer.event_head = event_head
+        assert reviewer.find_unreplied_comments(2).forks == [1]
+
+    def test_two_prs_from_this_repository_are_not_withheld_for_their_origin(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = _origins({})
+        audit = _audit(host)
+        assert (audit.withheld, audit.displaced, audit.forks) == ([], [], [])
+
+    @pytest.mark.parametrize("fork", [True, False])
+    def test_alone_at_its_head(self, fork: bool) -> None:
         host = _same_head_host({}, [1])
-        host.get_pr_meta.side_effect = _origins({1: True})
-        assert _audit(host).displaced == []
+        host.get_pr_meta.side_effect = _origins({1: fork})
+        audit = _audit(host)
+        assert (audit.displaced, audit.forks) == ([], [])
 
     @pytest.mark.parametrize("origin", [None, "yes", MagicMock()])
     def test_an_unknown_origin_counts_as_a_fork_here_and_as_this_repository_there(
@@ -1281,6 +1320,21 @@ class TestForkAtTheHeadOfAPrFromThisRepository:
         host = _same_head_host({}, [1, 2])
         host.get_pr_meta.side_effect = _origins({1: origin, 2: origin})
         assert _audit(host).displaced == [2]
+
+    @pytest.mark.parametrize("origin", [None, "yes", MagicMock()])
+    def test_an_unknown_origin_counts_as_differing_from_the_others_either_way(
+        self, origin: object,
+    ) -> None:
+        for theirs, displaced, forks in [(False, [2], []), (True, [], [2]), (origin, [2], [2])]:
+            host = _same_head_host({}, [1, 2])
+            host.get_pr_meta.side_effect = _origins({1: origin, 2: theirs})
+            audit = _audit(host)
+            assert (audit.displaced, audit.forks) == (displaced, forks), theirs
+
+    def test_a_fork_whose_origin_cannot_be_read_counts_as_a_fork(self) -> None:
+        host = _same_head_host({}, [1, 2])
+        host.get_pr_meta.side_effect = lambda pr: pr_meta() if pr == 1 else MagicMock()
+        assert _audit(host).forks == [2]
 
     def test_another_pr_whose_origin_cannot_be_read_counts_as_this_repository(self) -> None:
         host = _same_head_host({}, [1, 2])
@@ -1294,6 +1348,18 @@ class TestForkAtTheHeadOfAPrFromThisRepository:
             if pr == 2:
                 raise GitHubError("HTTP 502")
             return pr_meta(is_cross_repository=True)
+
+        host.get_pr_meta.side_effect = meta
+        with pytest.raises(GitHubError):
+            _audit(host)
+
+    def test_a_failed_read_of_a_forks_origin_fails_closed_for_a_pr_from_this_repository(self) -> None:
+        host = _same_head_host({}, [1, 2])
+
+        def meta(pr: int) -> object:
+            if pr == 2:
+                raise GitHubError("HTTP 502")
+            return pr_meta()
 
         host.get_pr_meta.side_effect = meta
         with pytest.raises(GitHubError):
@@ -2204,13 +2270,40 @@ class TestCliReplies:
         )
         assert "Other open pull requests at this commit have blocking unanswered" not in summary
 
+    def test_withheld_for_a_pr_from_this_repository_beside_a_fork(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        run = _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(forks=[7]))
+        assert _outcome(run) == (1, "withheld", "withheld")
+        assert run.record["withheld"] == 1
+        log = " ".join(caplog.text.split())
+        assert "pull requests from forks are open at its head commit: #7." in log
+        # What a reply, /answerable review or closing the fork would not do.
+        assert "Closing the fork's pull request, or a push to it, does not restore" in log
+        assert "push a commit to the pull request from this repository" in log
+        summary = " ".join(run.summary.split())
+        assert (
+            "This pull request comes from this repository, and pull requests from forks are open "
+            "at its head commit: #7." in summary
+        )
+        assert "Closing them does not restore that review check" in summary
+        assert "This pull request comes from a fork" not in summary
+
+    def test_the_forks_help_says_no_replies_run_restores_the_review_check(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _main(tmp_path, capsys, "--mode", "replies", unreplied=UnrepliedComments(displaced=[7]))
+        log = " ".join(caplog.text.split())
+        assert "count again once their workflow runs again" not in log
+        assert "a replies-only run, /answerable recheck and /answerable review" in log
+
     def test_withheld_both_ways_counts_each_pr_once(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
         run = _main(tmp_path, capsys, "--mode", "replies",
-                    unreplied=UnrepliedComments(withheld=[7], displaced=[7, 9]))
+                    unreplied=UnrepliedComments(withheld=[7], displaced=[7, 9], forks=[9, 11]))
         assert _outcome(run) == (1, "withheld", "withheld")
-        assert run.record["withheld"] == 2
+        assert run.record["withheld"] == 3
 
     def test_observe_with_a_displaced_pr(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         run = _main(tmp_path, capsys, "--mode", "replies", "--observe",
