@@ -341,6 +341,28 @@ class TestCaps:
             0, "observe-would-fail", "incomplete",
         )
 
+    @pytest.mark.parametrize("observe", [False, True], ids=["gated", "observe"])
+    def test_a_dispute_left_out_past_the_budget_wins_over_findings_beside_an_unusable_answer(
+        self, tmp_path: Path, actions: None, observe: bool,
+    ) -> None:
+        # An unusable answer fails the run as failed-error, and findings win
+        # over it as the reason.  A dispute the fix check left out past the
+        # permission budget still wins over those findings, as it does with
+        # no unusable answer: a workflow that passes the review on "findings"
+        # must still fail it (X5).
+        bug = ReviewFinding(file="z.py", line=7, severity="bug", title="T", description="D", fix_plan="F")
+        flags = ("--observe",) if observe else ()
+        alone = _main(tmp_path, *flags, posted=[bug], result=FakeResult(findings=[bug], unusable=["dedupe"]))
+        assert (alone.code, alone.record["result"], alone.record["failure_reason"]) == (
+            1, "failed-error", "findings",
+        )
+        result = FakeResult(findings=[bug], unusable=["dedupe"], incomplete=["dispute check"])
+        run = _main(tmp_path, *flags, posted=[bug], result=result)
+        assert (run.code, run.record["result"], run.record["failure_reason"]) == (
+            1, "failed-error", "incomplete",
+        )
+        assert (run.record["blocking"], run.record["unusable_passes"]) == (1, ["dedupe"])
+
     @pytest.mark.parametrize(("flags", "incomplete", "reason"), [
         pytest.param((), ["dispute check"], "incomplete", id="dispute-check"),
         pytest.param(("--fail-on-incomplete",), ["dispute check"], "incomplete", id="dispute-check-fail-on-incomplete"),
