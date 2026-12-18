@@ -29,6 +29,7 @@ from answerable.review import (
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
     DuplicateFinding,
+    FixedThread,
     PersistingFinding,
     PostReviewResult,
     PRReviewer,
@@ -690,6 +691,96 @@ class TestThreadStateSkips:
         result = _post(host, [bug])
         # Raised again on its own thread (a "defect persists" reply), never held back.
         assert result.reopened == [bug] and result.audited == []
+
+
+def _own_root(severity: str) -> str:
+    icon = "\u270f\ufe0f" if severity == "nit" else "\U0001f4a1"
+    return f"{icon} **Typo in the error message**\n\nrecieve.\n\n{finding_marker(severity)}"
+
+
+AUTO_REPLY = f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread was resolved.\n\nx"
+
+
+def _closer_thread(closer: str, severity: str) -> dict[str, Any]:
+    """A thread at line 12 with the title of the reviewer's own open thread
+    at line 14: someone else's comment, or the reviewer's own thread that an
+    earlier run resolved as fixed."""
+    if closer == "resolved-twin":
+        return _node(
+            "PRRT_T0", _own_root(severity), line=12, comment_id=99, resolved=True,
+            resolved_by=REVIEWER, replies=((AUTO_REPLY, REVIEWER),),
+        )
+    by = OUTSIDER if closer == "outsider" else PR_AUTHOR
+    return _node(
+        "PRRT_X", "**Typo in the error message**\n\nis this really a problem?",
+        by=by, line=12, comment_id=102,
+    )
+
+
+class TestFixCheckResolves:
+    """_claimed_thread_ids and _resolve_fixed_threads: a thread a finding of
+    this run raises is never resolved as fixed, and one this run resolved as
+    fixed holds nothing (row 23 of the backstop inventory)."""
+
+    @pytest.mark.parametrize("closer", ["outsider", "pr-author", "resolved-twin"])
+    def test_a_closer_thread_with_the_title_leaves_the_reviewers_thread_claimed(self, closer: str) -> None:
+        # One-to-one pairing gives the finding the closer thread; the
+        # reviewer's own open thread 2 lines away still raises it.
+        own = _thread(_node("PRRT_T", _own_root("nit"), line=14, comment_id=101))
+        other = _thread(_closer_thread(closer, "nit"))
+        claimed = _reviewer(_host([]))._claimed_thread_ids([_nit(line=12)], [own, other])
+        assert "PRRT_T" in claimed
+
+    @pytest.mark.parametrize("severity", ["nit", "suggestion"])
+    @pytest.mark.parametrize("closer", ["outsider", "pr-author", "resolved-twin"])
+    def test_the_fix_check_never_resolves_the_thread_a_finding_raises_past_a_closer_one(
+        self, closer: str, severity: str,
+    ) -> None:
+        nodes = [
+            _node("PRRT_T", _own_root(severity), line=14, comment_id=101),
+            _closer_thread(closer, severity),
+        ]
+        host = _host(nodes)
+        host.resolve_review_thread.return_value = True
+        host.reply_to_review_comment.return_value = True
+        reviewer = _reviewer(host)
+        finding = _bug("Typo in the error message", line=12, severity=severity)
+        result = ReviewResult(findings=[finding])
+        fixed = QueryResult(
+            response=json.dumps({"verdicts": [
+                {"id": 0, "verdict": "fixed", "reason": "The check is at line 13 now."},
+            ]}),
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=fixed) as query:
+            _run(reviewer._check_fixed(1, result, {}, "diff --git a/app/a.py b/app/a.py\n"))
+
+        query.assert_not_awaited()  # no thread left to ask about
+        assert result.fixed == []
+        post = reviewer.post_review(1, result.findings, "S", diff=None, fixed=result.fixed)
+        assert post.resolved == [] and post.skipped == [finding] and post.posted == []
+        host.resolve_review_thread.assert_not_called()
+        # Held by the reviewer's open thread, which still needs an answer.
+        assert [t.thread_id for t in reviewer.find_unreplied_comments(1).inline] == ["PRRT_T"]
+
+    @pytest.mark.parametrize("severity", ["nit", "suggestion"])
+    def test_a_thread_this_run_resolved_as_fixed_holds_nothing(self, severity: str) -> None:
+        node = _node("PRRT_T", _own_root(severity), line=14, comment_id=101)
+        host = _host([node])
+        host.resolve_review_thread.return_value = True
+        host.reply_to_review_comment.return_value = True
+        reviewer = _reviewer(host)
+        thread = _thread(node)
+        resolved, _ = reviewer._resolve_fixed_threads(
+            1, [FixedThread(thread=_thread(node), reason="guarded")], [thread], [],
+        )
+        assert resolved == [thread] and thread.is_resolved
+
+        finding = _bug("Typo in the error message", line=12, severity=severity)
+        ctx = reviewer._trust_context(1)
+        assert not reviewer._thread_gates(finding, thread, ctx)
+        audited = reviewer._audit_holds(1, [WithheldFinding(finding, "existing-thread")], [thread])
+        assert [(a.finding, a.reason) for a in audited] == [(finding, "not-gating")]
 
 
 class TestTrackedAndEscalated:

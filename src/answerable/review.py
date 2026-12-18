@@ -2954,12 +2954,14 @@ class PRReviewer:
 
         Closest pairs first (:meth:`_match_rank`); with *ctx*, only threads
         that may be paired with the finding (:meth:`_holds_back`: the
-        reviewer's own).  Without it every thread is matched, which is the
-        strict side only where a match keeps a thread from being resolved
-        (:meth:`_claimed_thread_ids`).  A thread matches one finding at
-        most: a run that reports one title twice found two places, and one
-        comment can't stand for both.  Pass every finding of the run, not a
-        part of them: with one left out, its thread would match another.
+        reviewer's own).  Without it every thread is matched, which by
+        itself is not the strict side: a closer thread takes a finding's pair
+        from the one behind it, so :meth:`_claimed_thread_ids`, which pairs
+        that way, also claims every thread a finding ranks against.  A thread
+        matches one finding at most: a run that reports one title twice found
+        two places, and one comment can't stand for both.  Pass every finding
+        of the run, not a part of them: with one left out, its thread would
+        match another.
         """
         pairs = sorted(
             (rank, f_idx, t_idx)
@@ -5141,16 +5143,24 @@ class PRReviewer:
         """Return the IDs of threads this run's findings say are still broken.
 
         Such a thread may describe a defect the reviewer just found again, so
-        it must not be resolved as fixed.  It is the thread a finding matches
-        (:meth:`_match_findings_to_threads`, one thread per finding) or, for a
-        finding with no match, every one with a similar title
-        (:meth:`_may_be_same_finding`), plus any the dedupe session matched a
-        finding to.
+        it must not be resolved as fixed.  It is every thread a finding ranks
+        against (:meth:`_match_rank`: its title, up to
+        :data:`_SAME_PLACE_LINES` away), not only the one the pairing gives it
+        (:meth:`_match_findings_to_threads`, one thread per finding, over
+        every thread): a closer one, anyone's comment with the title or a
+        resolved thread, takes the finding's pair and must not leave the
+        reviewer's open thread there to be resolved.  For a finding the
+        pairing leaves without a thread, every one with a similar title
+        (:meth:`_may_be_same_finding`).  Plus any the dedupe session matched
+        a finding to.
         """
         duplicates = duplicates or []
         raised = [*findings, *(dup.finding for dup in duplicates)]
         matches = self._match_findings_to_threads(raised, threads)
-        ids = {t.thread_id for t in matches.values()}
+        ids = {
+            t.thread_id for t in threads
+            if any(self._match_rank(f, t) is not None for f in raised)
+        }
         unmatched = [f for f in raised if id(f) not in matches]
         ids.update(
             t.thread_id for t in threads
@@ -7686,12 +7696,16 @@ class PRReviewer:
     ) -> bool:
         """Whether the reviewer resolved *thread* as fixed: its last reply is the
         reviewer's own "resolved automatically" reply, and GitHub names the
-        reviewer as who resolved it, or nobody."""
+        reviewer as who resolved it, or nobody, or this run resolved it
+        (:meth:`_resolve_fixed_threads` records that as
+        :data:`_REVIEWER_LOGIN`, as :meth:`_resolver_answers` reads it)."""
         if not replies:
             return False
         body, by = replies[-1]
         if not body.startswith(_AUTO_RESOLVED_MARKER) or not ctx.is_reviewer_item(by):
             return False
+        if thread.resolved_by == _REVIEWER_LOGIN:
+            return True
         if thread.resolver is None:
             return not thread.resolved_by
         return same_actor(thread.resolver, ctx.reviewer)

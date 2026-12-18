@@ -982,9 +982,12 @@ When the reviewer's identity can't be read, no thread is a candidate.
 
 Threads that a finding from this run may match are never sent, because the
 reviewer may just have found that defect again. That covers a dedupe match and
-the thread the finding [matches by title and line](#de-duplication-rules). For a
-finding with no such match, it covers every thread on the file with a similar
-title, wherever its line is. The session
+every thread the finding [matches by title and line](#de-duplication-rules), up
+to 20 lines away, not only the one it is paired with: a closer thread with its
+title, someone else's comment or a resolved thread, does not leave the
+reviewer's open thread there to be resolved. For a finding with no thread of
+its own, it covers every thread on the file with a similar title, wherever its
+line is. The session
 also runs when the review produced no findings, which is the usual case once
 every finding has been fixed. It is skipped only when no open thread is a
 candidate.
@@ -1500,9 +1503,10 @@ honest:
   does. An outdated open thread holds only a nit or suggestion unless that
   reply says so. A resolved one never holds a bug (a bug found again
   reopens it), and holds nothing once the reviewer itself resolved it as
-  fixed. A resolved thread that someone who can't answer resolved (one whose
-  permission isn't read counts as able), while an answer that counts still
-  stands on it, is judged as the open thread it was. Or,
+  fixed, on an earlier run or this one. A resolved thread that someone who
+  can't answer resolved (one whose permission isn't read counts as able),
+  while an answer that counts still stands on it, is judged as the open
+  thread it was. Or,
   for a nit or suggestion, *Additional findings* lines of the reviewer's
   own review bodies at its place that all fail the check.
 - **A dispute the reviewer accepted.** For a finding of any severity: on
