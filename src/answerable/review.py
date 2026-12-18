@@ -3163,8 +3163,10 @@ class PRReviewer:
 
         Their resolving it counts for nothing, so the thread is judged as the
         open one it was (part (a) of :mod:`answerable.holds`): reopening it
-        would undo the answer.  A resolver whose permission is unread counts
-        (the thread reopens), and so does an answer that cannot be read.
+        would undo the answer, and a dispute that stands on it escalates a
+        finding found again as on the open thread (:meth:`_escalates`).  A
+        resolver whose permission is unread counts (the thread reopens), and
+        so does an answer that cannot be read.
         """
         if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True):
             return False
@@ -3322,8 +3324,9 @@ class PRReviewer:
         thread it was, it still gates the finding (:meth:`_thread_gates`,
         part (a) of :mod:`answerable.holds`), or when the reviewer
         accepted its dispute (:meth:`_dispute_accepted`).  An overruled
-        rejection is escalated first (:meth:`_overruled_rejection`); it is
-        reopened only when that fails.
+        rejection is escalated first (:meth:`_overruled_rejection`), and so
+        is a dispute on an effectively open thread (:meth:`_escalates`); it
+        is reopened only when that fails.
 
         Anyone else's thread is never reopened: a finding that lived only as
         a reply there would be gone once that thread's author deleted its
@@ -3478,8 +3481,9 @@ class PRReviewer:
         is posted (:meth:`_should_reopen`).
 
         A finding whose thread escalates it to an issue (:meth:`_escalates`,
-        which takes in an overruled rejection on a resolved thread) is
-        skipped, unless *escalation_tried*: posting escalates such a finding
+        which takes in an overruled rejection on a resolved thread, and a
+        dispute on one that is effectively open) is skipped, unless
+        *escalation_tried*: posting escalates such a finding
         first (:meth:`_handle_disagreements`), and a dry run, which
         escalates nothing, counts it as escalated.  With *escalation_tried*
         (posting, after that step) one still here is a finding whose issue
@@ -4747,9 +4751,10 @@ class PRReviewer:
         (:attr:`PersistingFinding.held`) when nothing but the reopening holds
         it back, so it is posted if the thread is not reopened after all.
 
-        A finding that repeats one of the reviewer's own open finding threads
-        whose last reply disputes it (:meth:`_escalates`: on an outdated
-        thread, only a ``bug``) goes to ``result.disputed_matches`` instead,
+        A finding that repeats one of the reviewer's own open (or
+        effectively open, :meth:`_effectively_open`) finding threads whose
+        last reply disputes it (:meth:`_escalates`: on an outdated thread,
+        only a ``bug``) goes to ``result.disputed_matches`` instead,
         before any of the rules here: posting escalates it to an issue, as
         it escalates a finding the title matcher ties to such a thread.
 
@@ -6363,7 +6368,9 @@ class PRReviewer:
         raised again.
 
         *thread* is one of the reviewer's own (:meth:`_is_own_thread`) and
-        open, its newest reply that counts disputes the finding
+        open, or resolved by someone who can't answer while an answer still
+        stands on it (:meth:`_effectively_open`: it is judged as the open
+        thread it was), its newest reply that counts disputes the finding
         (:meth:`_thread_disputes_finding`), and no link that holds the
         finding tracks it (:meth:`_link_holds`).  On an outdated thread only
         a ``bug`` (by :func:`~answerable.policy.gate_severity`) is escalated:
@@ -6384,10 +6391,10 @@ class PRReviewer:
             return True
         return (
             self._is_own_thread(thread, ctx)
-            and not thread.is_resolved
             and not (thread.is_outdated and gate_severity(finding) != "bug")
             and not self._link_holds(finding, thread, ctx)
             and self._thread_disputes_finding(thread, ctx)
+            and (not thread.is_resolved or self._effectively_open(thread, ctx))
         )
 
     def _create_issue_for_disputed_finding(
@@ -6453,7 +6460,8 @@ class PRReviewer:
 
         For each finding paired with one of the reviewer's own threads
         (:meth:`_match_findings_to_threads`) that escalates it
-        (:meth:`_escalates`: open, its newest reply that counts is a "Could
+        (:meth:`_escalates`: open, or effectively open
+        (:meth:`_effectively_open`), its newest reply that counts is a "Could
         not prove" verdict, and no link that holds the finding tracks it; or
         resolved after a rejection that someone who can answer overruled),
         file an ``ai-review`` issue, or reuse an open issue that tracks the
@@ -7211,11 +7219,11 @@ class PRReviewer:
         last reply disputes the finding (:meth:`_escalates`), the finding is
         returned in *escalate* with that thread, for
         :meth:`_escalate_matched`.  Otherwise the dispute no longer answers
-        the thread (it is gone, resolved, linked to an issue, or answered
-        since), so the entry is returned as a :class:`PersistingFinding`,
-        for :meth:`_recheck_persisting` to reopen the thread, skip the
-        finding or post it, as the dedupe would have decided had it seen the
-        thread as it is now.  An entry that names no thread is returned in
+        the thread (it is gone, resolved by someone who can answer, linked
+        to an issue, or answered since), so the entry is returned as a
+        :class:`PersistingFinding`, for :meth:`_recheck_persisting` to
+        reopen the thread, skip the finding or post it, as the dedupe would
+        have decided had it seen the thread as it is now.  An entry that names no thread is returned in
         *repost*, to be posted as new.
         """
         if not disputed:

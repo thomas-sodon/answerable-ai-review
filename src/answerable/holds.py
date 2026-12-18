@@ -81,7 +81,10 @@ back only when one of these records carries it and keeps the gate honest:
     own resolved thread whose dispute the reviewer did not accept, but that
     someone who can answer resolved since (an overruled rejection), is
     escalated, so this rule holds it; if the escalation fails, the thread
-    is reopened.
+    is reopened.  A finding found again on the reviewer's own resolved
+    thread that is effectively open (see (a)), whose standing answer
+    disputes it, is escalated too, as on the open thread it was; if that
+    fails, it is sorted as it would be there.
 
 (d) What the docs promise besides: a nit or suggestion found again on the
     reviewer's own open, outdated thread, or on its own resolved thread

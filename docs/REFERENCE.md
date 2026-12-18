@@ -856,11 +856,13 @@ different severity, folded into a broader comment, or already resolved.
   it) is escalated to an issue at posting time, as when the title matcher
   ties it to the thread (see [De-duplication rules](#de-duplication-rules)):
   on an outdated thread only a bug, and a nit or suggestion there is dropped
-  as a duplicate. This rule comes first: such a finding is escalated even
-  where the next rule would apply. At posting time the thread is re-checked.
-  If it no longer ends with that dispute (it was answered, resolved or
-  linked to an issue since, or is gone), the rules above apply instead: the
-  thread gets the *defect persists* reply where it needs one; otherwise the
+  as a duplicate. A thread that someone who can't answer resolved after the
+  dispute counts as open here. This rule comes first: such a finding is
+  escalated even where the next rule would apply. At posting time the
+  thread is re-checked. If it no longer ends with that dispute (it was
+  answered, resolved by someone who can answer or linked to an issue since,
+  or is gone), the rules above apply instead: the thread gets the *defect
+  persists* reply where it needs one; otherwise the
   finding is skipped while the thread still holds it back, and posted when
   it doesn't. A bug the dedupe session found persisting on such a thread
   that someone disputed by posting time is escalated the same way. When the
@@ -1540,7 +1542,10 @@ honest:
   reviewer's own *Tracked in #N* reply links. A bug found again on the
   reviewer's own resolved thread whose *Dispute not accepted* someone who
   can answer overruled by resolving it is escalated, so this rule holds it;
-  if the escalation fails, the thread is reopened.
+  if the escalation fails, the thread is reopened. So is a finding found
+  again on the reviewer's own resolved thread that is judged as open (above)
+  while the answer that still stands on it disputes the finding; if that
+  escalation fails, the finding is sorted as on the open thread it was.
 - **What the rules above promise besides.** A nit or suggestion found again
   at the place of the reviewer's own outdated open thread, or of its own
   resolved thread a person resolved, is not posted again when the thread's
@@ -2733,7 +2738,9 @@ Before posting, the reviewer filters findings against the PR's current state:
     judged as the open thread it was.
 
   A bug found again where someone who can answer resolved the thread after
-  *Dispute not accepted* is escalated to an issue instead (below);
+  *Dispute not accepted*, or where the answer that still stands after
+  someone who can't answer resolved it disputes the finding, is escalated to
+  an issue instead (below);
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
   the reviewer's last reply there already says so, a link holds it as above,
@@ -2768,14 +2775,17 @@ Before posting, the reviewer filters findings against the PR's current state:
   The thread must have no link that holds the finding, and the
   [fix check](#disputed-threads) must have left the dispute standing this
   run. On an outdated thread only a bug is escalated; a nit or suggestion
-  found again there is skipped. A bug found again on the reviewer's own
-  resolved thread whose *Dispute not accepted* someone who can answer
-  overruled by resolving it is escalated too. The thread gets a *Tracked in
-  #N* reply. When the issue can't be filed, the finding is sorted by the
-  rules above as if the thread weren't disputed: on an outdated thread a bug
-  gets the *defect persists* reply, and an overruled rejection reopens its
-  thread. `--dry-run` escalates nothing, and counts such a finding as
-  escalated. Other replies don't open an issue. After `disputed: <reason>`
+  found again there is skipped. A thread someone who can't answer resolved
+  after the dispute counts as open here, as that resolve changes nothing. A
+  bug found again on the reviewer's own resolved thread whose *Dispute not
+  accepted* someone who can answer overruled by resolving it is escalated
+  too. The thread gets a *Tracked in #N* reply, and is left resolved if it
+  was. When the issue can't be filed, the finding is sorted by the rules
+  above as if the thread weren't disputed: on an outdated thread a bug gets
+  the *defect persists* reply (and the thread is unresolved if it was
+  resolved), and an overruled rejection reopens its thread. `--dry-run`
+  escalates nothing, and counts such a finding as escalated. Other replies
+  don't open an issue. After `disputed: <reason>`
   the finding is skipped as already commented, and the dispute still
   answers it unless the fix check rejects it;
 - the dedupe session reopens, or escalates on, only a thread in the

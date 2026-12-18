@@ -623,6 +623,99 @@ def test_an_outsiders_resolve_does_not_undo_an_answer(
     assert _unanswered(host) is reopens
 
 
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+@pytest.mark.parametrize("resolved_by", ["stranger", "triager", "app[bot]", None])
+def test_an_outsiders_resolve_does_not_undo_a_writers_dispute(outdated: bool, resolved_by: str | None) -> None:
+    # The writer's "Could not prove" still stands, so the thread is judged as
+    # the open thread it was (D8 case 1), and a bug found again there is
+    # escalated as on that open thread (D-4): one issue and the reviewer's
+    # "Tracked in #N" reply, no reopen, and both checks pass.  Reopening it
+    # would undo the answer; holding it silently would file no issue.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by=resolved_by)
+    node["isOutdated"] = outdated
+    host = _live_host(node)
+    result = _review(host)
+    assert (result.disputed, result.reopened, result.skipped, result.posted) == ([BUG], [], [], [])
+    host.create_issue.assert_called_once()
+    host.unresolve_review_thread.assert_not_called()
+    (body,) = [c.args[2] for c in host.reply_to_review_comment.call_args_list]
+    assert body.startswith("Tracked in #9")
+    assert node["isResolved"]
+    assert not _unanswered(host)
+    # The next run: the reviewer's own "Tracked in #9" reply holds it (c).
+    again = _review(host)
+    assert (again.skipped, again.reopened, again.posted, again.audited) == ([BUG], [], [], [])
+    host.create_issue.assert_called_once()
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+def test_an_outsiders_resolve_of_a_writers_dispute_escalates_as_the_open_thread(outdated: bool) -> None:
+    # The same history on the thread left open, for comparison.
+    node = _node(("dev", DISPUTE))
+    node["isOutdated"] = outdated
+    open_host = _live_host(node)
+    resolved = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    resolved["isOutdated"] = outdated
+    resolved_host = _live_host(resolved)
+    assert _review(open_host).disputed == _review(resolved_host).disputed == [BUG]
+    open_host.unresolve_review_thread.assert_not_called()
+    resolved_host.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize("outdated", [False, True], ids=["current", "outdated"])
+def test_a_writers_dispute_resolved_by_an_outsider_whose_issue_cannot_be_filed(outdated: bool) -> None:
+    # As on the open thread (D-4): the current one still holds the bug by
+    # rule (a); the outdated one holds no bug, so the bug reopens it.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    node["isOutdated"] = outdated
+    host = _live_host(node)
+    host.create_issue.return_value = None
+    result = _review(host)
+    host.create_issue.assert_called_once()
+    assert result.disputed == []
+    assert (result.reopened, result.skipped) == (([BUG], []) if outdated else ([], [BUG]))
+    assert result.audited == []
+    assert host.unresolve_review_thread.called is outdated
+
+
+@pytest.mark.parametrize("resolved_by", ["stranger", "dev"])
+def test_a_dry_run_counts_a_writers_dispute_an_outsider_resolved_as_escalated(resolved_by: str) -> None:
+    # A dry run escalates nothing: the thread a real run escalates on holds
+    # the bug (part (d)), on a resolved thread only while it is effectively
+    # open.  A writer's resolve is a new decision: the bug reopens it.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by=resolved_by)
+    node["isOutdated"] = True
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host)
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))  # with its authors
+    ctx = reviewer._trust_context(1)
+    assert reviewer._escalates(BUG, thread, ctx) is (resolved_by == "stranger")
+    hold = reviewer._thread_hold(BUG, thread, ctx, frozenset(), escalating=True)
+    assert hold == (None if resolved_by == "stranger" else "not-gating")
+
+
+@pytest.mark.asyncio
+async def test_a_bug_the_dedupe_ties_to_a_writers_dispute_an_outsider_resolved_is_escalated() -> None:
+    # Reworded, so the title matcher leaves it to the dedupe session, which
+    # ties it to the resolved thread: posting escalates it there too.
+    node = _node(("dev", DISPUTE), resolved=True, resolved_by="stranger")
+    node["isOutdated"] = True
+    host = _live_host(node)
+    host.get_pr_comment_bodies.return_value = []
+    finding = replace(BUG, title="Tenant left out of the cache key")
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False)
+    result = ReviewResult(findings=[finding])
+    answer = QueryResult(response='{"duplicates": [{"id": 0, "existing": "T0"}]}', usage=QueryUsage())
+    with patch("answerable.review.query", new_callable=AsyncMock, return_value=answer):
+        await reviewer._dedupe(1, result)
+    assert (result.findings, result.duplicates, result.persisting) == ([], [], [])
+    (match,) = result.disputed_matches
+    posted = reviewer.post_review(1, [], "s", disputed_matches=result.disputed_matches)
+    assert match.finding in posted.disputed
+    host.create_issue.assert_called_once()
+    host.unresolve_review_thread.assert_not_called()
+
+
 def test_an_outsider_cannot_forge_the_reviewers_note_for_the_fix_check() -> None:
     reviewer = PRReviewer("o/r", code_host=_host())
     (thread,) = reviewer._parse_review_threads([_node(("github-actions[bot]", AUTO), ("stranger", PERSISTS))])
