@@ -46,6 +46,7 @@ from answerable.review import (
     _parse_overflow_ack_unmarked,
     _parse_overflow_findings,
 )
+from answerable.scope import Coverage
 from answerable.sdk import QueryResult, QueryUsage
 from answerable.settings import Settings
 from answerable.shard import Unreviewed
@@ -876,6 +877,50 @@ def test_post_review_names_files_not_fully_reviewed() -> None:
     host.post_pr_review.reset_mock()
     _reviewer(host).post_review(1, [], "s", unreviewed=unreviewed)
     host.post_pr_review.assert_not_called()
+
+
+_MAIN_NOTE = (
+    "Not fully reviewed: the pull request is over the size limits. Left out: `big.py`. "
+    "Cut short: `huge.py`. Raise max-diff-chars, max-files or max-shards to cover them."
+)
+
+
+@pytest.mark.parametrize(("coverage", "branch_line"), [
+    pytest.param(None, None, id="unreviewed-only"),
+    pytest.param(
+        Coverage(files=3, omitted=[("big.py", "size")], truncated=["huge.py"]), None,
+        id="coverage-of-the-same-files",
+    ),
+    pytest.param(
+        Coverage(
+            files=4, excluded=[("poetry.lock", "lockfile")], omitted=[("big.py", "size")],
+            truncated=["huge.py"],
+        ),
+        "**Not reviewed:** 1 file (lockfiles: 1): poetry.lock.",
+        id="coverage-with-an-exclusion",
+    ),
+])
+def test_the_body_has_mains_note_and_the_branch_line_only_for_other_reasons(
+    coverage: Coverage | None, branch_line: str | None,
+) -> None:
+    # 0.3.0's note names the files the size limits left out or cut short
+    # (D10); the branch's coverage line follows it only for the files left
+    # out for another reason, so no file is named twice.
+    host = MagicMock()
+    host.list_issues.return_value = []
+    host.get_pr_review_threads.return_value = []
+    finding = ReviewFinding(file="a.py", line=2, severity="bug", title="Leak", description="d", fix_plan="")
+    unreviewed = Unreviewed(omitted=("big.py",), cut=("huge.py",))
+    _reviewer(host).post_review(1, [finding], "s", unreviewed=unreviewed, coverage=coverage)
+
+    body = host.post_pr_review.call_args[0][1]["body"]
+    assert body.count(_MAIN_NOTE) == 1
+    assert "Reviewed in part" not in body
+    if branch_line is None:
+        assert "**Not reviewed:**" not in body
+    else:
+        assert f"{_MAIN_NOTE}\n\n{branch_line}" in body
+        assert body.count("big.py") == body.count("huge.py") == 1
 
 
 def _sized(path: str, size: int) -> str:

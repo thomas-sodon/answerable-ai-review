@@ -80,6 +80,7 @@ from answerable.review import (
     ReviewResult,
     ReviewThread,
     UnrepliedComments,
+    WithheldFinding,
     _overflow_fingerprint,
     _parse_overflow_findings,
 )
@@ -1302,6 +1303,39 @@ class TestAnotherAccountsMarkers:
         assert _counts(_audit(host, trusted_bots="other[bot]")) == (1, 0, 0, 0)
         assert _counts(_audit(host, trusted_bots="my-reviewer[bot]")) == (0, 0, 0, 0)
         host.get_permission.assert_not_called()
+
+
+class TestReviewerUnknown:
+    """When the reviewer identity cannot be read (D11), no record is the
+    reviewer's: nothing is held, its resolve answers nothing, and the
+    replies check still fails closed on a permission it needs."""
+
+    @staticmethod
+    def _unknown(host: MagicMock) -> MagicMock:
+        host.get_viewer.side_effect = GitHubError("no viewer")
+        return host
+
+    def test_nothing_is_held(self) -> None:
+        for resolved in (False, True):
+            thread = _thread(_root(), _reply(by=MAINTAINER), resolved=resolved)
+            known = _reviewer(_host([thread]))
+            assert known._audit_holds(1, [WithheldFinding(_finding(severity="nit"), "existing-thread")]) == []
+            unknown = _reviewer(self._unknown(_host([thread])))
+            for severity in ("bug", "nit"):
+                audited = unknown._audit_holds(1, [WithheldFinding(_finding(severity=severity), "existing-thread")])
+                assert [entry.finding.severity for entry in audited] == [severity]
+
+    def test_the_reviewers_resolve_answers_nothing(self) -> None:
+        thread = _thread(_root(), _reply(_AR, by=REVIEWER), resolved=True, resolved_by=REVIEWER)
+        assert _counts(_audit(_host([thread]))) == (0, 0, 0, 0)
+        assert _counts(_audit(self._unknown(_host([thread])))) == (1, 0, 0, 0)
+        assert _counts(_audit(self._unknown(_host([thread])), resolvers="has-reply")) == (1, 0, 0, 0)
+
+    def test_an_unreadable_permission_still_fails_the_replies_check(self) -> None:
+        host = self._unknown(_host([_thread(_root(), _reply(by=MAINTAINER))]))
+        host.get_permission.side_effect = GitHubError("HTTP 403")
+        with pytest.raises(GitHubError):
+            _audit(host)
 
 
 # -- The same-head-commit guard -----------------------------------------------------------------------

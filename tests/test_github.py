@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from typing import Any
@@ -270,6 +271,32 @@ class TestGetPrReviewThreads:
             "resolvedBy{__typename login}",
         ):
             assert fragment in query_arg
+
+    def test_both_queries_ask_for_the_union_of_main_and_the_branch_fields(self) -> None:
+        """0.3.0's fields and the branch's edit fields, on the first page of a
+        thread's comments and on every later one (D12)."""
+        client = GitHubClient(repo="owner/repo")
+        more = {"id": "T1", "isResolved": False, "comments": _page([], "c1")}
+        first = MagicMock(stdout=json.dumps({
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page([more])}}},
+        }))
+        rest = MagicMock(stdout=json.dumps({"data": {"node": {"comments": _page([])}}}))
+
+        with patch.object(client, "_run", side_effect=[first, rest]) as mock_run:
+            client.get_pr_review_threads(1)
+
+        queries = [
+            next(arg for arg in call.args[0] if arg.startswith("query=")) for call in mock_run.call_args_list
+        ]
+        assert len(queries) == 2
+        thread_fields = re.search(r"nodes\{(id isResolved isOutdated resolvedBy\{__typename login\}) ", queries[0])
+        assert thread_fields is not None
+        comment_fields = (
+            "databaseId path body line originalLine createdAt "
+            "author{__typename login} lastEditedAt editor{__typename login}"
+        )
+        for query in queries:
+            assert f"nodes{{{comment_fields}}}" in query
 
     def test_success_returns_nodes(self) -> None:
         """get_pr_review_threads returns thread nodes on success."""

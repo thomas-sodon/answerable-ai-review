@@ -47,6 +47,7 @@ from answerable.review import (
     _read_reply,
 )
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # The words
@@ -906,6 +907,25 @@ def test_the_resolver_of_an_answered_thread_is_assumed_to_count_when_unread(
             host.get_permission.side_effect = permission
         result = PRReviewer("o/r", code_host=host).post_review(1, [BUG], "s")
     assert (result.reopened, result.skipped) == (([BUG], []) if reopens else ([], [BUG]))
+
+
+@pytest.mark.parametrize(("replies", "root", "reopens"), [
+    pytest.param((("dev", FIX),), FINDING, False, id="a-counting-answer-stands-and-the-root-blocks"),
+    pytest.param((("stranger", FIX),), FINDING, True, id="the-answer-does-not-count"),
+    pytest.param((), FINDING, True, id="no-answer"),
+    pytest.param((("dev", FIX), ("dev", "Reopened: still broken")), FINDING, True, id="taken-back"),
+])
+def test_a_resolve_github_names_no_resolver_for_leaves_the_thread_as_it_was(
+    replies: tuple[tuple[str, str], ...], root: str, reopens: bool,
+) -> None:
+    # "resolvedBy": None: nobody known resolved it, which counts for nothing
+    # (D8), so the thread is judged as the open one it was. Rule (a) holds
+    # the bug there only while a counting answer stands and the root blocks.
+    node = _node(*replies, root=root, resolved=True)
+    assert node["resolvedBy"] is None
+    reviewer = PRReviewer("o/r", code_host=_live_host(node), settings=Settings().replace(fail_on="bug"))
+    result = reviewer.post_review(1, [BUG], "s")
+    assert (result.reopened, result.skipped, result.posted) == (([BUG], [], []) if reopens else ([], [BUG], []))
 
 
 def _edited(node: dict[str, Any], index: int, editor: str) -> dict[str, Any]:
