@@ -558,6 +558,70 @@ class TestUpgradeAndFeatureMapDocs:
         assert "Deferred: Mergify draft-PR queues" in cell, cell
         assert "`mergify/merge-queue/`" in _section(DOCS["docs/REFERENCE.md"], "## Merge queue")
 
+    @staticmethod
+    def _mergify_skip_runs_review(condition: str, event: dict[str, Any]) -> bool:
+        """Whether the job-level ``if:`` *condition* of the Mergify recipe runs
+        the job for the ``pull_request`` *event*.
+
+        Only ``${{ !(A && B && ...) }}``, each term ``path == 'literal'``,
+        ``path == path`` or ``startsWith(path, 'literal')``, is understood:
+        anything else fails the test, so a recipe that uses more is not
+        misread.
+        """
+        context = {"github": {
+            "event": event, "repository": "acme/app", "head_ref": event["pull_request"]["head"]["ref"],
+        }}
+
+        def value(operand: str) -> Any:
+            operand = operand.strip()
+            if re.fullmatch(r"'[^']*'", operand):
+                return operand[1:-1]
+            assert re.fullmatch(r"[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*", operand), operand
+            found: Any = context
+            for part in operand.split("."):
+                found = found.get(part) if isinstance(found, dict) else None
+            return found
+
+        def term(text: str) -> bool:
+            text = text.strip()
+            starts = re.fullmatch(r"startsWith\(([^,]+),\s*('[^']*')\)", text)
+            if starts:
+                left = value(starts.group(1))
+                return isinstance(left, str) and left.startswith(value(starts.group(2)))
+            left, sep, right = text.partition("==")
+            assert sep, f"term not supported by this test: {text!r}"
+            return bool(value(left) == value(right))
+
+        match = re.fullmatch(r"\$\{\{\s*!\((.*)\)\s*\}\}", condition.strip())
+        assert match, f"condition not supported by this test: {condition!r}"
+        return not all(term(t) for t in match.group(1).split("&&"))
+
+    def test_the_mergify_skip_is_not_keyed_on_the_branch_name_alone(self) -> None:
+        # The pull request's author picks its head branch's name, and a
+        # skipped job passes its required check: a skip on the name alone
+        # would let any pull request opened from such a branch merge with no
+        # review. Only Mergify opens a pull request as mergify[bot].
+        section = _section(DOCS["docs/REFERENCE.md"], "## Merge queue")
+        (block,) = [b for b in _yaml_blocks(section) if "mergify" in b]
+        (condition,) = re.findall(r"^ +if: (.*)$", block, re.MULTILINE)
+
+        def pr(login: str, repo: str, ref: str) -> dict[str, Any]:
+            return {"pull_request": {"user": {"login": login}, "head": {"ref": ref, "repo": {"full_name": repo}}}}
+
+        runs = self._mergify_skip_runs_review
+        assert not runs(condition, pr("mergify[bot]", "acme/app", "mergify/merge-queue/0123abcd"))
+        assert runs(condition, pr("someone", "acme/app", "mergify/merge-queue/fix-typo"))
+        assert runs(condition, pr("someone", "someone/app", "mergify/merge-queue/fix-typo"))
+        assert runs(condition, pr("mergify[bot]", "someone/app", "mergify/merge-queue/0123abcd"))
+        assert runs(condition, pr("mergify[bot]", "acme/app", "fix-typo"))
+        flat = " ".join(section.split())
+        assert "Never skip the review job on the branch name alone" in flat, flat
+        _, cell = _map_row("Merge-queue compatibility (GitHub merge_group, Mergify draft and in-place checks)")
+        assert "only for a pull request `mergify[bot]` opened" in cell, cell
+        assert "never on the branch name alone" in cell, cell
+        for name, text in {**DOCS, "docs/COMPETITOR-FEATURES.md": MAP}.items():
+            assert "skip that job when `github.head_ref` starts with" not in " ".join(text.split()).lower(), name
+
     def test_size_skips_are_deferred(self) -> None:
         from answerable.skip import SKIP_SETTINGS
 

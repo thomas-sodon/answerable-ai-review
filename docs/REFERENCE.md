@@ -578,10 +578,25 @@ too.
 
 Mergify's in-place checks re-run the pull request's own checks and need
 nothing more. Mergify's draft-PR queues are not handled: there the queue runs
-your `pull_request` workflows on a draft pull request from a
-`mergify/merge-queue/` branch, so the review job would review Mergify's draft
-pull request. Skip that job when `github.head_ref` starts with
-`mergify/merge-queue/`, or use in-place checks.
+your `pull_request` workflows on a draft pull request that `mergify[bot]`
+opens from a `mergify/merge-queue/` branch (the queue rule's
+`queue_branch_prefix`), so the review job would review Mergify's draft pull
+request. Use in-place checks, or skip the review job only for a pull request
+that Mergify opened from a branch of your repository:
+
+```yaml
+jobs:
+  review:
+    if: ${{ !(github.event.pull_request.user.login == 'mergify[bot]' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'mergify/merge-queue/')) }}
+```
+
+Never skip the review job on the branch name alone. A pull request's author
+picks its head branch's name, a fork's author too, and a skipped job passes
+its required check, so a skip on `github.head_ref` alone lets any pull request
+opened from a `mergify/merge-queue/` branch merge with no review. If the queue
+rule sets `draft_bot_account`, name that account instead of `mergify[bot]`,
+and only if no one else opens pull requests as it; with another
+`queue_branch_prefix`, use yours.
 
 ## Team instructions and context
 
