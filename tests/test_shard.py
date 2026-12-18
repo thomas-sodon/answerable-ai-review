@@ -7,6 +7,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from answerable.review import PRReviewer
+from answerable.sanitize import is_postable
 from answerable.shard import (
     ShardPlan,
     Unreviewed,
@@ -295,3 +296,18 @@ def test_unreviewed_note() -> None:
     assert "`f19.py` and 3 more." in unreviewed_note(many)
     assert "f20.py" not in unreviewed_note(many)
     assert "`f22.py`." in unreviewed_note(many, cap=None)
+
+
+@pytest.mark.parametrize("hidden", [
+    "\u200b", "\u200f", "\u061c", "\u2060", "\ufeff", "\U000e0041", "\ufe0f", "\ud800",
+])
+def test_display_name_replaces_hidden_characters(hidden: str) -> None:
+    assert display_name(f"a{hidden}b.py") == "a?b.py"
+
+
+def test_the_unreviewed_note_is_postable_whatever_the_file_names() -> None:
+    refused = [chr(cp) for cp in range(0x110000) if not is_postable(f"a{chr(cp)}b")]
+    assert refused
+    for ch in refused:
+        note = unreviewed_note(Unreviewed(omitted=(f"a{ch}b.py",), cut=(f"{ch}c.py",)))
+        assert is_postable(note), f"U+{ord(ch):04X}"
