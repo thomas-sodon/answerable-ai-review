@@ -763,6 +763,57 @@ class TestFixCheckResolves:
         # Held by the reviewer's open thread, which still needs an answer.
         assert [t.thread_id for t in reviewer.find_unreplied_comments(1).inline] == ["PRRT_T"]
 
+    @staticmethod
+    def _twins() -> list[dict[str, Any]]:
+        # Two of the reviewer's own open threads with one title, 8 lines
+        # apart: the developer fixed the one at line 18.
+        return [
+            _node("PRRT_A", OWN, line=10, comment_id=101),
+            _node("PRRT_B", OWN, line=18, comment_id=102),
+        ]
+
+    def test_finding_one_of_two_alike_open_threads_again_claims_only_that_one(self) -> None:
+        threads = [_thread(node) for node in self._twins()]
+        reviewer = _reviewer(_host(self._twins()))
+        assert reviewer._claimed_thread_ids([_bug(line=10)], threads) == {"PRRT_A"}
+        ctx = reviewer._trust_context(1)
+        assert reviewer._claimed_thread_ids([_bug(line=10)], threads, ctx=ctx) == {"PRRT_A"}
+
+    def test_the_fix_check_resolves_the_fixed_one_of_two_alike_open_threads(self) -> None:
+        host = _host(self._twins())
+        host.resolve_review_thread.return_value = True
+        host.reply_to_review_comment.return_value = True
+        reviewer = _reviewer(host)
+        finding = _bug(line=10)
+        result = ReviewResult(findings=[finding])
+        fixed = QueryResult(
+            response=json.dumps({"verdicts": [
+                {"id": 0, "verdict": "fixed", "reason": "x is guarded at line 18 now."},
+            ]}),
+            usage=QueryUsage(),
+        )
+        with patch("answerable.review.query", new_callable=AsyncMock, return_value=fixed) as query:
+            _run(reviewer._check_fixed(1, result, {}, "diff --git a/app/a.py b/app/a.py\n"))
+
+        query.assert_awaited_once()
+        assert [f.thread.thread_id for f in result.fixed] == ["PRRT_B"]
+        post = reviewer.post_review(1, result.findings, "S", diff=None, fixed=result.fixed)
+        assert [t.thread_id for t in post.resolved] == ["PRRT_B"]
+        host.resolve_review_thread.assert_called_once_with("PRRT_B")
+        # Held by its own open thread, which still needs an answer.
+        assert post.skipped == [finding] and post.posted == []
+
+    def test_resolving_keeps_only_the_thread_a_finding_is_paired_with(self) -> None:
+        nodes = self._twins()
+        host = _host(nodes)
+        host.resolve_review_thread.return_value = True
+        host.reply_to_review_comment.return_value = True
+        reviewer = _reviewer(host)
+        threads = [_thread(node) for node in nodes]
+        entries = [FixedThread(thread=_thread(node), reason="guarded") for node in nodes]
+        resolved, _ = reviewer._resolve_fixed_threads(1, entries, threads, [_bug(line=10)])
+        assert [t.thread_id for t in resolved] == ["PRRT_B"]
+
     @pytest.mark.parametrize("severity", ["nit", "suggestion"])
     def test_a_thread_this_run_resolved_as_fixed_holds_nothing(self, severity: str) -> None:
         node = _node("PRRT_T", _own_root(severity), line=14, comment_id=101)

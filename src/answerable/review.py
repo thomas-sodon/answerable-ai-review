@@ -2957,11 +2957,11 @@ class PRReviewer:
         reviewer's own).  Without it every thread is matched, which by
         itself is not the strict side: a closer thread takes a finding's pair
         from the one behind it, so :meth:`_claimed_thread_ids`, which pairs
-        that way, also claims every thread a finding ranks against.  A thread
-        matches one finding at most: a run that reports one title twice found
-        two places, and one comment can't stand for both.  Pass every finding
-        of the run, not a part of them: with one left out, its thread would
-        match another.
+        that way, pairs again among the threads the fix check may resolve.
+        A thread matches one finding at most: a run that reports one title
+        twice found two places, and one comment can't stand for both.  Pass
+        every finding of the run, not a part of them: with one left out, its
+        thread would match another.
         """
         pairs = sorted(
             (rank, f_idx, t_idx)
@@ -5152,28 +5152,29 @@ class PRReviewer:
         threads: list[ReviewThread],
         duplicates: list[DuplicateFinding] | None = None,
         persisting: list[PersistingFinding] | None = None,
+        ctx: TrustContext | None = None,
     ) -> set[str]:
         """Return the IDs of threads this run's findings say are still broken.
 
         Such a thread may describe a defect the reviewer just found again, so
-        it must not be resolved as fixed.  It is every thread a finding ranks
-        against (:meth:`_match_rank`: its title, up to
-        :data:`_SAME_PLACE_LINES` away), not only the one the pairing gives it
-        (:meth:`_match_findings_to_threads`, one thread per finding, over
-        every thread): a closer one, anyone's comment with the title or a
-        resolved thread, takes the finding's pair and must not leave the
-        reviewer's open thread there to be resolved.  For a finding the
-        pairing leaves without a thread, every one with a similar title
-        (:meth:`_may_be_same_finding`).  Plus any the dedupe session matched
-        a finding to.
+        it must not be resolved as fixed.  It is the thread a finding is
+        paired with (:meth:`_match_findings_to_threads`, one thread per
+        finding) twice over: among every thread, and among the threads the
+        fix check may resolve (:meth:`_is_fix_candidate`).  So a closer
+        thread with the title, anyone's comment or a resolved one, takes the
+        first pair but not the second, and does not leave the reviewer's open
+        thread there to be resolved; while an alike open thread the finding
+        is not paired with, however close, still goes to the fix check.  For
+        a finding the first pairing leaves without a thread, every one with a
+        similar title (:meth:`_may_be_same_finding`).  Plus any the dedupe
+        session matched a finding to.
         """
         duplicates = duplicates or []
         raised = [*findings, *(dup.finding for dup in duplicates)]
         matches = self._match_findings_to_threads(raised, threads)
-        ids = {
-            t.thread_id for t in threads
-            if any(self._match_rank(f, t) is not None for f in raised)
-        }
+        ids = {t.thread_id for t in matches.values()}
+        fixable = [t for t in threads if self._is_fix_candidate(t, ctx)]
+        ids.update(t.thread_id for t in self._match_findings_to_threads(raised, fixable).values())
         unmatched = [f for f in raised if id(f) not in matches]
         ids.update(
             t.thread_id for t in threads
@@ -5316,13 +5317,13 @@ class PRReviewer:
             )
             return
         try:
+            ctx = self._trust_context(pr_number)
             # A finding the noise settings hold back is still a defect found again.
             claimed = self._claimed_thread_ids(
                 [*result.findings, *(s.finding for s in result.suppressed)],
                 threads, [*result.duplicates, *result.reposted, *result.disputed_matches],
-                result.persisting,
+                result.persisting, ctx,
             )
-            ctx = self._trust_context(pr_number)
             disputes = {
                 t.thread_id: d for t in threads if (d := self._dispute_to_judge(t, ctx)) is not None
             }
@@ -5466,8 +5467,8 @@ class PRReviewer:
         if not fixed:
             return [], []
         by_id = {t.thread_id: t for t in threads}
-        claimed = self._claimed_thread_ids(findings, threads)
         ctx = self._trust_context(pr_number)
+        claimed = self._claimed_thread_ids(findings, threads, ctx=ctx)
         resolved: list[ReviewThread] = []
         unresolvable: list[ReviewThread] = []
         resolved_ids: set[str] = set()

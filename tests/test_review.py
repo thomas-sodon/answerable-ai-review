@@ -2328,6 +2328,19 @@ def test_claimed_threads_are_only_the_matched_one() -> None:
     assert claimed([unused, again], threads) == {"import-1", "import-90"}
 
 
+def test_claimed_threads_are_only_the_matched_one_however_close_the_others() -> None:
+    """Within 20 lines, or with the finding's line unknown, an alike thread
+    the finding is not paired with is still left to the fix check."""
+    claimed = _reviewer()._claimed_thread_ids
+    near = _make_finding(title="Unused import")
+    near.line = 2
+    assert claimed([near], [_titled("a", "Unused import", 1), _titled("b", "Unused import", 15)]) == {"a"}
+    lineless = _make_finding(title="Unused import")
+    lineless.line = 0
+    threads = [_titled("import-1", "Unused import", 1), _titled("import-300", "Unused import", 300)]
+    assert claimed([lineless], threads) == {"import-1"}
+
+
 def test_claimed_threads_are_matched_loosely_without_a_match() -> None:
     """Matching more strictly for posting must not resolve more threads: with
     no match, every thread with a similar title stays open, wherever it is."""

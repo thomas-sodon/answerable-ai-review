@@ -984,12 +984,14 @@ When the reviewer's identity can't be read, no thread is a candidate.
 
 Threads that a finding from this run may match are never sent, because the
 reviewer may just have found that defect again. That covers a dedupe match and
-every thread the finding [matches by title and line](#de-duplication-rules), up
-to 20 lines away, not only the one it is paired with: a closer thread with its
-title, someone else's comment or a resolved thread, does not leave the
-reviewer's open thread there to be resolved. For a finding with no thread of
-its own, it covers every thread on the file with a similar title, wherever its
-line is. The session
+the thread the finding [matches by title and line](#de-duplication-rules), up to
+20 lines away: the one it is paired with among all threads, and the one it is
+paired with among the candidates. So a closer thread with its title, someone
+else's comment or a resolved thread, does not leave the reviewer's open thread
+there to be resolved, while another open thread with the same title that the
+finding is not paired with, however close, is still sent. For a finding with no
+thread of its own, it covers every thread on the file with a similar title,
+wherever its line is. The session
 also runs when the review produced no findings, which is the usual case once
 every finding has been fixed. It is skipped only when no open thread is a
 candidate.
