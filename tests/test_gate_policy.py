@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from hosts import (
     REVIEWER,
     actor_node,
     comment_node,
+    issue_record,
     pr_meta,
     trusted,
     written,
@@ -82,7 +84,8 @@ from answerable.review import (
     _parse_overflow_findings,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage, RunStats
-from answerable.settings import Settings, validate_login, values_from_env, values_from_file
+from answerable.settings import ENV_NAMES, Settings, validate_login, values_from_env, values_from_file
+from answerable.tracking import MAX_PERMISSION_LOOKUPS as MAX_HOLD_LOOKUPS
 
 TITLE = "Division by zero in parser"
 ICON = {"bug": "\U0001f41b", "suggestion": "\U0001f4a1", "nit": "\u270f\ufe0f"}
@@ -156,6 +159,13 @@ class TestSettings:
         assert values_from_env(env) == {
             "fail_on": "suggestion", "observe": True, "on_error": "warn", "trusted_bots": "helper[bot]",
         }
+
+    def test_trusted_bots_has_an_environment_name_the_tests_clear(self) -> None:
+        # conftest clears every ENV_NAMES entry, so a runner's own
+        # ANSWERABLE_TRUSTED_BOTS never leaks into a test's settings.
+        assert "ANSWERABLE_TRUSTED_BOTS" in ENV_NAMES
+        assert "ANSWERABLE_TRUSTED_BOTS" not in os.environ
+        assert Settings().get_str("trusted_bots") == ""
 
     @pytest.mark.parametrize(("value", "ok"), [
         ("", True), ("helper[bot]", True), ("octocat", True), ("app/helper", True),
@@ -856,6 +866,56 @@ class TestCanAnswerOnThreads:
         assert _counts(_audit(host, trusted_bots="helper[bot]")) == (1, 0, 0, 0)
 
 
+# Each of the reviewer's four notes (_COPY_RESET_MARKERS, D13), as a copy would start.
+_NOTE_COPIES = [
+    pytest.param(_DP, id="defect-persists"),
+    pytest.param(_AR, id="auto-resolved"),
+    pytest.param(_DISPUTE_ACCEPTED_MARKER + " x is never 0 here.", id="dispute-accepted"),
+    pytest.param(_DISPUTE_REJECTED_MARKER + " x can be 0 here.", id="dispute-rejected"),
+]
+# Who may post a copy of a note: anyone but the reviewer, unedited.
+_COPIERS = [
+    pytest.param(OUTSIDER, None, id="a-stranger"),
+    pytest.param(PR_AUTHOR, None, id="the-pr-author"),
+    pytest.param(HELPER_BOT, None, id="an-untrusted-bot"),
+    pytest.param(REVIEWER, OUTSIDER, id="the-reviewer-edited-by-someone-else"),
+]
+
+
+class TestCopyReset:
+    """A reply that starts like one of the reviewer's four notes and is not
+    the reviewer's own, unedited, makes the thread need an answer again,
+    whoever posted it, and never answers it itself (0.3.0, D1, D13)."""
+
+    @pytest.mark.parametrize("note", _NOTE_COPIES)
+    @pytest.mark.parametrize(("by", "edited_by"), _COPIERS)
+    def test_a_copy_after_an_answer_needs_an_answer_again(
+        self, note: str, by: Actor, edited_by: Actor | None,
+    ) -> None:
+        answered = _host([_thread(_root(), _reply())])
+        assert _counts(_audit(answered)) == (0, 0, 0, 0)
+        copied = _host([_thread(_root(), _reply(), _reply(note, by=by, edited_by=edited_by))])
+        assert _counts(_audit(copied)) == (1, 0, 0, 0)
+        assert _counts(_audit(copied, trusted_bots="helper[bot]")) == (1, 0, 0, 0)
+        again = _host([_thread(_root(), _reply(), _reply(note, by=by, edited_by=edited_by), _reply())])
+        assert _counts(_audit(again)) == (0, 0, 0, 0)
+
+    @pytest.mark.parametrize("note", _NOTE_COPIES)
+    @pytest.mark.parametrize(("by", "edited_by"), _COPIERS)
+    def test_a_copy_brings_a_thread_that_is_no_finding_into_the_audit(
+        self, note: str, by: Actor, edited_by: Actor | None,
+    ) -> None:
+        question = comment_node("A question about the design", by=MAINTAINER, databaseId=100)
+        assert _counts(_audit(_host([_thread(question)]))) == (0, 0, 0, 0)
+        copied = _host([_thread(question, _reply(note, by=by, edited_by=edited_by))])
+        assert len(_audit(copied).inline) == 1
+
+    @pytest.mark.parametrize("note", _NOTE_COPIES)
+    def test_a_writers_copy_that_goes_on_to_state_a_fix_answers_nothing(self, note: str) -> None:
+        reply = _reply(f"{note}\n\nFixed in 1a2b3c4", by=MAINTAINER)
+        assert _counts(_audit(_host([_thread(_root(), reply)]))) == (1, 0, 0, 0)
+
+
 # -- The replies check: overflow findings ------------------------------------------------------------
 
 
@@ -1027,6 +1087,41 @@ class TestRepliesOverflow:
         assert audit.overflow_notes == {handle: ACK_NO_WRITE}
         maintainer = _host(reviews=reviews, comments=[_ack(handle, MAINTAINER)], push=True)
         assert _counts(_audit(maintainer)) == (0, 0, 0, 0)
+
+
+class TestOneLookupPerLogin:
+    """One permission lookup per login a run (D2): the answers, the
+    acknowledgements, the issue tracker and the hold side
+    (``_person_with_push``) all read the run's one CanAnswer cache."""
+
+    def test_every_site_reads_a_login_once(self) -> None:
+        handle = _handle("bug", 7)
+        host = _host(
+            [_thread(_root(), _reply(by=MAINTAINER))],
+            reviews=[_review(_review_body(_overflow_line("bug", 7)))],
+            comments=[_ack(handle, MAINTAINER)],
+        )
+        host.list_open_issues.side_effect = None
+        host.list_open_issues.return_value = [issue_record(5, TITLE, labels=("ai-review",))]
+        reviewer = _reviewer(host)
+        assert _counts(reviewer.find_unreplied_comments(1)) == (0, 0, 0, 0)  # the answer and the ack
+        tracker = reviewer._issue_tracker(1)
+        assert tracker is not None
+        assert tracker.may_track(tracker.issues[0]) is True  # an issue MAINTAINER opened
+        assert reviewer._person_with_push(MAINTAINER) is True
+        asked = [c.args[0] for c in host.get_permission.call_args_list]
+        assert asked.count(MAINTAINER.login) == 1
+
+    def test_the_hold_side_stops_at_twenty_and_the_shared_cache_at_fifty(self) -> None:
+        host = _host()
+        reviewer = _reviewer(host)
+        people = [Actor(f"person-{n}", False) for n in range(MAX_PERMISSION_LOOKUPS + 1)]
+        held = [reviewer._person_with_push(p) for p in people[:MAX_HOLD_LOOKUPS + 1]]
+        assert held == [True] * MAX_HOLD_LOOKUPS + [False]
+        assert host.get_permission.call_count == MAX_HOLD_LOOKUPS
+        counted = [reviewer._answer_authors().counts(written(p)) for p in people]
+        assert counted == [True] * MAX_PERMISSION_LOOKUPS + [False]
+        assert host.get_permission.call_count == MAX_PERMISSION_LOOKUPS
 
 
 class TestOverflowShownHandle:
