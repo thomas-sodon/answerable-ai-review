@@ -1074,7 +1074,9 @@ unless their resolve [answers](#what-counts-as-answered) it. *Dispute
 accepted* isn't posted after a change by either. Nor does anything by someone
 past the 50 keep a dispute from being checked: their replies, notes, resolves
 and links on the thread are passed over, and a dispute of theirs is checked,
-though never accepted. A disputed thread is checked even
+though never accepted, and so is the dispute before it, as the reply check may
+count either: if the code contradicts any of them, the thread gets *Dispute not
+accepted*. A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -2024,8 +2026,8 @@ link, dispute or resolve holds nothing back and settles no dispute, and a bug
 found again reopens a thread of the reviewer's that they resolved. Where that
 would itself let a finding through, it goes the other way. Nothing of theirs
 keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
-accepted* from being posted, and a dispute of theirs is checked too; but no
-dispute is accepted after anything of theirs, and their reply or note keeps a
+accepted* from being posted, and a dispute of theirs is checked too, beside the
+one before it; but no dispute is accepted after anything of theirs, and their reply or note keeps a
 *Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
 a bug found again there is raised again.
 

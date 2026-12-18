@@ -702,6 +702,28 @@ def test_cli_passes_fixed_and_resolving_does_not_fail_the_run(
     assert "Resolved 1 review thread(s)" in caplog.text
 
 
+def test_cli_counts_a_thread_with_several_disputes_judged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The fix check judges each dispute that may count on a thread (X5), as an
+    # entry of its own; the run still found one thread.
+    ft = _fixed_entry(_node())
+    entries = [ft, replace(ft, disputed=True, dispute="Disputed: a b"), replace(ft, disputed=True, dispute="Disputed: c d")]
+    with (
+        patch.object(sys, "argv", ARGV),
+        patch("answerable.cli.PRReviewer") as mock_cls,
+        patch("answerable.cli.asyncio") as mock_asyncio,
+        caplog.at_level(logging.INFO),
+    ):
+        mock_asyncio.run.return_value = _Result(entries)
+        mock_cls.return_value.post_review.return_value = PostReviewResult(
+            posted=[], reopened=[], filtered=[], skipped=[], resolved=[ft.thread],
+        )
+        cli.main()  # no SystemExit: exit 0
+
+    assert "Fix check found 1 open thread(s) fixed" in caplog.text
+
+
 @pytest.mark.parametrize("in_actions", [True, False])
 def test_cli_reports_threads_it_could_not_resolve(
     in_actions: bool,

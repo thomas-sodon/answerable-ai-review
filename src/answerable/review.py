@@ -5067,7 +5067,16 @@ class PRReviewer:
         self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext, *, strict: bool = True,
         stands: bool = False,
     ) -> str | None:
-        """:meth:`_standing_dispute` after *replies*, as ``(body, by, login)``.
+        """:meth:`_standing_dispute` after *replies*, as ``(body, by, login)``:
+        the first of :meth:`_disputes_in`."""
+        return next(iter(self._disputes_in(replies, ctx, strict=strict, stands=stands)), None)
+
+    def _disputes_in(
+        self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext, *, strict: bool = True,
+        stands: bool = False,
+    ) -> tuple[str, ...]:
+        """The disputes that may answer after *replies*, as ``(body, by,
+        login)``, oldest first; at most one without *stands*.
 
         Newest first: a note of the reviewer's (:meth:`_is_reviewer_note`,
         an unread permission counting when *strict*) comes after any older
@@ -5086,24 +5095,28 @@ class PRReviewer:
         *strict* is about failed lookups (0.3.0's values).  Someone past the
         run's budget is read so that the budget never relaxes the gate (X5):
         with *stands* (the fix check choosing what to judge, and the
-        posting-time check of a rejection) their note, answer or reopen ends
-        nothing and their dispute stands, so it is judged and its rejection
-        posted; without it (an acceptance, :meth:`_dispute_before`) their
-        note, answer or reopen ends the dispute and their dispute does not
-        count, so nothing is accepted on their word.
+        posting-time check of a rejection) nothing of theirs decides, and
+        their dispute is one more to judge: the reply check, with its own
+        budget, may count it or the one before it, so each is judged, and a
+        rejection of any is posted (the newest reply then, it fails the
+        thread whichever counted).  Without it (an acceptance,
+        :meth:`_dispute_before`) their note, answer or reopen ends the
+        dispute and their dispute does not count, so nothing is accepted on
+        their word.  The same text twice is one dispute.
         """
+        found: list[str] = []
         for body, by, login in reversed(replies):
             if body.startswith(_REVIEWER_NOTE_MARKERS):
                 if self._is_reviewer_note(body, by, ctx, strict=strict, budget=not stands, login=login):
-                    return None
+                    break
                 continue
             said = _read_reply(body)
             if said not in (REPLY_ANSWERS, REPLY_REOPENS):
                 continue
             disputes = said == REPLY_ANSWERS and _states_dispute(body)
-            # Past the budget: with *stands* only a dispute decides (and is
-            # it); without, any reply decides (and its dispute does not count).
-            budget = disputes or not stands
+            # Past the budget: with *stands* nothing decides; without, any
+            # reply decides (and its dispute does not count).
+            budget = not stands
             if strict:
                 decides = self._takes(by, login, budget=budget)
             elif by.author is None and login:
@@ -5114,15 +5127,28 @@ class PRReviewer:
                 decides = self._answerers(by.author, strict=False, budget=budget)
             if decides:
                 if disputes and self._answerers.counts(by, budget=stands):
-                    return body
-                return None
-        return None
+                    found.append(body)
+                break
+            # Passed over: with *stands*, a dispute that counts past the
+            # budget is judged too, and the walk goes on to the ones before it.
+            if stands and disputes and self._answerers.counts(by, budget=True):
+                found.append(body)
+        return tuple(dict.fromkeys(reversed(found)))
 
     def _dispute_to_judge(
         self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
         stands: bool = True,
     ) -> str | None:
-        """Return the dispute on open *thread* that the fix check is to judge, or ``None``.
+        """Return the first dispute on *thread* that the fix check is to judge
+        (:meth:`_disputes_to_judge`), or ``None``."""
+        return next(iter(self._disputes_to_judge(thread, ctx, strict=strict, stands=stands)), None)
+
+    def _disputes_to_judge(
+        self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
+        stands: bool = True,
+    ) -> tuple[str, ...]:
+        """Return the disputes on open *thread* that the fix check is to judge,
+        oldest first (:meth:`_disputes_in`), or none.
 
         Unlike :meth:`_is_fix_candidate`, on any thread whose root is shaped
         like a finding (:data:`_AI_FINDING_RE`), whoever wrote it, or that
@@ -5136,7 +5162,8 @@ class PRReviewer:
         when it acts on the verdict.  Not on one an issue tracks
         (:meth:`_thread_has_issue_link`, an unread permission counting),
         whose links are read only once a dispute stands.  One too long to
-        show whole (:data:`_DISPUTE_CHARS`) stands unjudged.
+        show whole (:data:`_DISPUTE_CHARS`) stands unjudged; any other is
+        still judged.
 
         Not *strict* (:meth:`_judged_dispute_stands`, for a rejection), a
         reply, resolve or issue link by someone whose lookup failed counts as
@@ -5145,25 +5172,29 @@ class PRReviewer:
 
         Someone past the run's budget never relaxes the gate (X5).  With
         *stands*, the fix check's reading and the rejection's, their reply,
-        note, resolve or issue link ends nothing and their dispute stands
-        (:meth:`_dispute_in`, :meth:`_effectively_open`), so anyone with 50
-        accounts can neither keep a dispute from being judged nor void its
-        rejection.  Without it, the acceptance's reading, anything of theirs
-        stops the dispute from being accepted.
+        note, resolve or issue link ends nothing, and their dispute is judged
+        as well as the one before it (:meth:`_disputes_in`,
+        :meth:`_effectively_open`), so anyone with 50 accounts can neither
+        keep a dispute from being judged nor void its rejection.  Without
+        it, the acceptance's reading, anything of theirs stops the dispute
+        from being accepted.
         """
         ctx = self._ctx_or_any(ctx)
         if not thread.thread_id:
-            return None
+            return ()
         if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx, stands=stands)):
-            return None
-        dispute = self._standing_dispute(thread, ctx, strict=strict, stands=stands)
-        if not dispute or len(dispute) > _DISPUTE_CHARS:
-            return None
+            return ()
+        disputes = tuple(
+            d for d in self._disputes_in(_replies_with_logins(thread), ctx, strict=strict, stands=stands)
+            if d and len(d) <= _DISPUTE_CHARS
+        )
+        if not disputes:
+            return ()
         if thread.is_resolved and not self._effectively_open(thread, ctx, strict=strict, stands=stands):
-            return None
+            return ()
         if self._thread_has_issue_link(thread, unread=strict, budget=not stands):
-            return None
-        return dispute
+            return ()
+        return disputes
 
     def _is_fix_candidate(self, thread: ReviewThread, ctx: TrustContext | None = None) -> bool:
         """Return ``True`` if *thread* may be resolved once its defect is fixed.
@@ -5258,44 +5289,59 @@ class PRReviewer:
         return ids
 
     def _format_fix_candidates(
-        self, threads: list[ReviewThread], disputes: dict[str, str] | None = None, key: str = "",
-    ) -> tuple[str, list[ReviewThread]]:
-        """Render *threads* for the fix-check prompt; return the text and those shown.
+        self, threads: list[ReviewThread], disputes: Mapping[str, tuple[str, ...]] | None = None,
+        key: str = "",
+    ) -> tuple[str, list[tuple[ReviewThread, str | None]]]:
+        """Render *threads* for the fix-check prompt; return the text and the
+        entries shown, as ``(thread, dispute)``.
 
-        *disputes* maps thread IDs to the dispute to judge
-        (:meth:`_dispute_to_judge`), shown apart from the other replies under a
-        heading with *key*, which nobody who comments can know (a fresh one
-        when none is given; :func:`~answerable.prompt.fix_check_thread`).
-        Thread ``n`` in the text is ``shown[n]``.  Each thread is clipped to
-        :data:`_DEDUPE_ITEM_CHARS` and the whole list to
-        :data:`_DEDUPE_TOTAL_CHARS`; threads past the budget are left out and
-        stay open.  Each thread's heading is Answerable's; its place and text
-        are in a fence below it.
+        *disputes* maps thread IDs to the disputes to judge
+        (:meth:`_disputes_to_judge`), each shown apart from the other replies
+        under a heading with *key*, which nobody who comments can know (a
+        fresh one when none is given; :func:`~answerable.prompt.fix_check_thread`).
+        A thread is shown once with its first dispute, or none; each further
+        dispute (by someone past the run's budget, X5) is shown again with
+        the thread, after every thread's first entry, so none of them leaves
+        a thread out.  Thread ``n`` in the text is ``shown[n]``.  Each entry
+        is clipped to :data:`_DEDUPE_ITEM_CHARS` and the whole list to
+        :data:`_DEDUPE_TOTAL_CHARS`; entries past the budget are left out and
+        their threads stay open, their disputes standing.  Each heading is
+        Answerable's; the thread's place and text are in a fence below it.
         """
         key = key or secrets.token_hex(4)
+        disputes = disputes or {}
+        entries: list[tuple[ReviewThread, str | None]] = [
+            (t, next(iter(disputes.get(t.thread_id, ())), None)) for t in threads
+        ]
+        entries += [(t, d) for t in threads for d in disputes.get(t.thread_id, ())[1:]]
         blocks: list[str] = []
-        shown: list[ReviewThread] = []
+        shown: list[tuple[ReviewThread, str | None]] = []
+        first: dict[str, int] = {}
         total = 0
-        for thread in threads:
+        for thread, dispute in entries:
+            n = len(shown)
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
             state = " (outdated)" if thread.is_outdated else ""
+            if thread.thread_id in first:
+                state += f" (thread {first[thread.thread_id]} again, with another dispute)"
             parts = [thread.body or ""]
-            dispute = (disputes or {}).get(thread.thread_id)
             parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip() and r != dispute)
             text = self._clip("\n\n".join(p for p in parts if p.strip()), _DEDUPE_ITEM_CHARS)
             block = fix_check_thread(
-                fence=self.fence, n=len(shown), where=where, state=state, text=text,
+                fence=self.fence, n=n, where=where, state=state, text=text,
                 dispute=dispute, dispute_key=key,
             )
             if total + len(block) > _DEDUPE_TOTAL_CHARS and shown:
                 logger.warning(
                     "Fix-check context budget reached; leaving %d of %d open "
-                    "thread(s) unchecked",
-                    len(threads) - len(shown), len(threads),
+                    "thread(s) unchecked and %d dispute(s) unjudged",
+                    len(threads) - len(first), len(threads),
+                    sum(1 for _, d in entries[n:] if d is not None),
                 )
                 break
             blocks.append(block)
-            shown.append(thread)
+            first.setdefault(thread.thread_id, n)
+            shown.append((thread, dispute))
             total += len(block)
         return "\n\n".join(blocks), shown
 
@@ -5365,7 +5411,9 @@ class PRReviewer:
         (:meth:`_dispute_to_judge`).  It can't be called fixed then.
         ``dispute_right`` puts it in ``result.fixed`` too and
         ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
-        dispute stand.
+        dispute stand.  A thread with a dispute by someone past the run's
+        budget after the one that answers it has each judged
+        (:meth:`_disputes_to_judge`), as an entry of its own.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -5397,9 +5445,7 @@ class PRReviewer:
                 threads, [*result.duplicates, *result.reposted, *result.disputed_matches],
                 result.persisting, ctx,
             )
-            disputes = {
-                t.thread_id: d for t in threads if (d := self._dispute_to_judge(t, ctx)) is not None
-            }
+            disputes = {t.thread_id: ds for t in threads if (ds := self._disputes_to_judge(t, ctx))}
             fixable = {
                 t.thread_id for t in threads
                 if t.thread_id not in claimed and self._is_fix_candidate(t, ctx)
@@ -5444,7 +5490,7 @@ class PRReviewer:
         info: dict[str, str],
         truncated_diff: str,
         candidates: list[ReviewThread],
-        disputes: dict[str, str] | None = None,
+        disputes: Mapping[str, tuple[str, ...]] | None = None,
         fixable: set[str] | None = None,
         *,
         share: int = 1,
@@ -5453,8 +5499,9 @@ class PRReviewer:
 
         See :meth:`_check_fixed`; settled threads and usage go to *result*.
         Those not in *fixable* (by default every candidate is) are there for
-        their dispute in *disputes* only.  A session cap resolves nothing and
-        marks the result incomplete.
+        their disputes in *disputes* only, and so is each entry after a
+        thread's first (:meth:`_format_fix_candidates`).  A session cap
+        resolves nothing and marks the result incomplete.
         """
         disputes = disputes or {}
         if fixable is None:
@@ -5474,24 +5521,31 @@ class PRReviewer:
         except DisallowedToolError:
             raise
         except SessionCapError as exc:
-            logger.warning("Fix check stopped (%s); leaving all %d open thread(s) open", exc, len(shown))
+            logger.warning(
+                "Fix check stopped (%s); leaving all %d open thread(s) open",
+                exc, len({t.thread_id for t, _ in shown}),
+            )
             result.incomplete.append("fix check")
             return
         except Exception as exc:
             logger.warning(
                 "Fix-check session failed; leaving all %d open thread(s) open",
-                len(shown), exc_info=True,
+                len({t.thread_id for t, _ in shown}), exc_info=True,
             )
             if isinstance(exc, AnswerError):
                 result.unusable.append("fix check")
             return
 
-        for idx, thread in enumerate(shown):
+        seen: set[str] = set()
+        for idx, (thread, dispute) in enumerate(shown):
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path
             title = _extract_thread_title(thread.body or "") or "(untitled)"
             verdict, reason = verdicts.get(idx, ("", ""))
-            disputed = verdict.startswith("dispute_") and thread.thread_id in disputes
-            if not disputed and (verdict != "fixed" or thread.thread_id not in fixable):
+            disputed = verdict.startswith("dispute_") and dispute is not None
+            # A thread's further entries are there for their dispute alone.
+            again = thread.thread_id in seen
+            seen.add(thread.thread_id)
+            if not disputed and (verdict != "fixed" or thread.thread_id not in fixable or again):
                 logger.info(
                     "Fix check left '%s' in %s open (%s)%s",
                     title, where, verdict or "no verdict",
@@ -5507,8 +5561,7 @@ class PRReviewer:
             logger.info("Fix check found '%s' in %s %s: %s", title, where, verdict, reason)
             settled = result.rejected if verdict == "dispute_wrong" else result.fixed
             settled.append(FixedThread(
-                thread=thread, reason=reason, disputed=disputed,
-                dispute=disputes[thread.thread_id] if disputed else None,
+                thread=thread, reason=reason, disputed=disputed, dispute=dispute if disputed else None,
             ))
 
     def _resolve_fixed_threads(
@@ -5663,7 +5716,7 @@ class PRReviewer:
         """Whether the dispute the fix check judged on *entry* still stands on
         *thread*, the same thread fetched at posting time.
 
-        It does while :meth:`_dispute_to_judge` returns the same dispute, so
+        It does while :meth:`_disputes_to_judge` still returns it, so
         only what changes that voids the verdict: an answer, reopen or
         resolve by someone who can answer, a note of the reviewer's, an issue
         link that counts (:meth:`_thread_has_issue_link`), or the dispute
@@ -5678,12 +5731,12 @@ class PRReviewer:
         passes over what they did if they can't answer, so it still counts
         the dispute.  Someone past the run's budget never relaxes the gate
         (X5): for an acceptance anything of theirs voids it, and for a
-        rejection nothing of theirs does (``stands``), or 50 accounts could
-        void the rejection.
+        rejection nothing of theirs does (``stands``), not even a dispute of
+        theirs after the one judged, or 50 accounts could void the rejection.
         """
         judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
-        now = self._dispute_to_judge(thread, ctx, strict=strict, stands=not strict)
-        return now is not None and now == judged
+        now = self._disputes_to_judge(thread, ctx, strict=strict, stands=not strict)
+        return judged is not None and judged in now
 
     def _reject_disputes(
         self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],
@@ -5695,7 +5748,8 @@ class PRReviewer:
         :meth:`_resolve_fixed_threads`, and skipped if it is gone or the
         dispute judged no longer stands (:meth:`_judged_dispute_stands`,
         where someone whose permission is unread changes nothing).
-        Returns the threads replied on; after a failed reply the dispute
+        Returns the threads replied on, each once however many of its
+        disputes were judged wrong; after a failed reply the dispute
         stands until the next run.  One that someone who can't answer
         resolved (:meth:`_dispute_to_judge`) is unresolved after the reply,
         as the open thread it was, and so is one resolved by someone past
@@ -5711,6 +5765,8 @@ class PRReviewer:
         for entry in rejected:
             thread = by_id.get(entry.thread.thread_id)
             title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
+            if thread is not None and any(t is thread for t in done):
+                continue  # one reply already says so
             if thread is None or not self._judged_dispute_stands(entry, thread, ctx, strict=False):
                 logger.info(
                     "Not replying to the dispute of '%s' in %s — the thread changed since",

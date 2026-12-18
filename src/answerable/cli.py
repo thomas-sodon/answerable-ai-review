@@ -1398,7 +1398,8 @@ def _run(
         ("Revised by verification", len(result.revised)),
         ("Already raised on the PR", len(result.duplicates)),
         ("Still broken on resolved threads", len(result.persisting)),
-        ("Fixed in the current code", len(result.fixed)),
+        # A thread with several disputes judged has an entry for each.
+        ("Fixed in the current code", len({ft.thread.thread_id for ft in result.fixed})),
     ):
         if count:
             report.count(label, count)
@@ -1438,7 +1439,7 @@ def _run(
     if result.fixed:
         log.info(
             "Fix check found %d open thread(s) fixed in the current code or rightly disputed",
-            len(result.fixed),
+            len({ft.thread.thread_id for ft in result.fixed}),
         )
     rejected = list(getattr(result, "rejected", None) or [])
     if rejected:
