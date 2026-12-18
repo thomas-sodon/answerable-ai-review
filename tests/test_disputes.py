@@ -1765,6 +1765,36 @@ def test_a_busy_fix_check_past_the_budget_fails_only_where_the_budget_changed_wh
         assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
 
 
+@pytest.mark.parametrize("copy", [False, True], ids=["resolved", "resolved-with-a-copy"])
+def test_a_copied_note_by_someone_read_within_the_budget_does_not_fail_a_busy_fix_check(copy: bool) -> None:
+    # As "last" above, with T1 resolved by the PR's author, who can't answer
+    # and is read within the budget, and (resolved-with-a-copy) a copy of
+    # "Dispute not accepted" by them after lead's dispute.  Neither is the
+    # budget's doing, so lead's dispute left out stands unjudged and the
+    # review passes.  With the copy, the least 0.3.0's check would have been
+    # given (the acceptance's reading) reset on it and left the dispute out,
+    # so the review failed the dispute check, saying the budget may be why
+    # (b2c-1).
+    node = _node(("lead", SHORT), *([("pr-author", REJECTED)] if copy else []))
+    _resolve(node, "pr-author")
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [*_fixed_by_many(55), node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    reviewer._answerers("pr-author", strict=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": []}),
+            _answer({"verdicts": [{"id": i, "verdict": "unsure", "reason": ""} for i in range(56)]}),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.past_budget
+    assert reviewer._answerers.unread("lead") is None and reviewer._answerers.unread("pr-author") is None
+    assert SHORT not in _prompt(query.await_args_list[1])
+    assert (result.incomplete, result.unjudged_disputes) == ([], [])
+    assert _gate(result) == (0, Result.PASSED)
+
+
 def test_a_fix_check_stopped_at_a_cap_past_the_budget_only_warns_when_the_budget_changed_nothing() -> None:
     # 55 short threads of the reviewer's, each with a "Fixed in" by someone
     # different who can't answer, then lead's dispute, read within the
@@ -2020,34 +2050,72 @@ def test_a_real_run_says_why_it_does_not_accept_a_right_dispute_past_the_budget(
     assert "it changed since the fix check" not in caplog.text
 
 
-def test_a_right_dispute_not_accepted_for_a_copied_note_does_not_blame_the_permission_budget(
-    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("resolvers", ["can-answer", "has-reply"])
+@pytest.mark.parametrize("resolved", [False, True], ids=["open", "outsider-resolved"])
+def test_a_right_dispute_under_a_copied_note_is_accepted_on_an_outsider_resolved_thread_as_on_the_open_one(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str], resolved: bool, resolvers: str,
 ) -> None:
     # dev's right dispute on T1, after which the PR's author, who can't
-    # answer, posted a copy of "Dispute not accepted" and resolved T1.  The
-    # fix check judges the dispute (22adcba), and the acceptance's reading,
-    # for which the copy means the thread needs another answer, voids it.
-    # No one is past the permission budget, yet the real run logged, and the
-    # dry run said, that someone's permission was not read
-    # (b4-misattributed-budget-log).
+    # answer, posted a copy of "Dispute not accepted" and (outsider-resolved)
+    # resolved T1.  Their resolve counts for nothing, so the thread is the
+    # open one it was, on which the copy is passed over: the dispute is
+    # accepted and the reviewer resolves T1.  On the resolved thread the fix
+    # check passed over the copy (22adcba) but the acceptance's reading reset
+    # on it and voided the dispute, though no one was past the permission
+    # budget, so it was judged and voided on every run and the reply check
+    # stayed red (b2c-1).  This test used to pin that voiding.
+    settings = Settings({"resolvers": resolvers})
     node = _node(("dev", DISPUTE), ("pr-author", REJECTED))
-    _resolve(node, "pr-author")
+    if resolved:
+        _resolve(node, "pr-author")
     host = _copied_over(node)
-    reviewer, result = _reviewed(host, RIGHT)
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False, settings=settings)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": [RIGHT]})]
+        result = asyncio.run(reviewer.review(1))
     assert not reviewer._answerers.past_budget
     assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", True)]
     out = _dry_run(reviewer, result, capsys)
-    assert "permission was not read" not in out, out
-    assert "Rightly disputed, not accepted (a copy of the reviewer's note came after it): 1" in out, out
+    assert "Rightly disputed (would resolve): 1" in out, out
+    assert "not accepted" not in out, out
+    with caplog.at_level(logging.INFO, logger="answerable"):
+        posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert [t.thread_id for t in posted.resolved] == ["T1"]
+    assert node["isResolved"] and node["resolvedBy"]["login"] == "reviewer[bot]"
+    assert _notes(host) == [_DISPUTE_ACCEPTED_MARKER]
+    assert "Not accepting" not in caplog.text
+    assert "permission budget" not in caplog.text
+    assert _why(host, settings=settings) is None
+
+
+def test_a_copied_note_by_someone_past_the_budget_still_voids_the_acceptance(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The same with stranger's resolve (no write access, read within the
+    # budget) and the PR author's copy read past it: the fix check passes
+    # over the copy and judges the dispute, but a copy by someone past the
+    # budget never lets a dispute be accepted (X5), so a real run logs
+    # that and the dry run says so.
+    node = _node(("dev", DISPUTE), ("pr-author", REJECTED))
+    _resolve(node, "stranger")
+    host = _host(node)
+    host.get_permission.side_effect = lambda login: "write" if login == "dev" else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    for login in ("dev", "stranger", *(f"someone-{n}" for n in range(MAX_PERMISSION_LOOKUPS - 2))):
+        reviewer._answerers(login, strict=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": [RIGHT]})]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.unread("pr-author") == "budget"
+    assert reviewer._answerers.unread("dev") is None and reviewer._answerers.unread("stranger") is None
+    assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", True)]
+    out = _dry_run(reviewer, result, capsys)
+    assert "Rightly disputed, not accepted (someone's permission was not read): 1" in out, out
     with caplog.at_level(logging.INFO, logger="answerable"):
         posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
     assert posted.resolved == []
-    assert (
-        "Not accepting the dispute of 'Division by zero' in a.py: someone who can't answer "
-        "posted a copy of the reviewer's note after it" in caplog.text
-    )
-    assert "permission budget" not in caplog.text
-    assert "@pr-author resolved it" in (_why(host) or "")
+    assert _notes(host) == []
+    assert "Not accepting the dispute of 'Division by zero' in a.py: someone's permission was not read" in caplog.text
 
 
 def test_a_dry_run_says_a_right_dispute_is_left_open_with_the_reviewer_unknown(

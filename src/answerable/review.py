@@ -3191,7 +3191,9 @@ class PRReviewer:
         who: Actor | str = thread.resolver if thread.resolver is not None else thread.resolved_by
         return self._answerers(who, strict=strict, budget=budget, raises=raises)
 
-    def _effectively_open(self, thread: ReviewThread, ctx: TrustContext, *, stands: bool = False) -> bool:
+    def _effectively_open(
+        self, thread: ReviewThread, ctx: TrustContext, *, stands: bool = False, judging: bool = False,
+    ) -> bool:
         """Whether resolved *thread* was answered before someone who can't
         answer resolved it (0.3.0's ``_answer_stands``).
 
@@ -3213,16 +3215,27 @@ class PRReviewer:
         check choosing what to judge and the posting-time check of a
         rejection (:meth:`_dispute_to_judge`), the other way round: such a
         resolver does not count, and their answer does and their "reopened"
-        does not, so the dispute is judged and its rejection posted.  Nor
-        does a copy of one of the reviewer's notes there by them or by anyone
-        else who can't answer, as on the open thread (:meth:`_disputes_in`):
-        resolving the thread and copying a note onto it keeps no dispute from
-        being judged and voids no rejection.
+        does not, so the dispute is judged and its rejection posted.
+
+        With *judging*, for the dispute checks only (:meth:`_disputes_to_judge`:
+        what the fix check judges, and the posting-time checks of a rejection
+        and an acceptance), a copy of one of the reviewer's notes there by
+        someone who can't answer is passed over, as on the open thread
+        (:meth:`_disputes_in`): resolving the thread and copying a note onto
+        it keeps no dispute from being judged, voids no rejection and, as
+        there, no acceptance either.  One by someone past the budget is
+        passed over only with *stands*, so it voids an acceptance (X5).  So
+        the readings with and without *stands* differ only for someone past
+        the budget.  Without *judging* (a bug found again, the hold audit, an
+        escalation) any copy makes the thread need an answer again, as in
+        the reply check, since there an effectively open thread relaxes.
         """
         if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True, budget=not stands):
             return False
         try:
-            return self._is_audited(thread) and self._unanswered_reason(thread, ctx, budget=stands) is None
+            return self._is_audited(thread) and self._unanswered_reason(
+                thread, ctx, budget=stands, copies=judging,
+            ) is None
         except GitHubError:
             return False
 
@@ -5206,7 +5219,7 @@ class PRReviewer:
         )
         if not disputes:
             return ()
-        if thread.is_resolved and not self._effectively_open(thread, ctx, stands=stands):
+        if thread.is_resolved and not self._effectively_open(thread, ctx, stands=stands, judging=True):
             return ()
         if self._thread_has_issue_link(thread, unread=True, budget=not stands):
             return ()
@@ -5766,9 +5779,9 @@ class PRReviewer:
         one is skipped instead if it is gone or the dispute judged no longer
         stands (:meth:`_judged_dispute_stands`), whether a finding matches it
         or not; when it stands but for a reading of someone past the run's
-        permission budget, or of a copy of one of the reviewer's notes by
-        someone who can't answer that judging passes over, the log says which
-        (:meth:`_past_budget_on`), as the dry run does.
+        permission budget (the only way the fix check's reading and the
+        acceptance's differ, :meth:`_effectively_open`), the log says so, as
+        the dry run does.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -5799,21 +5812,12 @@ class PRReviewer:
                 and not self._judged_dispute_stands(entry, thread, ctx)
                 and self._judged_dispute_stands(entry, thread, ctx, stands=True)
             ):
-                # Only a reading of someone past the budget voids it (X5), or
-                # a copy of a note that judging passes over (_unanswered_reason).
-                if self._past_budget_on(thread):
-                    logger.info(
-                        "Not accepting the dispute of '%s' in %s: someone's permission was not "
-                        "read (past the %d-person permission budget), so it stands",
-                        title, entry.thread.path, MAX_ANSWER_LOOKUPS,
-                    )
-                else:
-                    logger.info(
-                        "Not accepting the dispute of '%s' in %s: someone who can't answer "
-                        "posted a copy of the reviewer's note after it, so the thread needs "
-                        "another answer",
-                        title, entry.thread.path,
-                    )
+                # Only a reading of someone past the budget voids it (X5).
+                logger.info(
+                    "Not accepting the dispute of '%s' in %s: someone's permission was not "
+                    "read (past the %d-person permission budget), so it stands",
+                    title, entry.thread.path, MAX_ANSWER_LOOKUPS,
+                )
                 continue
             if (
                 thread is None
@@ -5944,24 +5948,6 @@ class PRReviewer:
         judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
         now = self._disputes_to_judge(thread, ctx, stands=stands)
         return judged is not None and judged in now
-
-    def _past_budget_on(self, thread: ReviewThread) -> bool:
-        """Whether anyone who wrote, edited or resolved anything on *thread*
-        had their permission go unread for the run's budget.
-
-        The fix check's reading of a dispute and the acceptance's
-        (:meth:`_judged_dispute_stands`) differ for them (X5), and otherwise
-        only for a copy of one of the reviewer's notes by someone who can't
-        answer on a thread such a person resolved, which judging passes over
-        (:meth:`_unanswered_reason`): this tells the two apart when a right
-        dispute is not accepted."""
-        if not self._answerers.past_budget:
-            return False
-        people: list[Actor | str | None] = [thread.root_login(), thread.resolved_by, thread.resolver]
-        for by in (thread.root_by, *(by for _, by in thread.replies())):
-            people += [by.author, by.editor]
-        people += [login for _, login in thread.reply_logins()]
-        return any(self._answerers.unread(who) == "budget" for who in people if who)
 
     def _reject_disputes(
         self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],
@@ -7812,6 +7798,7 @@ class PRReviewer:
 
     def _unanswered_reason(
         self, thread: ReviewThread, ctx: TrustContext | None = None, *, budget: bool = False,
+        copies: bool = False,
     ) -> str | None:
         """Say why *thread*, if it is the reviewer's to audit
         (:meth:`_is_audited`), is unanswered.
@@ -7825,7 +7812,7 @@ class PRReviewer:
         it right after its own "resolved automatically" or "dispute accepted"
         note (:meth:`_resolved_on_own_note`).  Otherwise the newest reply
         that decides: one that starts like one of the reviewer's notes
-        (:data:`_COPY_RESET_MARKERS`), whoever posted it (but see *budget*),
+        (:data:`_COPY_RESET_MARKERS`), whoever posted it (but see *copies*),
         after which the thread needs an answer again; an answer (:func:`_read_reply`) that
         counts (:meth:`_reply_answers`); or a "reopened" by someone who can
         answer or whose permission is unread (:meth:`_takes`).  Anything else
@@ -7841,12 +7828,17 @@ class PRReviewer:
         do not count, and their "reopened" does.  With *budget* the other way
         round; only :meth:`_effectively_open` sets it, for the fix check
         choosing what to judge and the posting-time check of a rejection,
-        where an answered thread is judged (X5).  There a copy of a note by
-        someone who can't answer, or is past the budget, is passed over, as
-        :meth:`_disputes_in` passes it over on the open thread, so it keeps
-        no dispute from being judged nor voids a rejection; one by someone
-        whose lookup failed raises, so the thread is not judged (0.3.0's
-        value).
+        where an answered thread is judged (X5).
+
+        With *copies*, which only :meth:`_effectively_open` sets for the
+        dispute checks, a copy of a note by someone who can't answer is
+        passed over, as :meth:`_disputes_in` passes it over on the open
+        thread, so it keeps no dispute from being judged, nor voids a
+        rejection or an acceptance; one by someone past the budget is passed
+        over with *budget* and decides without it, so it voids an acceptance
+        (X5); one by someone whose lookup failed raises, so the thread is not
+        judged (0.3.0's value).  Without *copies* (the reply check) any copy
+        decides.
         """
         if not self._is_audited(thread):
             return None
@@ -7865,9 +7857,10 @@ class PRReviewer:
             who = f"@{login or 'ghost'}"  # GitHub's name for a deleted account
             if body.startswith(_COPY_RESET_MARKERS):
                 if not (ctx.is_reviewer_item(by) or _is_bot_item(by, login)):
-                    # Judging only tightens: a copy by someone who can't answer
-                    # (or past the budget) decides nothing there (X5).
-                    if budget and not self._takes(by, login, raises=True, budget=False):
+                    # The dispute checks read the thread as the open one it
+                    # was: a copy by someone who can't answer decides nothing
+                    # there, and one past the budget only with *budget* (X5).
+                    if copies and not self._takes(by, login, raises=True, budget=not budget):
                         continue
                     return why or vague or f"{who} posted a copy of the reviewer's note; answer again."
                 if body.startswith(_DISPUTE_REJECTED_MARKER):

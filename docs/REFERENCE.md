@@ -1061,10 +1061,7 @@ candidate.
   *Rightly disputed, not accepted (someone's permission was not read)* (the
   dispute, or something after it, is by someone
   [past the 50-person budget](#who-can-answer), so a real run does nothing but
-  log that), *Rightly disputed, not accepted (a copy of the reviewer's note came
-  after it)* (someone who can't answer posted the copy on a thread someone who
-  can't answer resolved: the check passes over it, but the thread needs another
-  answer, so a real run does nothing but log that) and
+  log that) and
   *Wrongly disputed (would reply)*, each thread once, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
@@ -1078,8 +1075,11 @@ A thread resolved after the dispute by someone who can't
 [answer](#who-can-answer) counts as open here, as that resolve counts for
 nothing. Nor does a copy of one of the reviewer's notes by someone who can't
 answer, on an open thread or a resolved one, keep the dispute from being
-checked or its *Dispute not accepted* from being posted, though the reply check
-still reads the copy as making the thread need an answer again. When the check settles the reason, the reviewer unresolves the
+checked, its *Dispute not accepted* from being posted or its *Dispute accepted*
+and the reviewer's resolve from following, though the reply check still reads
+the copy as making the thread need an answer again (the reviewer's resolve
+after *Dispute accepted* then answers it). A copy by someone [past the 50-person budget](#who-can-answer)
+still keeps a dispute from being accepted. When the check settles the reason, the reviewer unresolves the
 thread and treats it as the open thread it was: a reason that holds up gets
 the reviewer's own resolve (unless the reviewer's identity can't be read; see
 below), and one the code contradicts leaves the thread open.
