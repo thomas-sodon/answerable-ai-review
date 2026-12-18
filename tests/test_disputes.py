@@ -1693,3 +1693,70 @@ def test_a_dry_run_records_a_dispute_left_out_past_the_budget_beside_a_finding_a
     expected = (0, Result.OBSERVE_WOULD_FAIL) if observe else (1, Result.FAILED_INCOMPLETE)
     assert (stop.value.code, report.result, report.failure_reason) == (*expected, "incomplete")
     capsys.readouterr()
+
+
+# ------------------------------------------------------------------
+# X5: a thread's entries settle it once (x5fs-contradicting-entries,
+# x5fs-retry-double-rejection)
+# ------------------------------------------------------------------
+
+
+def _spent_review(host: MagicMock, *verdicts: dict[str, Any]) -> tuple[PRReviewer, ReviewResult, str]:
+    """Review the PR with dev's permission read first and then other
+    people's up to the run's budget, so that anyone else is past it; return
+    the reviewer, the result and the fix-check prompt."""
+    host.get_permission.side_effect = lambda login: {"dev": "write"}.get(login, "read")
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    reviewer._answerers("dev", strict=False)
+    for n in range(MAX_PERMISSION_LOOKUPS - 1):
+        reviewer._answerers(f"someone-{n}", strict=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": list(verdicts)})]
+        result = asyncio.run(reviewer.review(1))
+    return reviewer, result, str(query.await_args_list[1].kwargs["prompt"])
+
+
+FIXED = {"id": 0, "verdict": "fixed", "reason": "line 1 now guards x"}
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    (FIXED, WRONG), (RIGHT, WRONG), (WRONG, FIXED), (WRONG, RIGHT),
+], ids=["fixed-then-wrong", "right-then-wrong", "wrong-then-fixed", "wrong-then-right"])
+def test_a_thread_whose_other_dispute_is_judged_wrong_is_not_resolved(
+    first: dict[str, Any], second: dict[str, Any], capsys: pytest.CaptureFixture[str],
+) -> None:
+    # dev's dispute, then lead's, past the budget: the thread is shown twice.
+    # One entry called fixed (or the dispute right) while the other said the
+    # code contradicts a dispute and the defect is there.  A "fixed" on the
+    # first entry used to resolve the thread, after which the reviewer's own
+    # note ended the dispute and the rejection was dropped: the looser
+    # verdict won, and the dry run said it would both resolve and reply.  The
+    # verdicts contradict each other, so the thread stays open and gets
+    # "Dispute not accepted", the reading that keeps it blocking (X5).
+    node = _node(("dev", DISPUTE), ("lead", SHORT))
+    host = _host(node)
+    reviewer, result, prompt = _spent_review(host, dict(first, id=0), dict(second, id=1))
+    assert "### Thread 1 (thread 0 again, with another dispute)\n" in prompt
+    assert [e.thread.thread_id for e in result.rejected] == ["T1"]
+    assert result.fixed == []
+    out = _dry_run(reviewer, result, capsys)
+    assert "Wrongly disputed (would reply): 1" in out, out
+    assert "Fixed in the current code" not in out and "Rightly disputed" not in out, out
+    posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert posted.resolved == [] and node["isResolved"] is False
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
+    assert "code contradicts it" in (_why(host) or "")
+
+
+def test_a_thread_called_fixed_with_its_other_dispute_unsettled_is_still_resolved() -> None:
+    # Only a dispute judged wrong contradicts "fixed": with the other entry
+    # unsure, the thread is resolved as fixed, as before.
+    node = _node(("dev", DISPUTE), ("lead", SHORT))
+    host = _host(node)
+    reviewer, result, _ = _spent_review(host, FIXED, {"id": 1, "verdict": "unsure", "reason": ""})
+    assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", False)]
+    posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert [t.thread_id for t in posted.resolved] == ["T1"]
+    assert [c.args[2].startswith(_AUTO_RESOLVED_MARKER) for c in host.reply_to_review_comment.call_args_list] == [True]
+

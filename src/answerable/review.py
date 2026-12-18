@@ -5400,7 +5400,10 @@ class PRReviewer:
         ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
         dispute stand.  A thread with a dispute by someone past the run's
         budget after the one that answers it has each judged
-        (:meth:`_disputes_to_judge`), as an entry of its own.  Once anyone is
+        (:meth:`_disputes_to_judge`), as an entry of its own; if any is
+        judged wrong, the thread goes to ``result.rejected`` alone, whatever
+        its other entries say, as the verdicts contradict each other and the
+        reading that keeps it blocking wins (X5).  Once anyone is
         past that budget, the threads whose root is the reviewer's go first
         (a dispute past the budget brings in a thread anyone started, so such
         threads can't crowd the reviewer's out), and a dispute the context
@@ -5563,6 +5566,8 @@ class PRReviewer:
                 result.unusable.append("fix check")
             return
 
+        fixed: list[FixedThread] = []
+        rejected: list[FixedThread] = []
         seen: set[str] = set()
         for idx, (thread, dispute) in enumerate(shown):
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path
@@ -5586,10 +5591,26 @@ class PRReviewer:
                 )
                 continue
             logger.info("Fix check found '%s' in %s %s: %s", title, where, verdict, reason)
-            settled = result.rejected if verdict == "dispute_wrong" else result.fixed
+            settled = rejected if verdict == "dispute_wrong" else fixed
             settled.append(FixedThread(
                 thread=thread, reason=reason, disputed=disputed, dispute=dispute if disputed else None,
             ))
+        # A thread one entry calls fixed or rightly disputed while another
+        # judges a dispute on it wrong (the defect is there) has verdicts that
+        # contradict each other: it is left open and the rejection posted, the
+        # reading that keeps it blocking (X5).  Every entry of a thread is in
+        # the same session (:meth:`_check_fixed` routes by thread).
+        contradicted = {e.thread.thread_id for e in rejected}
+        for entry in fixed:
+            if entry.thread.thread_id in contradicted:
+                logger.warning(
+                    "Fix check found '%s' in %s %s but judged a dispute on it wrong; "
+                    "leaving it open and rejecting the dispute",
+                    _extract_thread_title(entry.thread.body or "") or "(untitled)", entry.thread.path,
+                    "rightly disputed" if entry.disputed else "fixed",
+                )
+        result.fixed.extend(e for e in fixed if e.thread.thread_id not in contradicted)
+        result.rejected.extend(rejected)
 
     def _resolve_fixed_threads(
         self,

@@ -1096,7 +1096,8 @@ anything by someone past the 50 silently keep a dispute from being checked: thei
 replies, notes, resolves and links on the thread are passed over, and a dispute
 of theirs is checked, though never accepted, and so is the dispute before it,
 as the reply check may count either: if the code contradicts any of them, the
-thread gets *Dispute not accepted*. Each further one is shown to the check as
+thread gets *Dispute not accepted* and stays open, even if the check also called
+it fixed or another of them right. Each further one is shown to the check as
 an entry of its own, after every thread's first, and the threads the reviewer
 started come before anyone else's, which a dispute of theirs can bring in. If
 the 60,000-character context budget leaves out any dispute while someone is
