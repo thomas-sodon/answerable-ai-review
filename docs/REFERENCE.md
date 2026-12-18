@@ -1196,7 +1196,7 @@ left out.
    - a minified file: `*.min.js`, `*.min.css` or `*.map` whose added lines average more than 300 characters.
 
    A name alone never leaves a file out: `api.generated.ts` without the header, or a `*.min.js` with short lines,
-   is reviewed. For a rename, every path must have the name. Up to 0.2.0 any file ending in `.lock`, `.min.js`,
+   is reviewed. For a rename, every path must have the name. Up to 0.3.0 any file ending in `.lock`, `.min.js`,
    `.min.css` or holding `.generated.` was left out by its name alone. A pull request writes its own files, so it
    can make a new file look generated; every file left out is named in the review and the job summary.
 
@@ -2001,7 +2001,7 @@ Invalid or missing arguments exit `2` (standard `argparse` behaviour).
 A diff that can't be fetched fails the run; only a diff that was fetched and is
 empty passes as "No changes to review". A PR whose diff GitHub refuses to serve
 because it is too large is reviewed from its list of changed files instead
-([What the review covered](#what-the-review-covered)). 0.2.0 failed such a PR;
+([What the review covered](#what-the-review-covered)). 0.3.0 and earlier failed such a PR;
 now the files GitHub gives no patch for are not reviewed, which fails the run
 only with `fail-on-incomplete: true`, and when no file has one, no review runs
 and the run passes with a warning.

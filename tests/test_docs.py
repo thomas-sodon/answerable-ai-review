@@ -764,15 +764,15 @@ class TestUpgradeAndFeatureMapDocs:
         assert f"{absorbed} absorbed, {partly} partly absorbed, {deferred} deferred, of {total}." in MAP
 
     def test_the_readme_says_a_pull_request_too_large_to_diff_now_passes(self) -> None:
-        # 0.2.0 failed such a pull request; now one whose files have no patch
+        # 0.3.0 and earlier failed such a pull request; now one whose files have no patch
         # passes unless fail-on-incomplete is on (tests/test_review_scope.py).
         readme = " ".join(DOCS["README.md"].split())
         always = readme[readme.index("Every run also does these, with no setting:"):readme.index("## Workflow recipes")]
         bullet = always[always.index("- A pull request GitHub refuses to diff as too large"):]
         bullet = bullet[:bullet.index(" - ", 2)]
-        assert "which 0.2.0 failed" in bullet, bullet
+        assert "which 0.3.0 and earlier failed" in bullet, bullet
         assert "no review runs and the check passes with a warning" in bullet, bullet
-        assert "`fail-on-incomplete: true` to fail it, as 0.2.0 did" in bullet, bullet
+        assert "`fail-on-incomplete: true` to fail it, as 0.3.0 did" in bullet, bullet
 
     def test_mergify_draft_queues_are_deferred(self) -> None:
         # Only merge_group is handled; nothing knows Mergify's draft pull requests.
