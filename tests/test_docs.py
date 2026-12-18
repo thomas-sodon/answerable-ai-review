@@ -622,6 +622,16 @@ class TestUpgradeAndFeatureMapDocs:
         for name, text in {**DOCS, "docs/COMPETITOR-FEATURES.md": MAP}.items():
             assert "skip that job when `github.head_ref` starts with" not in " ".join(text.split()).lower(), name
 
+    def test_the_summary_row_says_where_the_summary_is_printed(self) -> None:
+        # A review-mode run prints the summary only when posting fails; a
+        # clean review posts no body, so its summary is shown nowhere.
+        _, cell = _map_row("PR summary / description generation")
+        assert "A posted review's body carries the review's summary." in cell, cell
+        assert (
+            "The log prints it only for `--dry-run`, `--local` and a review that fails to post, "
+            "so a clean review's summary is not shown." in cell
+        ), cell
+
     def test_size_skips_are_deferred(self) -> None:
         from answerable.skip import SKIP_SETTINGS
 
@@ -638,6 +648,8 @@ class TestUpgradeAndFeatureMapDocs:
         "(the head moved after the review was read)",
         # RunReport.summary_markdown never prints the review's summary.
         "job summary carry the review's summary",
+        # A review-mode run logs it only when posting fails (cli._run_review).
+        "and the job log prints it",
     ])
     def test_no_doc_says(self, claim: str) -> None:
         for name, text in {**DOCS, "docs/COMPETITOR-FEATURES.md": MAP}.items():
