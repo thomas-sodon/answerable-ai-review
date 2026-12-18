@@ -1694,7 +1694,10 @@ skipped job passes its check. GitHub counts only the newest run of a workflow
 on a commit, so the fork's skipped review also passes the `review` check of
 every pull request at that commit, one whose review failed with nothing
 posted included, and every replies run at that commit fails, whichever of
-them it is for and whichever event runs it, `observe` or not. Closing the fork's pull request,
+them it is for and whichever event runs it, `observe` or not. That relies on
+the replies check running for the fork's pull request too: in a job of its
+own, as the README's fork recipe needs, not as a step of the review job that
+recipe skips. Closing the fork's pull request,
 or a push to it, does not restore the `review` check on that commit: it stays
 the fork's skipped one, and the replies check does not read other checks, so
 it can't tell. Before merging the pull request from this repository, push a

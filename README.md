@@ -84,7 +84,10 @@ Every run also does these, with no setting:
   check); see the [Security model](#security-model).
 - `mode: replies` also fails while another open pull request at the same head
   commit has a blocking unanswered finding, and while a pull request from a
-  fork and one from your repository are open at the same head commit.
+  fork and one from your repository are open at the same head commit. That
+  relies on the replies check running for the fork's pull request too, in a
+  job of its own (*Pull requests from forks* under
+  [Workflow recipes](#workflow-recipes)).
 
 The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
@@ -210,7 +213,16 @@ neither:
     if: github.event.pull_request.head.repo.full_name == github.repository
 ```
 
-The replies job above still runs. With no review there are no findings, so it
+This recipe needs the replies check in a job of its own: the replies job of
+*Run the gate even when the review fails* above, required as `replies`
+(*Make the checks required*), whose `if:` still runs it when `review` is
+skipped. An `if:` on a job that is false skips every step of it, so a
+`mode: replies` step in the `review` job, as in the quickstart, is skipped
+with it: nothing would run for a fork's pull request, and its skipped
+`review` would pass that check for every pull request at its head commit,
+with nothing failing there.
+
+The replies job still runs. With no review there are no findings, so it
 passes: review a fork's pull request yourself. A skipped job passes its check
 too, and GitHub counts only the newest run of a workflow on a commit, so the
 fork's skipped review also passes the `review` check of any other pull request
