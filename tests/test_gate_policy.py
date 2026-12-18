@@ -248,6 +248,16 @@ class TestBlocks:
     (ExitInputs(mode="replies", withheld=1), 1, Result.WITHHELD),
     (ExitInputs(mode="replies", withheld=1, blocking_unanswered=1), 1, Result.FAILED_UNANSWERED),
     (ExitInputs(mode="replies", withheld=1, observe=True), 0, Result.OBSERVE_WOULD_FAIL),
+    # A pull request of the other origin at the same head commit: a fork's
+    # skipped review would pass the review check of the one from this
+    # repository, which under observe fails only on an error.
+    (ExitInputs(mode="replies", displaced=1), 1, Result.WITHHELD),
+    (ExitInputs(mode="replies", displaced=1, blocking_unanswered=1), 1, Result.FAILED_UNANSWERED),
+    (ExitInputs(mode="replies", displaced=1, observe=True), 1, Result.WITHHELD),
+    (ExitInputs(mode="replies", displaced=1, withheld=1, observe=True), 1, Result.WITHHELD),
+    (ExitInputs(mode="replies", displaced=1, blocking_unanswered=1, observe=True), 1, Result.WITHHELD),
+    (ExitInputs(mode="replies", displaced=1, tampered=True, observe=True), 1, Result.FAILED_ERROR),
+    (ExitInputs(mode="review", displaced=1), 0, Result.PASSED),
     (ExitInputs(mode="replies", incomplete=True, fail_on_incomplete=True), 0, Result.PASSED),
 ])
 def test_decide_exit(inputs: ExitInputs, code: int, result: Result) -> None:
@@ -2305,10 +2315,24 @@ class TestCliReplies:
         assert _outcome(run) == (1, "withheld", "withheld")
         assert run.record["withheld"] == 3
 
-    def test_observe_with_a_displaced_pr(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-        run = _main(tmp_path, capsys, "--mode", "replies", "--observe",
-                    unreplied=UnrepliedComments(displaced=[7]))
-        assert (run.code, run.record["result"]) == (0, "observe-would-fail")
+    @pytest.mark.parametrize("audit", [
+        UnrepliedComments(displaced=[7]),
+        UnrepliedComments(forks=[7]),
+        UnrepliedComments(inline=[_review_thread()], displaced=[7]),
+        UnrepliedComments(withheld=[8], forks=[7]),
+    ])
+    def test_observe_does_not_pass_a_pr_of_the_other_origin_at_the_head(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+        audit: UnrepliedComments,
+    ) -> None:
+        # Under observe the review check of the pull request from this
+        # repository fails only on an error, which the fork's skipped review
+        # would hide: observe must not pass this check too.
+        run = _main(tmp_path, capsys, "--mode", "replies", "--observe", unreplied=audit)
+        assert _outcome(run) == (1, "withheld", "withheld")
+        assert [r.levelname for r in caplog.records if "open at its head commit: #7" in r.getMessage()] == [
+            "ERROR",
+        ]
 
     def test_observe(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         run = _main(tmp_path, capsys, "--mode", "replies", "--observe",

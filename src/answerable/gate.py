@@ -47,7 +47,10 @@ class ExitInputs:
     a dry run, the ones that would be); ``blocking_unanswered`` counts
     blocking findings still lacking an answer in replies mode, and
     ``withheld`` other open pull requests on the same head commit that have
-    some (:mod:`answerable.policy` decides which findings block).
+    some (:mod:`answerable.policy` decides which findings block), and
+    ``displaced`` other open pull requests on the same head commit whose
+    origin differs from this one's: a fork's beside one from this
+    repository, either way round (``PRReviewer._same_head_origins``).
     ``tampered`` is set in replies mode when ``tamper-check`` is ``fail``
     and someone else changed the reviewer's own reviews or comments (or that
     could not be checked).  ``skipped`` is set when a skip rule
@@ -57,8 +60,8 @@ class ExitInputs:
     (:mod:`answerable.carry`) and no session ran.  ``incomplete`` says the review
     did not read the whole diff or a pass stopped at a cap; it fails only
     with ``fail_on_incomplete``.  With ``observe`` neither findings nor an
-    incomplete review fail the run; with ``fail_on_new_findings`` off,
-    posted findings do not.
+    incomplete review fail the run, but ``displaced`` still does; with
+    ``fail_on_new_findings`` off, posted findings do not.
     """
 
     mode: Mode
@@ -71,6 +74,7 @@ class ExitInputs:
     carried_forward: bool = False
     error_allowed: bool = False
     withheld: int = 0
+    displaced: int = 0
     incomplete: bool = False
     observe: bool = False
     fail_on_new_findings: bool = True
@@ -99,13 +103,18 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
        (``failed-findings``) unless ``fail_on_new_findings`` is off; in
        replies mode a blocking unanswered finding fails
        (``failed-unanswered``), and then one on another open pull request
-       at the same head commit (``withheld``).
+       at the same head commit, or another open pull request there whose
+       origin differs from this one's (``withheld``).
     5. Outside replies mode, an incomplete review fails
        (``failed-incomplete``) only with ``fail_on_incomplete``.
     6. Otherwise the run passes.
 
     With ``observe``, what steps 4 and 5 would fail passes instead
-    (``observe-would-fail``); errors still fail.
+    (``observe-would-fail``); errors still fail, and so, in replies mode,
+    does a pull request whose origin differs at the same head commit
+    (``withheld``).  A fork's skipped review would pass the review check of
+    the one from this repository, whose review fails under ``observe`` only
+    on an error, which is just what that would hide.
     """
     if inputs.error is not None or inputs.unusable:
         if (
@@ -124,7 +133,7 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
     if inputs.mode == "replies":
         if inputs.blocking_unanswered > 0:
             failure = Result.FAILED_UNANSWERED
-        elif inputs.withheld > 0:
+        elif inputs.withheld > 0 or inputs.displaced > 0:
             failure = Result.WITHHELD
     elif inputs.blocking_posted > 0 and inputs.fail_on_new_findings:
         failure = Result.FAILED_FINDINGS
@@ -133,5 +142,7 @@ def decide_exit(inputs: ExitInputs) -> ExitDecision:
     if failure is None:
         return ExitDecision(0, Result.PASSED)
     if inputs.observe:
+        if inputs.mode == "replies" and inputs.displaced > 0:
+            return ExitDecision(1, Result.WITHHELD)
         return ExitDecision(0, Result.OBSERVE_WOULD_FAIL)
     return ExitDecision(1, failure)

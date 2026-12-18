@@ -632,7 +632,9 @@ SPECS: tuple[SettingSpec, ...] = (
         "observe", "bool", False, input="observe",
         help=(
             "Never fail on findings or an incomplete review, in any mode; the result "
-            "says observe-would-fail instead. Errors still fail"
+            "says observe-would-fail instead. Errors still fail, and so does a replies "
+            "check at a head commit a fork's pull request shares with one from this "
+            "repository"
         ),
     ),
     SettingSpec(

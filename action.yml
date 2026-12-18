@@ -203,7 +203,7 @@ inputs:
     required: false
     default: ""
   observe:
-    description: "'true' never fails the check on findings or an incomplete review, in either mode; the result is observe-would-fail instead. Errors still fail. Empty means the settings file decides, else false."
+    description: "'true' never fails the check on findings or an incomplete review, in either mode; the result is observe-would-fail instead. Errors still fail, and so does a replies check at a head commit that a fork's pull request shares with one from this repository. Empty means the settings file decides, else false."
     required: false
     default: ""
   on-error:

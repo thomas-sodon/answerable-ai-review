@@ -2033,7 +2033,9 @@ def _run_replies(
         )
     else:
         log.info("No blocking unreplied comments on PR #%d", args.pr)
-    if (withheld or displaced or forks) and not unreplied:
+    # Observe never relaxes a pull request of the other origin at this commit
+    # (decide_exit), so it names the failure even with unanswered findings.
+    if ((withheld or displaced or forks) and not unreplied) or ((displaced or forks) and gate.observe):
         report.failure_reason = "withheld"
     if withheld:
         log.log(
@@ -2042,15 +2044,9 @@ def _run_replies(
             "findings: %s", ", ".join(f"#{n}" for n in withheld),
         )
     if displaced:
-        log.log(
-            logging.WARNING if gate.observe else logging.ERROR,
-            "%s", _DISPLACED_HELP.format(numbers=", ".join(f"#{n}" for n in displaced)),
-        )
+        log.error("%s", _DISPLACED_HELP.format(numbers=", ".join(f"#{n}" for n in displaced)))
     if forks:
-        log.log(
-            logging.WARNING if gate.observe else logging.ERROR,
-            "%s", _FORKS_HELP.format(numbers=", ".join(f"#{n}" for n in forks)),
-        )
+        log.error("%s", _FORKS_HELP.format(numbers=", ".join(f"#{n}" for n in forks)))
     tampered = _note_tampering(getattr(unreplied_report, "tampering", False), log, report)
     fail_on_tamper = (
         isinstance(settings, Settings) and settings.get_str("tamper_check") == "fail"
@@ -2066,7 +2062,7 @@ def _run_replies(
         )
     _exit(report, decide_exit(ExitInputs(
         mode="replies", blocking_unanswered=unreplied, tampered=fail_on_tamper,
-        withheld=len(set(withheld) | set(displaced) | set(forks)), observe=gate.observe,
+        withheld=len(withheld), displaced=len(set(displaced) | set(forks)), observe=gate.observe,
     )), always=True)
 
 

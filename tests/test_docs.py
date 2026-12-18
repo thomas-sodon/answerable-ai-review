@@ -616,3 +616,14 @@ class TestForkRecipe:
             flat = " ".join(text.split())
             assert "count again once its workflow runs again" not in flat, name
             assert "a commit that makes the heads differ ends it" not in flat, name
+
+    def test_observe_does_not_relax_a_fork_beside_a_pr_from_this_repository(self) -> None:
+        reference = " ".join(DOCS["docs/REFERENCE.md"].split())
+        bullet = reference[reference.index("- `observe` (`observe`):"):reference.index("- `on_error` (`on-error`):")]
+        assert "So, in replies mode, does a pull request from a fork at the same head commit" in bullet
+        policy = reference[reference.index("**Same head commit.**"):]
+        policy = policy[:policy.index("This is always on.")]
+        assert "whichever event runs it, `observe` or not" in policy
+        replies = reference[reference.index("| `--mode replies` |"):]
+        replies = replies[:replies.index("| `merge_group` event")]
+        assert "a pull request from a fork beside one from this repository still does" in replies
