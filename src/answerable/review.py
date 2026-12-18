@@ -1946,7 +1946,7 @@ class ReviewResult:
     (:mod:`answerable.caps`), whose findings or threads were kept as they
     were, and ``dispute check`` when the fix check's context budget left a
     dispute out, or it stopped at a cap with a dispute shown, while someone
-    was past the permission budget
+    was past the permission budget and the budget may be why
     (:meth:`PRReviewer._check_fixed_candidates`), which fails the run
     whatever ``fail-on-incomplete`` says; ``unreviewed`` names the
     files the size limits left out or cut short.  ``suppressed`` holds the verified findings the noise settings
@@ -5163,8 +5163,8 @@ class PRReviewer:
         :meth:`_effectively_open`), so anyone with 50 accounts can neither
         keep a dispute from being judged nor void its rejection; nor, with
         theirs, crowd one out of the fix check's context budget and pass, as
-        the reviewer's threads are shown first then and one left out fails
-        the review (:meth:`_check_fixed`).  Without
+        the reviewer's threads are shown first then and one the budget may
+        have left out fails the review (:meth:`_check_fixed_candidates`).  Without
         it, the acceptance's reading, anything of theirs stops the dispute
         from being accepted.
         """
@@ -5279,7 +5279,7 @@ class PRReviewer:
 
     def _format_fix_candidates(
         self, threads: list[ReviewThread], disputes: Mapping[str, tuple[str, ...]] | None = None,
-        key: str = "",
+        key: str = "", *, log: bool = True,
     ) -> tuple[str, list[tuple[ReviewThread, str | None]]]:
         """Render *threads* for the fix-check prompt; return the text and the
         entries shown, as ``(thread, dispute)``.
@@ -5295,8 +5295,9 @@ class PRReviewer:
         is clipped to :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; entries past the budget are left out and
         their threads stay open, their disputes standing (which fails the
-        review once anyone is past the permission budget:
-        :meth:`_check_fixed_candidates`).  Each heading is
+        review when the permission budget may have changed what was left
+        out: :meth:`_check_fixed_candidates`).  Without *log* nothing is
+        logged.  Each heading is
         Answerable's; the thread's place and text are in a fence below it.
         """
         key = key or secrets.token_hex(4)
@@ -5323,6 +5324,8 @@ class PRReviewer:
                 dispute=dispute, dispute_key=key,
             )
             if total + len(block) > _DEDUPE_TOTAL_CHARS and shown:
+                if not log:
+                    break
                 logger.warning(
                     "Fix-check context budget reached; leaving %d of %d open "
                     "thread(s) unchecked and %d dispute(s) unjudged",
@@ -5412,7 +5415,9 @@ class PRReviewer:
         (a dispute past the budget brings in a thread anyone started, so such
         threads can't crowd the reviewer's out), and a dispute the context
         budget leaves out, or a session cap with any dispute shown, makes the
-        review incomplete (``dispute check``), which fails the run (X5;
+        review incomplete (``dispute check``) where the budget may be why
+        (:meth:`_check_fixed_candidates`, against the least 0.3.0's check
+        would have been given), which fails the run (X5;
         :func:`~answerable.gate.decide_exit`).  Within the budget the threads
         keep their order, as in 0.3.0.
 
@@ -5452,7 +5457,16 @@ class PRReviewer:
                 if t.thread_id not in claimed and self._is_fix_candidate(t, ctx)
             }
             candidates = [t for t in threads if t.thread_id in fixable or t.thread_id in disputes]
+            floor: tuple[list[ReviewThread], dict[str, tuple[str, ...]]] | None = None
             if self._answerers.past_budget:
+                # The least 0.3.0's fix check would have been given, in its
+                # order: no one past the budget disputes, and anything of
+                # theirs ends a dispute.  What the budget changed is told
+                # from it (_check_fixed_candidates).
+                least = {
+                    t.thread_id: ds for t in candidates if (ds := self._disputes_to_judge(t, ctx, stands=False))
+                }
+                floor = ([t for t in candidates if t.thread_id in fixable or t.thread_id in least], least)
                 # A dispute past the budget brings in a thread anyone started,
                 # so those can't crowd the reviewer's own out (X5).
                 candidates.sort(key=lambda t: not ctx.is_reviewer_item(t.root_by))
@@ -5465,7 +5479,9 @@ class PRReviewer:
         if not candidates:
             return
         if shards is None:
-            await self._check_fixed_candidates(result, info, truncated_diff, candidates, disputes, fixable)
+            await self._check_fixed_candidates(
+                result, info, truncated_diff, candidates, disputes, fixable, floor=floor,
+            )
             return
 
         lines = [self._parse_diff_lines(shard_diff) for shard_diff, _ in shards]
@@ -5480,7 +5496,9 @@ class PRReviewer:
         parts = [ReviewResult() for _ in shards]
         share = sum(1 for threads in routed if threads)
         await asyncio.gather(*(
-            self._check_fixed_candidates(part, info, shard_diff, threads, disputes, fixable, share=share)
+            self._check_fixed_candidates(
+                part, info, shard_diff, threads, disputes, fixable, share=share, floor=floor,
+            )
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
         ))
@@ -5499,6 +5517,7 @@ class PRReviewer:
         fixable: set[str] | None = None,
         *,
         share: int = 1,
+        floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]] | None = None,
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
@@ -5508,29 +5527,46 @@ class PRReviewer:
         thread's first (:meth:`_format_fix_candidates`).  A session cap
         resolves nothing and marks the result incomplete (``fix check``).
 
-        Once anyone is past the run's permission budget, a dispute the
-        context budget leaves out makes it incomplete too (``dispute
-        check``), and so does a session cap with any dispute shown: their
-        disputes are judged as well (X5), each as an entry of its own, and may
-        be what filled the context budget or made the session reach the cap,
-        so a dispute left unjudged may be the one the reply check counts, and
-        the run fails (:func:`~answerable.gate.decide_exit`).  Within the
-        budget a dispute left out stands unjudged, as in 0.3.0, and a cap
-        only warns, as for any pass after the review.
+        Once anyone is past the run's permission budget, their disputes are
+        judged as well (X5), each as an entry of its own, and the reviewer's
+        threads go first, so the budget may change what the context budget
+        leaves out and what the session is given: a dispute left unjudged
+        then may be the one the reply check counts.  *floor* is the least
+        0.3.0's fix check would have been given (:meth:`_check_fixed`: its
+        threads in 0.3.0's order, and the disputes no one past the budget
+        keeps standing, at most one a thread).  A dispute the context budget
+        leaves out makes the result incomplete (``dispute check``) when it
+        stands only by a reading of someone past the budget (it is not
+        *floor*'s), or when *floor* laid out alone shows it, as 0.3.0 might
+        have; and a session cap with any dispute shown does when the entries
+        shown are not the ones *floor* shows.  The run then fails
+        (:func:`~answerable.gate.decide_exit`).  Otherwise the budget changed
+        nothing the fix check was given, and as within it a dispute left out
+        stands unjudged, as in 0.3.0, and a cap only warns, as for any pass
+        after the review.  Without *floor* past the budget, every dispute
+        left out, and any cap with a dispute shown, makes it incomplete.
         """
         disputes = disputes or {}
         if fixable is None:
             fixable = {t.thread_id for t in candidates}
         key = secrets.token_hex(4)
         thread_text, shown = self._format_fix_candidates(candidates, disputes, key)
-        left_out = sum(len(disputes.get(t.thread_id, ())) for t in candidates) - sum(
-            1 for _, dispute in shown if dispute is not None
-        )
-        if left_out and self._answerers.past_budget:
+        past = self._answerers.past_budget
+        least = self._floor_shown(candidates, floor, key) if past else None
+        judged = {(t.thread_id, d) for t, d in shown if d is not None}
+        unjudged = [
+            (t, d) for t in candidates for d in disputes.get(t.thread_id, ())
+            if (t.thread_id, d) not in judged
+            and past and (
+                floor is None or least is None
+                or d not in floor[1].get(t.thread_id, ()) or (t.thread_id, d) in least
+            )
+        ]
+        if unjudged:
             logger.warning(
                 "Someone was past the permission budget, so the %d dispute(s) the "
                 "fix check's context budget left out make the review incomplete",
-                left_out,
+                len(unjudged),
             )
             result.incomplete.append("dispute check")
         # No title or description: the check needs neither (rule S4).
@@ -5552,7 +5588,8 @@ class PRReviewer:
             )
             result.incomplete.append("fix check")
             if (
-                self._answerers.past_budget and any(d is not None for _, d in shown)
+                past and any(d is not None for _, d in shown)
+                and (least is None or {(t.thread_id, d) for t, d in shown} != least)
                 and "dispute check" not in result.incomplete
             ):
                 logger.warning(
@@ -5615,6 +5652,23 @@ class PRReviewer:
                 )
         result.fixed.extend(e for e in fixed if e.thread.thread_id not in contradicted)
         result.rejected.extend(rejected)
+
+    def _floor_shown(
+        self, candidates: list[ReviewThread],
+        floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]] | None, key: str,
+    ) -> set[tuple[str, str | None]] | None:
+        """The entries ``(thread ID, dispute)`` the fix check's context budget
+        shows when *floor*'s threads among *candidates* are laid out alone,
+        in its order, with its disputes (:meth:`_check_fixed_candidates`):
+        at least what 0.3.0's fix check would have shown of them.  ``None``
+        without *floor*."""
+        if floor is None:
+            return None
+        ids = {t.thread_id for t in candidates}
+        _, shown = self._format_fix_candidates(
+            [t for t in floor[0] if t.thread_id in ids], floor[1], key, log=False,
+        )
+        return {(t.thread_id, d) for t, d in shown}
 
     def _resolve_fixed_threads(
         self,

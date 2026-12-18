@@ -178,7 +178,10 @@ the threads it was shown, also adds `dispute check`, as when its context
 budget leaves a dispute out, and that fails the review whatever
 `fail-on-incomplete` says ([Gate policy](#gate-policy)). The disputes of people past the budget are shown
 too, each as an entry of its own, and may be what made the session reach the
-cap, while the disputes it did not check still answer their threads.
+cap, while the disputes it did not check still answer their threads. When the
+check was shown the same threads and disputes it would be shown if no one past
+the budget had disputed or kept a dispute standing, in the usual order, the
+budget changed nothing and the cap only warns, as within the budget.
 
 ## Providers and gateways
 
@@ -1013,13 +1016,19 @@ candidate.
   Threads past the 60,000-character context budget are not checked and stay
   open, and their disputes stand unchecked. Once someone is past the
   [50-person budget](#who-can-answer) this run, the threads the reviewer
-  started go first, and a dispute left out that way, or a fix check stopped
-  at a [session cap](#models-effort-and-caps) with a dispute shown, makes the
-  review incomplete (`dispute check` in `incomplete_passes`) and fails it
-  (`failed-incomplete`, even beside blocking findings posted), whatever
-  `fail-on-incomplete` says: their disputes, checked too, may be what filled
-  it or made the session reach the cap, and a dispute left unchecked still
-  answers its thread.
+  started go first, and their disputes, checked too, may be what filled the
+  context budget or made the session reach a
+  [session cap](#models-effort-and-caps), while a dispute left unchecked still
+  answers its thread. So the review is incomplete (`dispute check` in
+  `incomplete_passes`) and fails (`failed-incomplete`, even beside blocking
+  findings posted), whatever `fail-on-incomplete` says, when the budget may be
+  why a dispute went unchecked: a dispute left out stands only because someone
+  past the budget is read as unable to end it (it is theirs, or something of
+  theirs after it would end it), or would be checked in the usual order if no
+  one past the budget had disputed or kept a dispute standing; or a fix check
+  stopped at a cap with a dispute shown was shown anything else than it would
+  be then. Otherwise a dispute left out stands unchecked, and a cap only
+  warns, as within the budget.
 - At posting time each thread is re-checked. It is skipped if it is gone,
   resolved (a disputed one: by someone who can answer), now issue-linked,
   matched by a finding in the same way (unless disputed), or has
@@ -1103,11 +1112,13 @@ thread gets *Dispute not accepted* and stays open, even if the check also called
 it fixed or another of them right. Each further one is shown to the check as
 an entry of its own, after every thread's first, and the threads the reviewer
 started come before anyone else's, which a dispute of theirs can bring in. If
-the 60,000-character context budget leaves out any dispute while someone is
-past the 50, or the fix check stops at a
-[session cap](#models-effort-and-caps) with any dispute shown, the review is
-incomplete (`dispute check`) and fails, even without
-[`fail-on-incomplete`](#gate-policy). A disputed thread is checked even
+the 60,000-character context budget leaves out a dispute while someone is past
+the 50, or the fix check stops at a [session cap](#models-effort-and-caps) with
+a dispute shown, and the budget may be why (see
+[Resolve fixed threads](#resolve-fixed-threads)), the review is incomplete
+(`dispute check`) and fails, even without
+[`fail-on-incomplete`](#gate-policy). Where it changed nothing the check was
+given, a dispute left out stands unchecked and a cap only warns, as in 0.3.0. A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -2078,8 +2089,8 @@ found again reopens a thread of the reviewer's that they resolved. Where that
 would itself let a finding through, it goes the other way. Nothing of theirs
 keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
 accepted* from being posted, and a dispute of theirs is checked too, beside the
-one before it (if the check's context budget leaves any dispute out then, the
-review fails); but no dispute is accepted after anything of theirs, and their reply or note keeps a
+one before it (if the check's context budget leaves a dispute out then, and
+the budget may be why, the review fails); but no dispute is accepted after anything of theirs, and their reply or note keeps a
 *Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
 a bug found again there is raised again.
 
@@ -2264,7 +2275,7 @@ review:
 | `models` | Models that served the sessions, as Claude Code reports them, sorted |
 | `fallback_sessions` | Sessions the configured model didn't serve, or `fallback_model` served in part |
 | `session_caps` | Sessions stopped, or not started, by each cap: `turns`, `budget`, `timeout` |
-| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out, or the fix check stopped at a cap with a dispute shown, while someone was [past the 50-person budget](#who-can-answer), which fails the review |
+| `incomplete_passes` | Passes after the review that stopped at a cap: `verification`, `dedupe`, `fix check`; and `dispute check` when the fix check's context budget left a dispute out, or the fix check stopped at a cap with a dispute shown, while someone was [past the 50-person budget](#who-can-answer) and the budget may be why ([Resolve fixed threads](#resolve-fixed-threads)), which fails the review |
 | `instructions` | What the [team instructions](#team-instructions-and-context) held, by setting name: `review_instructions`, `instructions_file`, `path_instructions`, `exclusions`, `learnings_file`, `agent_guidelines`, `context_paths`, `language`, `linters` |
 | `refuted_by_rule` | Refutations citing each exclusion or learning, by id |
 | `suppressed` | Findings the [noise settings](#findings-and-noise) held back, by reason: `min-severity`, `min-confidence`, `ignore-categories`, `pre-existing` |

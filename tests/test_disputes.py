@@ -120,11 +120,14 @@ def _run(
     posted = reviewer.post_review(
         1, result.findings, result.summary, diff=DIFF, fixed=result.fixed, rejected=result.rejected,
     )
-    prompts = [
-        re.sub(r"(</?untrusted-)[0-9a-f]+", r"\1N", re.sub(r" \[[0-9a-f]{8}\]", " [key]", c.kwargs["prompt"]))
-        for c in query.await_args_list
-    ]
+    prompts = [_prompt(c) for c in query.await_args_list]
     return result, posted, prompts[1].split("## Open review threads")[1] if len(prompts) > 1 else ""
+
+
+def _prompt(call: Any) -> str:
+    """The prompt of a session *call*, with its fence and dispute keys
+    written as ``N`` and ``[key]``, as :func:`_shown` writes them."""
+    return re.sub(r"(</?untrusted-)[0-9a-f]+", r"\1N", re.sub(r" \[[0-9a-f]{8}\]", " [key]", call.kwargs["prompt"]))
 
 
 def _shown(text: str, n: int = 0) -> str:
@@ -1695,6 +1698,79 @@ def test_a_fix_check_stopped_at_a_cap_with_no_dispute_shown_only_warns_past_the_
         query.side_effect = [_answer({"summary": "s", "findings": []}), SessionCapError("budget")]
         result = asyncio.run(reviewer.review(1))
     assert reviewer._answerers.past_budget
+    assert result.incomplete == ["fix check"]
+    assert _gate(result) == (0, Result.PASSED)
+
+
+def _fixed_by_many(n: int, *, long: bool = True) -> list[dict[str, Any]]:
+    """*n* open finding threads of the reviewer's, B0 first, each answered
+    "Fixed in" by a different person who can't answer (c0, c1, ...).  On B0
+    lead, who can, said so first, so the run reads lead early and everyone
+    from c49 on is past the budget, each with a reply that disputes nothing."""
+    threads = [{
+        "id": f"B{i}", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+        "comments": {"nodes": [
+            {"databaseId": 300 + i, "path": "c.py", "line": i + 1,
+             "body": f"\U0001f41b **Bug {i}**\n\n" + ("y" * 1900 if long else "short"),
+             "author": _author("reviewer[bot]")},
+            {"body": "Fixed in abc1234", "author": _author(f"c{i}")},
+        ]},
+    } for i in range(n)]
+    threads[0]["comments"]["nodes"].insert(1, {"body": "Fixed in 1234abc", "author": _author("lead")})
+    return threads
+
+
+@pytest.mark.parametrize("where", ["last", "reordered"])
+def test_a_busy_fix_check_past_the_budget_fails_only_where_the_budget_changed_what_it_left_out(where: str) -> None:
+    # 55 long threads of the reviewer's, each with a "Fixed in" by someone
+    # different who can't answer, fill the context budget; lead's honest
+    # dispute, read within the budget, comes after them ("last").  Those
+    # past the budget dispute nothing, so either reading of them shows the
+    # fix check what 0.3.0 would: lead's dispute is left out and stands
+    # unjudged, and the review passes.  It used to fail on every run (B1).
+    # "reordered": lead's dispute is on a finding-shaped thread someone else
+    # started, which 0.3.0's order shows first; past the budget the
+    # reviewer's threads go first and push it out, so the review fails.
+    busy = _fixed_by_many(55)
+    node = _node(("lead", SHORT), by="dev" if where == "reordered" else "reviewer[bot]")
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [node, *busy] if where == "reordered" else [*busy, node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": []}),
+            _answer({"verdicts": [{"id": i, "verdict": "unsure", "reason": ""} for i in range(56)]}),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
+    assert SHORT not in query.await_args_list[1].kwargs["prompt"]
+    assert result.rejected == []
+    if where == "last":
+        assert result.incomplete == []
+        assert _gate(result) == (0, Result.PASSED)
+        assert _why(host) is None  # lead's dispute answers T1, as in 0.3.0
+    else:
+        assert result.incomplete == ["dispute check"]
+        assert _gate(result) == (1, Result.FAILED_INCOMPLETE)
+
+
+def test_a_fix_check_stopped_at_a_cap_past_the_budget_only_warns_when_the_budget_changed_nothing() -> None:
+    # 55 short threads of the reviewer's, each with a "Fixed in" by someone
+    # different who can't answer, then lead's dispute, read within the
+    # budget, all shown.  Those past the budget dispute nothing, so the fix
+    # check was shown what 0.3.0 would; stopped at a cap, the review warns
+    # and passes, as in 0.3.0.  It used to fail (B1).
+    node = _node(("lead", SHORT))
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [*_fixed_by_many(55, long=False), node]
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "none"
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), SessionCapError("turns", "after 10 turn(s)")]
+        result = asyncio.run(reviewer.review(1))
+    assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
+    assert _shown(SHORT, 55) in _prompt(query.await_args_list[1])
     assert result.incomplete == ["fix check"]
     assert _gate(result) == (0, Result.PASSED)
 
