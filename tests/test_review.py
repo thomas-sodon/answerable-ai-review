@@ -2463,6 +2463,36 @@ def test_an_explicit_reference_keeps_the_thread_out_of_the_fix_check(reply: str)
     assert reviewer._link_keeps_open(_make_thread(), ctx) is False
 
 
+_PERSISTS = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nstill there"
+
+
+@pytest.mark.parametrize(("replies", "kept"), [
+    # A link from anyone keeps the thread out once the reviewer has had its
+    # say; one posted before its latest "defect persists" reply does not
+    # (L_keep's exception, D4): the reviewer raised the finding past it.
+    pytest.param([(_PERSISTS, REVIEWER), ("See #42.", OUTSIDER)], True, id="mention-after"),
+    pytest.param([(_PERSISTS, REVIEWER), ("Tracked in #42", PR_AUTHOR)], True, id="pr-authors-link-after"),
+    pytest.param([("See #42.", OUTSIDER), (_PERSISTS, REVIEWER)], False, id="mention-before"),
+    pytest.param([("Tracked in #42", MAINTAINER), (_PERSISTS, REVIEWER)], False, id="writers-link-before"),
+    pytest.param(
+        [("Tracked in #42", MAINTAINER), (_PERSISTS, REVIEWER), ("Fixed by #43", OUTSIDER)], True,
+        id="before-and-after",
+    ),
+    # Only the reviewer's own "defect persists" moves the line; a copy does not.
+    pytest.param([("See #42.", OUTSIDER), (_PERSISTS, OUTSIDER)], True, id="before-a-copy"),
+    # The reviewer's own escalation reply keeps it out wherever it is.
+    pytest.param([("Tracked in #42 \u2014 escalated", REVIEWER), (_PERSISTS, REVIEWER)], True, id="own-link-before"),
+])
+def test_a_link_keeps_the_thread_out_of_the_fix_check_only_after_the_last_persists(
+    replies: list[tuple[str, Actor]], kept: bool,
+) -> None:
+    reviewer = _reviewer()
+    thread = _make_thread()
+    for body, by in replies:
+        thread.add_reply(body, written(by))
+    assert reviewer._link_keeps_open(thread, reviewer._trust_context(10)) is kept
+
+
 @pytest.mark.parametrize("reply", [
     "#42",
     "This is the same as #42 I think",
