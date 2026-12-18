@@ -3160,7 +3160,7 @@ class PRReviewer:
         who: Actor | str = thread.resolver if thread.resolver is not None else thread.resolved_by
         return self._answerers(who, strict=strict, raises=raises)
 
-    def _effectively_open(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+    def _effectively_open(self, thread: ReviewThread, ctx: TrustContext, *, strict: bool = True) -> bool:
         """Whether resolved *thread* was answered before someone who can't
         answer resolved it (0.3.0's ``_answer_stands``).
 
@@ -3170,10 +3170,11 @@ class PRReviewer:
         fix check as on the open thread (:meth:`_dispute_to_judge`), and one
         the fix check leaves standing escalates a finding found again as
         there (:meth:`_escalates`).  A resolver whose permission is unread
-        counts (the thread reopens), and so does an answer that cannot be
-        read.
+        counts (the thread reopens) when *strict*, as it does everywhere but
+        the posting-time check of a rejection (:meth:`_judged_dispute_stands`);
+        an answer that cannot be read counts either way.
         """
-        if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True):
+        if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=strict):
             return False
         try:
             return self._is_audited(thread) and self._unanswered_reason(thread, ctx) is None
@@ -5026,7 +5027,9 @@ class PRReviewer:
             for body, by, login in _replies_with_logins(thread)
         )
 
-    def _standing_dispute(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+    def _standing_dispute(
+        self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
+    ) -> str | None:
         """Return the reply that answers *thread* by disputing it
         (:func:`_states_dispute`), or ``None``.
 
@@ -5034,37 +5037,55 @@ class PRReviewer:
         answer, as in :meth:`_unanswered_reason`, so a dispute is judged
         once: the reviewer's own reply comes after it.  ``None`` too if it
         can't be read whether that person may answer: an older dispute may
-        not stand any more (:meth:`_dispute_in`).
+        not stand any more (:meth:`_dispute_in`; not *strict*, only someone
+        whose permission was read).
         """
-        return self._dispute_in(_replies_with_logins(thread), self._ctx_or_any(ctx))
+        return self._dispute_in(_replies_with_logins(thread), self._ctx_or_any(ctx), strict=strict)
 
     def _dispute_in(
-        self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext,
+        self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext, *, strict: bool = True,
     ) -> str | None:
         """:meth:`_standing_dispute` after *replies*, as ``(body, by, login)``.
 
         Newest first: a note of the reviewer's (:meth:`_is_reviewer_note`,
-        an unread permission counting) comes after any older dispute, so
-        there is none; anyone else's copy of one is passed over.  The first
-        reply that answers or reopens (:func:`_read_reply`), by someone who
-        can answer or whose permission is unread (:meth:`_takes`), decides:
-        it is the dispute when it states one (:func:`_states_dispute`) and
-        it counts (:meth:`~answerable.answers.CanAnswer.counts`: an unread
-        permission does not, nor an edit by someone who can't answer).
+        an unread permission counting when *strict*) comes after any older
+        dispute, so there is none; anyone else's copy of one is passed over.
+        The first reply that answers or reopens (:func:`_read_reply`), by
+        someone who can answer or, when *strict*, whose permission is unread
+        (:meth:`_takes`), decides: it is the dispute when it states one
+        (:func:`_states_dispute`) and it counts
+        (:meth:`~answerable.answers.CanAnswer.counts`: an unread permission
+        does not, nor an edit by someone who can't answer).  Without *strict*
+        (:meth:`_judged_dispute_stands` for a rejection) an answer decides
+        only when it counts and a reopen only when its author can answer,
+        as the reply check reads them (:meth:`_unanswered_reason`, with its
+        own budget): anyone else's is passed over.
         """
         for body, by, login in reversed(replies):
             if body.startswith(_REVIEWER_NOTE_MARKERS):
-                if self._is_reviewer_note(body, by, ctx, strict=True, login=login):
+                if self._is_reviewer_note(body, by, ctx, strict=strict, login=login):
                     return None
                 continue
             said = _read_reply(body)
-            if said in (REPLY_ANSWERS, REPLY_REOPENS) and self._takes(by, login):
+            if said not in (REPLY_ANSWERS, REPLY_REOPENS):
+                continue
+            if strict:
+                decides = self._takes(by, login)
+            elif by.author is None and login:
+                decides = self._answerers(login, strict=False)
+            elif said == REPLY_ANSWERS:
+                decides = self._answerers.counts(by)
+            else:
+                decides = self._answerers(by.author, strict=False)
+            if decides:
                 if said == REPLY_ANSWERS and _states_dispute(body) and self._answerers.counts(by):
                     return body
                 return None
         return None
 
-    def _dispute_to_judge(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+    def _dispute_to_judge(
+        self, thread: ReviewThread, ctx: TrustContext | None = None, *, strict: bool = True,
+    ) -> str | None:
         """Return the dispute on open *thread* that the fix check is to judge, or ``None``.
 
         Unlike :meth:`_is_fix_candidate`, on any thread whose root is shaped
@@ -5080,18 +5101,23 @@ class PRReviewer:
         (:meth:`_thread_has_issue_link`, an unread permission counting),
         whose links are read only once a dispute stands.  One too long to
         show whole (:data:`_DISPUTE_CHARS`) stands unjudged.
+
+        Not *strict* (:meth:`_judged_dispute_stands`, for a rejection), a
+        reply, resolve or issue link by someone whose permission is unread
+        counts as one by someone who can't answer, as in the reply check:
+        it does not end the dispute.  The scope above stays as it is.
         """
         ctx = self._ctx_or_any(ctx)
         if not thread.thread_id:
             return None
         if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx)):
             return None
-        dispute = self._standing_dispute(thread, ctx)
+        dispute = self._standing_dispute(thread, ctx, strict=strict)
         if not dispute or len(dispute) > _DISPUTE_CHARS:
             return None
-        if thread.is_resolved and not self._effectively_open(thread, ctx):
+        if thread.is_resolved and not self._effectively_open(thread, ctx, strict=strict):
             return None
-        if self._thread_has_issue_link(thread, unread=True):
+        if self._thread_has_issue_link(thread, unread=strict):
             return None
         return dispute
 
@@ -5587,7 +5613,9 @@ class PRReviewer:
             resolved.append(thread)
         return resolved, unresolvable
 
-    def _judged_dispute_stands(self, entry: FixedThread, thread: ReviewThread, ctx: TrustContext) -> bool:
+    def _judged_dispute_stands(
+        self, entry: FixedThread, thread: ReviewThread, ctx: TrustContext, *, strict: bool = True,
+    ) -> bool:
         """Whether the dispute the fix check judged on *entry* still stands on
         *thread*, the same thread fetched at posting time.
 
@@ -5599,9 +5627,16 @@ class PRReviewer:
         who can't answer, and an edit to one, do not: the thread counts as
         judged this run (:attr:`_judged_threads`), so nothing else would act
         on it, and anyone who can comment could otherwise void the verdict.
+
+        Someone whose permission is unread (past the run's budget, or a
+        failed lookup) voids it only when *strict*, as for an accepted
+        dispute, whose resolve relaxes.  A rejection passes strict=False:
+        the reply check, with its own budget, reads them and passes over
+        what they did if they can't answer, so it still counts the dispute;
+        otherwise 50 accounts could void the rejection.
         """
         judged = entry.dispute if entry.dispute is not None else self._dispute_to_judge(entry.thread, ctx)
-        now = self._dispute_to_judge(thread, ctx)
+        now = self._dispute_to_judge(thread, ctx, strict=strict)
         return now is not None and now == judged
 
     def _reject_disputes(
@@ -5612,11 +5647,13 @@ class PRReviewer:
 
         Each is looked up again in the freshly fetched *threads*, as in
         :meth:`_resolve_fixed_threads`, and skipped if it is gone or the
-        dispute judged no longer stands (:meth:`_judged_dispute_stands`).
+        dispute judged no longer stands (:meth:`_judged_dispute_stands`,
+        where someone whose permission is unread changes nothing).
         Returns the threads replied on; after a failed reply the dispute
         stands until the next run.  One that someone who can't answer
         resolved (:meth:`_dispute_to_judge`) is unresolved after the reply,
-        as the open thread it was.
+        as the open thread it was; one resolved by someone whose permission
+        is unread is left resolved, as it may be a person who can answer.
         """
         if not rejected:
             return []
@@ -5626,7 +5663,7 @@ class PRReviewer:
         for entry in rejected:
             thread = by_id.get(entry.thread.thread_id)
             title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
-            if thread is None or not self._judged_dispute_stands(entry, thread, ctx):
+            if thread is None or not self._judged_dispute_stands(entry, thread, ctx, strict=False):
                 logger.info(
                     "Not replying to the dispute of '%s' in %s — the thread changed since",
                     title, entry.thread.path,
@@ -5656,7 +5693,16 @@ class PRReviewer:
             done.append(thread)
             # Resolved by someone who can't answer (_dispute_to_judge): the
             # thread is the open one it was, and now needs an answer again.
-            if thread.is_resolved:
+            # A resolver whose permission is unread keeps the resolve: the
+            # reply check reads them, and the rejection after it fails the
+            # thread unless they can answer.
+            if thread.is_resolved and self._resolver_answers(thread, ctx, strict=True):
+                logger.info(
+                    "Replied to the dispute of '%s' in %s; left it resolved, as the "
+                    "permission of whoever resolved it was not read",
+                    title, thread.path,
+                )
+            elif thread.is_resolved:
                 if self._host.unresolve_review_thread(thread.thread_id):
                     thread.is_resolved, thread.resolved_by, thread.resolver = False, "", None
                 else:

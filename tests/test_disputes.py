@@ -1040,3 +1040,63 @@ def test_an_edited_take_back_still_takes_an_accepted_dispute_back() -> None:
     node["comments"]["nodes"][3].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author("stranger"))
     _, posted, _ = _run(_host(node), finding=BUG)
     assert len(posted.reopened) == 1
+
+
+def _puppets(n: int) -> tuple[dict[str, Any], MagicMock]:
+    """dev's wrong dispute on the reviewer's thread T1, then *n* "Fixed in"
+    replies by people who can't answer.  dev answered another thread first,
+    so the replies check reads dev before any of them."""
+    node = _node(("dev", DISPUTE))
+    node["comments"]["nodes"] += [{"body": "Fixed in abc1234", "author": _author(f"p{i}")} for i in range(n)]
+    other = {
+        "id": "T0", "isResolved": False, "isOutdated": False, "resolvedBy": None,
+        "comments": {"nodes": [
+            {"databaseId": 7, "path": "b.py", "line": 9, "body": "\U0001f41b **Other bug**\n\nx",
+             "author": _author("reviewer[bot]")},
+            {"body": "Fixed in abc1234", "author": _author("dev")},
+        ]},
+    }
+    host = _host(node)
+    host.get_pr_review_threads.return_value = [other, node]
+    host.get_permission.side_effect = lambda login: "write" if login == "dev" else "none"
+    return node, host
+
+
+@pytest.mark.parametrize(("late", "finding"), [
+    ("Fixed in abc1234", BUG), ("Reopened: it is back", BUG), ("Tracked in #12.", BUG), ("resolve", None),
+])
+def test_past_the_budget_a_late_change_leaves_a_rejection_standing(late: str, finding: dict[str, Any] | None) -> None:
+    # The review run reads dev and 49 people who can't answer, so whoever
+    # comments while it runs is past its budget.  The reply check reads them
+    # (its own budget) and counts dev's dispute: the rejection must still be
+    # posted, or anyone with 50 accounts could void it.
+    node, host = _puppets(MAX_PERMISSION_LOOKUPS - 1)
+
+    def comment() -> None:
+        if late == "resolve":
+            node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "late"})
+        else:
+            node["comments"]["nodes"].append({"body": late, "author": _author("late")})
+
+    present = {"id": 0, "verdict": "present", "reason": ""}  # T0
+    _, posted, _ = _run(host, present, dict(WRONG, id=1), finding=finding, between=comment)
+    assert [t.thread_id for t in posted.rejected] == ["T1"]
+    assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
+    assert node["isResolved"] is (late == "resolve")  # not unresolved over someone it did not read
+    assert _why(host) is not None
+
+
+@pytest.mark.parametrize("late", ["Fixed in abc1234", "Reopened: it is back", "Tracked in #12.", "resolve"])
+def test_past_the_budget_a_late_change_still_stops_an_accepted_dispute(late: str) -> None:
+    # Resolving relaxes: anything from someone whose permission is unread
+    # may be an answer, so the reviewer leaves the thread as it is.
+    node, host = _puppets(MAX_PERMISSION_LOOKUPS - 1)
+
+    def comment() -> None:
+        if late == "resolve":
+            node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "late"})
+        else:
+            node["comments"]["nodes"].append({"body": late, "author": _author("late")})
+
+    _, posted, _ = _run(host, {"id": 0, "verdict": "present", "reason": ""}, dict(RIGHT, id=1), between=comment)
+    assert (posted.resolved, _notes(host)) == ([], [])

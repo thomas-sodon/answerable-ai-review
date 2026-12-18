@@ -1064,9 +1064,15 @@ last disputes are checked. The check's verdict is acted on unless the dispute
 changed while the review ran: someone who can answer answered, reopened or
 resolved the thread, or the dispute was edited or deleted. Any other reply,
 such as a thank-you or anything from someone who can't answer, doesn't stop it.
-A disputed thread is checked even if a finding from this
-run matches it, as the review may not have known the reason. A dispute of a
-[finding without a thread](#findings-without-a-thread) isn't checked.
+For *Dispute not accepted*, that includes anyone whose permission the review
+didn't read ([past 50 people](#who-can-answer), or a failed lookup): the reply
+check reads them and still counts the dispute if they can't answer. A thread
+such a person resolved gets the reply and stays resolved, and the reply check
+fails unless their resolve [answers](#what-counts-as-answered) it. *Dispute
+accepted* isn't posted after a change by them. A disputed thread is checked even
+if a finding from this run matches it, as the review may not have known the
+reason. A dispute of a [finding without a thread](#findings-without-a-thread)
+isn't checked.
 
 ## Diff sharding
 
