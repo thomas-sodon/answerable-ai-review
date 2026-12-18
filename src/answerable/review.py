@@ -5797,8 +5797,11 @@ class PRReviewer:
         where nothing by someone past the run's budget changes anything,
         and an answer, reopen, note, link or resolve by someone whose lookup
         failed does, as in 0.3.0).  Returns the threads replied on, each once however
-        many of its disputes were judged wrong; after a failed reply the
-        dispute stands until the next run.  One that someone who can't
+        many of its disputes were judged wrong.  A thread gets one try per
+        run, as in 0.3.0: after a failed reply the dispute stands until the
+        next run, and no other dispute of the thread judged wrong is replied
+        to, as GitHub may have posted the reply all the same (a timeout or a
+        502 after the write).  One that someone who can't
         answer resolved (:meth:`_dispute_to_judge`) is unresolved after the
         reply, as the open thread it was, and so is one resolved by someone
         past the run's budget, who counts as someone who can't answer (X5).
@@ -5808,11 +5811,14 @@ class PRReviewer:
         by_id = {t.thread_id: t for t in threads}
         ctx = self._trust_context(pr_number)
         done: list[ReviewThread] = []
+        # One reply per thread: once tried, a thread's other disputes judged
+        # wrong are not, as a failed reply may have been posted all the same.
+        tried: set[str] = set()
         for entry in rejected:
             thread = by_id.get(entry.thread.thread_id)
             title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
-            if thread is not None and any(t is thread for t in done):
-                continue  # one reply already says so
+            if thread is not None and thread.thread_id in tried:
+                continue  # one reply already says so, or will on the next run
             if thread is None or not self._judged_dispute_stands(entry, thread, ctx, stands=True):
                 logger.info(
                     "Not replying to the dispute of '%s' in %s — the thread changed since",
@@ -5826,6 +5832,7 @@ class PRReviewer:
                 self.output_policy.reclean, one_line=False,
             ))
             _check_postable(reply_body)
+            tried.add(thread.thread_id)
             try:
                 replied = self._host.reply_to_review_comment(
                     pr_number, thread.comment_id, reply_body,

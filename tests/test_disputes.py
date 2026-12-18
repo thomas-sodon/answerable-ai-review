@@ -1760,3 +1760,34 @@ def test_a_thread_called_fixed_with_its_other_dispute_unsettled_is_still_resolve
     assert [t.thread_id for t in posted.resolved] == ["T1"]
     assert [c.args[2].startswith(_AUTO_RESOLVED_MARKER) for c in host.reply_to_review_comment.call_args_list] == [True]
 
+
+@pytest.mark.parametrize("landed", [True, False], ids=["posted-anyway", "not-posted"])
+@pytest.mark.parametrize("fails", ["false", "raises"])
+def test_a_failed_rejection_reply_is_not_tried_again_for_another_dispute_in_the_same_run(
+    fails: str, landed: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # dev's dispute and lead's, past the budget, both judged wrong: two
+    # rejected entries for one thread.  When the reply failed, the next entry
+    # used to post "Dispute not accepted" again, so a reply GitHub accepted
+    # but reported as failed (a 502 or a timeout after the write) was posted
+    # twice.  The thread gets one try per run; the next run tries again.
+    node = _node(("dev", DISPUTE), ("lead", SHORT))
+    host = _host(node)
+
+    def reply(pr: int, comment_id: int, body: str) -> bool:
+        if landed:
+            node["comments"]["nodes"].append({"body": body, "author": _author("reviewer[bot]")})
+        if fails == "raises":
+            raise GitHubError("read timed out")
+        return False
+
+    host.reply_to_review_comment.side_effect = reply
+    reviewer, result, _ = _spent_review(host, WRONG, dict(WRONG, id=1))
+    assert len(result.rejected) == 2
+    with caplog.at_level(logging.WARNING):
+        posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert host.reply_to_review_comment.call_count == 1
+    assert posted.rejected == []
+    assert "it stands until the next run" in caplog.text
+    bodies = [c["body"] for c in node["comments"]["nodes"]]
+    assert sum(b.startswith(_DISPUTE_REJECTED_MARKER) for b in bodies) == (1 if landed else 0)
