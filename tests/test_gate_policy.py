@@ -231,6 +231,55 @@ class TestBlocks:
     def test_the_footer_says_what_fails(self, policy: GatePolicy, tail: str) -> None:
         assert policy.footer() == f"\n\n---\n{_INLINE_ANSWER_HINT}\n\n*AI-generated review by Answerable — {tail}*"
 
+    def test_the_texts_under_the_defaults_are_0_3_0s(self) -> None:
+        # 0.3.0's own strings, copied here (D12, P1): the hint, the replies
+        # check's help, and the "Dispute not accepted" reply and reason.
+        hint = (
+            "To answer an inline finding, someone with write access resolves its thread or "
+            "replies on it with a line that starts with `fixed in <commit>`, "
+            "`disputed: <reason>` or `tracked in #<issue>`."
+        )
+        help_text = (
+            "Someone with write access has to {resolve}post a new reply that starts with one of: "
+            "fixed in <commit>, disputed: <reason>, tracked in #<issue>."
+        )
+        policy = GatePolicy()
+        assert hint == _INLINE_ANSWER_HINT
+        assert policy.inline_answer_hint() == hint
+        assert help_text == cli._INLINE_ANSWER_HELP
+        assert policy.inline_answer_help(resolved=False) == help_text.format(resolve="resolve the thread, or ")
+        assert policy.inline_answer_help(resolved=True) == help_text.format(resolve="")
+        assert policy.rejected_reply("x can be 0.") == (
+            f"{_DISPUTE_REJECTED_MARKER}, so this thread needs another answer.\n\nx can be 0.\n\n"
+            "If that is wrong, resolve the thread to overrule it, or start a new reply with "
+            "`disputed:` and say what it misses."
+        )
+        assert policy.rejected_reason() == (
+            "The reviewer checked the dispute and the code contradicts it; its reply says "
+            "how. Resolve the thread to overrule it, or answer again."
+        )
+
+    @pytest.mark.parametrize("resolvers", ["can-answer", "has-reply"])
+    def test_every_variant_keeps_how_to_dispute_and_why_it_was_rejected(self, resolvers: str) -> None:
+        policy = GatePolicy(resolvers=resolvers)
+        assert "`disputed: <reason>`" in policy.inline_answer_hint()
+        assert "disputed: <reason>" in policy.inline_answer_help(resolved=False)
+        assert "`disputed:`" in policy.rejected_reply("x can be 0.")
+        assert "code contradicts it" in policy.rejected_reason()
+
+    def test_under_has_reply_no_text_offers_a_resolve_alone(self) -> None:
+        # Resolving answers nothing there, so each text says so instead.
+        policy = GatePolicy(resolvers="has-reply")
+        alone = "Resolving the thread alone does not answer it."
+        texts = [
+            policy.inline_answer_hint(), policy.footer(),
+            policy.inline_answer_help(resolved=False), policy.inline_answer_help(resolved=True),
+            policy.rejected_reply("x can be 0."), policy.rejected_reason(),
+        ]
+        for text in texts:
+            assert alone in text
+            assert "resolv" not in text.replace(alone, "").lower(), text
+
 
 # -- decide_exit ------------------------------------------------------------------------------------
 
@@ -1240,6 +1289,19 @@ class TestAnotherAccountsMarkers:
         audit = _audit(host, fail_on="bug")
         assert _counts(audit) == (1, 0, 0, 0)
         assert audit.other_marker_writers == []
+
+    @pytest.mark.parametrize("resolved_by", [
+        pytest.param(REVIEW_APP, id="typed-bot"),
+        pytest.param({"__typename": "User", "login": REVIEW_APP.login}, id="typed-user"),
+    ])
+    def test_a_resolve_by_the_roots_bot_counts_only_once_it_is_trusted(self, resolved_by: object) -> None:
+        # The root's bot is not the viewer, so it is no reviewer: its resolve
+        # is a bot's, which counts only when trusted-bots names it (D2, D3).
+        host = _host([_thread(_root(by=REVIEW_APP), resolved=True, resolved_by=resolved_by)])
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+        assert _counts(_audit(host, trusted_bots="other[bot]")) == (1, 0, 0, 0)
+        assert _counts(_audit(host, trusted_bots="my-reviewer[bot]")) == (0, 0, 0, 0)
+        host.get_permission.assert_not_called()
 
 
 # -- The same-head-commit guard -----------------------------------------------------------------------

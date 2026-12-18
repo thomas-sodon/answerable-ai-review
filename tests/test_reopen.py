@@ -24,6 +24,7 @@ from answerable.review import (
     PRReviewer,
     ReviewFinding,
     ReviewResult,
+    WithheldFinding,
     _overflow_fingerprint,
 )
 from answerable.sdk import QueryResult, QueryUsage
@@ -606,6 +607,32 @@ def test_a_disputed_match_on_an_outdated_thread_whose_issue_cannot_be_filed_is_r
     assert comment_id == 100
     assert body.startswith(_DEFECT_PERSISTS_MARKER)
     host.unresolve_review_thread.assert_not_called()
+
+
+@pytest.mark.parametrize(("outdated", "hold"), [(False, None), (True, "not-gating")], ids=["open", "outdated"])
+def test_the_hold_audit_holds_a_failed_escalation_only_on_an_open_thread(outdated: bool, hold: str | None) -> None:
+    # Rule (a) of the hold audit: the reviewer's own open thread at the
+    # finding's place, whose root blocks, still gates the bug, so the audit
+    # keeps the skipped bug held and posts nothing (``audited`` lists only
+    # what it posts).  An outdated thread holds no bug, which is why the
+    # posting step raises it again instead.
+    node = _disputed(outdated=outdated)
+    host = _host([node])
+    host.create_issue.return_value = None
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    (thread,) = PRReviewer._parse_review_threads([node])
+    finding = _bug()
+    match = DuplicateFinding(finding=finding, existing="T0", reason="same", thread=thread)
+
+    posted = reviewer.post_review(1, [], "S", diff=None, disputed_matches=[match])
+
+    assert posted.audited == []
+    assert (posted.skipped, posted.reopened) == (([finding], []) if hold is None else ([], [finding]))
+    (read,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))  # with its authors
+    ctx = reviewer._trust_context(1)
+    assert reviewer._thread_hold(finding, read, ctx, frozenset(), escalating=False) == hold
+    audited = reviewer._audit_holds(1, [WithheldFinding(finding, "existing-thread")], [read])
+    assert [entry.reason for entry in audited] == ([] if hold is None else [hold])
 
 
 @pytest.mark.asyncio
