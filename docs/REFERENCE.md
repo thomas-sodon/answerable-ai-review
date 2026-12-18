@@ -1069,12 +1069,13 @@ changed while the review ran: someone who can answer answered, reopened or
 resolved the thread, or the dispute was edited or deleted. Any other reply,
 such as a thank-you or anything from someone who can't answer, doesn't stop it.
 For *Dispute not accepted*, that includes anyone whose permission the review
-didn't read ([past 50 people](#who-can-answer), or a failed lookup): the reply
-check reads them and still counts the dispute if they can't answer. A thread
-someone past the 50 resolved is unresolved after the reply, as one resolved by
-someone who can't answer. A resolve by someone whose permission couldn't be
-read keeps it from being posted, as in 0.3.0; the next run checks the thread
-again. *Dispute accepted* isn't posted after a change by either. Nor does
+didn't read as they were [past 50 people](#who-can-answer): the reply check
+reads them and still counts the dispute if they can't answer. A thread someone
+past the 50 resolved is unresolved after the reply, as one resolved by someone
+who can't answer. An answer, reopen, link or resolve by someone whose
+permission couldn't be read keeps it from being posted, as in 0.3.0: they may
+be able to answer. The next run checks the thread again. *Dispute accepted*
+isn't posted after a change by either. Nor does
 anything by someone past the 50 keep a dispute from being checked: their
 replies, notes, resolves and links on the thread are passed over, and a dispute
 of theirs is checked, though never accepted, and so is the dispute before it,

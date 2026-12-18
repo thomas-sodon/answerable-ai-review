@@ -548,6 +548,51 @@ def test_an_unreadable_permission_leaves_the_thread_alone(newer: str, verdict: d
     host.reply_to_review_comment.assert_not_called()
 
 
+@pytest.mark.parametrize("change", [
+    "Fixed in abc1234", "Reopened: it is back", "Tracked in #12.", REJECTED, "resolve", "resolve, then read",
+])
+def test_an_unreadable_permission_while_the_review_runs_leaves_the_thread_alone(change: str) -> None:
+    # X5 keeps 0.3.0's value for a failed lookup: an answer, reopen, link,
+    # copy of a note or resolve by someone whose permission can't be read may
+    # be theirs to make, so the rejection the fix check judged is not posted
+    # and the thread is left as it is, as when the reply came before the
+    # check (above).  ff915cb read them at posting time as someone who can't
+    # answer: "Dispute not accepted" went on top of a writer's answer, which
+    # the reply check then passed over, or over a writer's resolve when a
+    # second lookup read them.
+    node = _node(("dev", DISPUTE))
+    host = _host(node)
+    lookups: list[str] = []
+
+    def permission(login: str) -> str:
+        if login == "dev2":
+            lookups.append(login)
+            if change != "resolve, then read" or len(lookups) == 1:
+                raise GitHubError("HTTP 502")
+        return {"dev": "write", "dev2": "write"}.get(login, "none")
+
+    host.get_permission.side_effect = permission
+
+    def comment() -> None:
+        if change.startswith("resolve"):
+            node.update(isResolved=True, resolvedBy={"__typename": "User", "login": "dev2"})
+        else:
+            node["comments"]["nodes"].append({"body": change, "author": _author("dev2")})
+
+    result, posted, _ = _run(host, WRONG, between=comment)
+    assert [e.dispute for e in result.rejected] == [DISPUTE]
+    assert (posted.rejected, _notes(host)) == ([], [])
+    assert node["isResolved"] is change.startswith("resolve")
+    # dev2 can answer: what they did answers the thread, or makes it need
+    # an answer again (a reopen, a copy of a note), not the rejection.
+    host.get_permission.side_effect = {"dev": "write", "dev2": "write"}.__getitem__
+    why = _why(host)
+    if change in ("Reopened: it is back", REJECTED):
+        assert why is not None and "code contradicts it" not in why
+    else:
+        assert why is None
+
+
 def test_a_dispute_too_long_to_show_whole_stands() -> None:
     long = f"{DISPUTE}\n\n{'x' * _DISPUTE_CHARS}"
     result, _, _ = _run(_host(_node(("dev", long))), WRONG)

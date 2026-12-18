@@ -492,11 +492,13 @@ class TestOutsiderResolvedDisputeDocs:
     def test_a_resolve_by_someone_whose_lookup_fails_keeps_the_rejection_back_this_run(
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        # m2-reg1-trust-2: the rejection's re-check reads the resolver again
-        # through the reply check's answer walk; when that lookup fails too,
-        # the thread is not effectively open and nothing is posted, as in
-        # 0.3.0 (X5 keeps the API-error value). The docs said it got the
-        # reply and stayed resolved.
+        # m2-reg1-trust-2: the docs said a thread resolved by someone whose
+        # lookup failed got the reply and stayed resolved.  The rejection's
+        # re-check counts such a resolver, as 0.3.0 did (it judged no resolved
+        # thread; X5 keeps the API-error value), so nothing is posted and the
+        # thread is left resolved, also when a later lookup would read them
+        # (ff915cb-api-error-r: the rejection used to go on top of their
+        # resolve then, and the reply check passed over it).
         import logging
 
         from test_disputes import WRONG, _host, _node, _why
@@ -527,20 +529,18 @@ class TestOutsiderResolvedDisputeDocs:
                 result, posted, _ = _review(host, WRONG, between=resolve)
             assert [e.thread.thread_id for e in result.rejected] == ["T1"]
             assert node["isResolved"] is True
-            if retry_reads is None:
-                assert posted.rejected == []
-            else:
-                # The retry read someone who can answer: their resolve answers it.
-                assert [t.thread_id for t in posted.rejected] == ["T1"]
-                assert "could not be read" not in caplog.text
-                assert "as whoever resolved it can answer" in caplog.text
+            assert posted.rejected == []
+            assert "the thread changed since" in caplog.text
+            if retry_reads is not None:
+                # Someone who can answer: their resolve answers the thread.
                 host.get_permission.side_effect = {"dev": "write", "late": "write"}.__getitem__
                 assert _why(host) is None
         assert "couldn't be read gets the reply and stays resolved" not in section
         assert (
-            "A resolve by someone whose permission couldn't be read keeps it from being posted, as in 0.3.0; "
-            "the next run checks the thread again."
+            "An answer, reopen, link or resolve by someone whose permission couldn't be read keeps it from "
+            "being posted, as in 0.3.0: they may be able to answer. The next run checks the thread again."
         ) in section
+        assert "or a failed lookup): the reply check reads them" not in section
 
     def test_the_escalation_is_listed_as_new_and_only_for_could_not_prove(self) -> None:
         item, where = _upgrade_item(
