@@ -15,6 +15,7 @@ import pytest
 from hosts import trusted, written
 
 from answerable import cli
+from answerable.answers import MAX_PERMISSION_LOOKUPS
 from answerable.github import GitHubError, ReviewRecord
 from answerable.identity import Actor
 from answerable.markers import (
@@ -839,3 +840,86 @@ def test_trusted_bots_reach_the_reviewer_from_the_action(monkeypatch: pytest.Mon
     assert "INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}" in action
     # One word, as for every free-form input, so a value can't be read as a flag.
     assert '[ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots="$INPUT_TRUSTED_BOTS")' in action
+
+
+# ------------------------------------------------------------------
+# Which way an unread permission leans, site by site (2.0; critic item 2)
+# ------------------------------------------------------------------
+
+
+def _spend(reviewer: PRReviewer, *read: str) -> PRReviewer:
+    """Read *read*'s permissions, then other people's up to the run's budget,
+    so that anyone else is the 51st distinct login: past the budget, unread."""
+    host = reviewer._host
+    host.get_permission.side_effect = lambda login: PERMISSIONS.get(login, "read")
+    for login in read:
+        reviewer._answerers(login, strict=False)
+    for n in range(MAX_PERMISSION_LOOKUPS - len(read)):
+        reviewer._answerers(f"someone-{n}", strict=False)
+    return reviewer
+
+
+def _why_spent(node: dict[str, Any], *read: str) -> str | None:
+    reviewer = _spend(PRReviewer("o/r", code_host=_host(node)), *read)
+    return reviewer.find_unreplied_comments(1).inline_notes.get("T1")
+
+
+def test_past_the_budget_a_reopened_still_counts_in_the_replies_check() -> None:
+    assert _why_spent(_node(("dev", FIX)), "dev") is None
+    # A tightening reply takes the strict value, True (A3 REOPENS).
+    assert _why_spent(_node(("dev", FIX), ("lead", "Reopened: still broken")), "dev") == "@lead reopened it."
+
+
+def test_past_the_budget_an_answer_or_a_resolve_does_not_count() -> None:
+    # A relaxing reply or resolve takes the strict value, False, with the
+    # budget named (A1, A3).
+    for node in (_node(("lead", FIX)), _node(resolved=True, resolved_by="lead")):
+        why = _why_spent(node, "dev")
+        assert why is not None and "@lead's permission was not read" in why and "50 people" in why
+
+
+def _reviewed_spent(node: dict[str, Any], *read: str) -> PostReviewResult:
+    reviewer = _spend(PRReviewer("o/r", code_host=_live_host(node)), *read)
+    return reviewer.post_review(1, [BUG], "s")
+
+
+@pytest.mark.parametrize(("resolver", "unread", "reopens"), [
+    ("stranger", None, False),  # can't answer: the answer still stands (effectively open)
+    ("lead", "budget", True),  # unread: assumed to count, so the thread reopens
+    ("lead", "error", True),
+    ("dev", None, True),  # someone who can answer resolved it: a new decision
+])
+def test_the_resolver_of_an_answered_thread_is_assumed_to_count_when_unread(
+    resolver: str, unread: str | None, reopens: bool,
+) -> None:
+    node = _node(("dev", FIX), resolved=True, resolved_by=resolver)
+    if unread == "budget":
+        result = _reviewed_spent(node, "dev", "stranger")
+    else:
+        host = _live_host(node)
+        if unread == "error":
+            def permission(login: str) -> str:
+                if login == "lead":
+                    raise GitHubError("HTTP 502")
+                return PERMISSIONS[login]
+
+            host.get_permission.side_effect = permission
+        result = PRReviewer("o/r", code_host=host).post_review(1, [BUG], "s")
+    assert (result.reopened, result.skipped) == (([BUG], []) if reopens else ([], [BUG]))
+
+
+def _edited(node: dict[str, Any], index: int, editor: str) -> dict[str, Any]:
+    """*node* with its comment *index* edited by *editor*."""
+    node["comments"]["nodes"][index].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author(editor))
+    return node
+
+
+def test_a_reopened_counts_by_its_author_whoever_edited_it() -> None:
+    # Tightening: no editor rule (2.0 Takes).
+    assert _why(_edited(_node(("dev", FIX), ("dev", "Reopened: still broken")), 2, "stranger")) == (
+        "@dev reopened it."
+    )
+    # Relaxing: an edit by someone who can't answer undoes it (2.0 Counts).
+    why = _why(_edited(_node(("dev", FIX)), 1, "stranger"))
+    assert why is not None and "@stranger edited it" in why
+    assert _why(_edited(_node(("dev", FIX)), 1, "owner")) is None

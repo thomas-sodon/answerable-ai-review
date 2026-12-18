@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from hosts import trusted
 
+from answerable.answers import MAX_PERMISSION_LOOKUPS
 from answerable.github import GitHubError
 from answerable.identity import Actor
 from answerable.markers import (
@@ -792,3 +793,90 @@ def test_a_deleted_acceptance_lets_a_bug_found_again_reopen_the_thread() -> None
     _, posted, _ = _run(host, finding=BUG)
     assert (len(posted.reopened), posted.skipped) == (1, [])
     assert not node["isResolved"]
+
+
+# ------------------------------------------------------------------
+# The 51st distinct login: each tightening site assumes the worst (critic item 2)
+# ------------------------------------------------------------------
+
+
+def _run_spent(
+    host: MagicMock, *verdicts: dict[str, Any], read: tuple[str, ...], finding: dict[str, Any] | None = None,
+) -> tuple[PostReviewResult, str]:
+    """:func:`_run`, with *read*'s permissions read first and then other
+    people's up to the run's budget, so that anyone else is past it."""
+    host.get_permission.side_effect = lambda login: {"dev": "write"}.get(login, "read")
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    for login in read:
+        reviewer._answerers(login, strict=False)
+    for n in range(MAX_PERMISSION_LOOKUPS - len(read)):
+        reviewer._answerers(f"someone-{n}", strict=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [
+            _answer({"summary": "s", "findings": [finding] if finding else []}), _answer({"verdicts": list(verdicts)}),
+        ]
+        result = asyncio.run(reviewer.review(1))
+    posted = reviewer.post_review(
+        1, result.findings, result.summary, diff=DIFF, fixed=result.fixed, rejected=result.rejected,
+    )
+    prompts = [c.kwargs["prompt"] for c in query.await_args_list]
+    return posted, prompts[1] if len(prompts) > 1 else ""
+
+
+@pytest.mark.parametrize(("later", "read", "reopened"), [
+    ("Reopened: it is back", ("dev",), True),  # the 51st login takes it back (s=True)
+    ("Fixed in abc1234", ("dev",), True),  # so does its "fixed" (_states_change)
+    ("tracked in #4", ("dev",), True),  # and its "tracked", which itself holds nothing past the budget
+    ("Reopened: it is back", ("dev", "lead"), False),  # read: lead can't answer
+])
+def test_past_the_budget_a_take_back_of_an_accepted_dispute_counts(
+    later: str, read: tuple[str, ...], reopened: bool,
+) -> None:
+    node = _accepted(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("lead", later))
+    posted, _ = _run_spent(_host(node), read=read, finding=BUG)
+    assert bool(posted.reopened) is reopened
+
+
+def test_past_the_budget_a_disputer_or_resolver_of_an_accepted_dispute_does_not_count() -> None:
+    for disputer, resolver in (("lead", "dev"), ("dev", "lead")):
+        node = _accepted((disputer, DISPUTE), ("reviewer[bot]", ACCEPTED), resolver=resolver)
+        posted, _ = _run_spent(_host(node), read=("dev",), finding=BUG)
+        assert len(posted.reopened) == 1
+
+
+@pytest.mark.parametrize(("read", "judged"), [(("dev",), True), (("dev", "lead"), False)])
+def test_past_the_budget_a_marker_note_brings_a_thread_into_judging(read: tuple[str, ...], judged: bool) -> None:
+    # D-2 scope: a note by someone who can answer, or whose permission is
+    # unread (s=True, main's), on a thread that is not finding-shaped.
+    persists = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{FINDING}"
+    node = _node(("lead", persists), ("dev", DISPUTE), root="Is this right?", by="stranger")
+    _, prompt = _run_spent(_host(node), WRONG, read=read)
+    assert ("#### Dispute of thread 0 [" in prompt) is judged
+
+
+@pytest.mark.parametrize(("later", "read", "judged"), [
+    # _dispute_in: a later reply that answers or reopens by the 51st login
+    # decides (s=True), and a copy of a note by them is a note.
+    ("Fixed in abc1234", ("dev",), False),
+    ("Reopened: wrong reason", ("dev",), False),
+    (REJECTED, ("dev",), False),
+    ("Fixed in abc1234", ("dev", "lead"), True),
+    (REJECTED, ("dev", "lead"), True),
+])
+def test_past_the_budget_a_later_reply_ends_a_dispute(later: str, read: tuple[str, ...], judged: bool) -> None:
+    node = _node(("dev", DISPUTE), ("lead", later))
+    _, prompt = _run_spent(_host(node), WRONG, read=read)
+    assert ("#### Dispute of thread 0 [" in prompt) is judged
+
+
+def test_past_the_budget_a_dispute_does_not_count() -> None:
+    node = _node(("lead", DISPUTE))
+    _, prompt = _run_spent(_host(node), WRONG, read=("dev",))
+    assert "#### Dispute of thread" not in prompt
+
+
+def test_an_edited_take_back_still_takes_an_accepted_dispute_back() -> None:
+    node = _accepted(("dev", DISPUTE), ("reviewer[bot]", ACCEPTED), ("dev", "Reopened: it is back"))
+    node["comments"]["nodes"][3].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author("stranger"))
+    _, posted, _ = _run(_host(node), finding=BUG)
+    assert len(posted.reopened) == 1
