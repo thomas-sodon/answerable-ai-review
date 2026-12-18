@@ -1909,6 +1909,44 @@ def _say_coverage(coverage: object) -> None:
         _say_listing([("truncated", path) for path in coverage.truncated])
 
 
+def _once(entries: list[Any]) -> list[Any]:
+    """*entries* (fix-check settlements), the first for each thread."""
+    seen: set[object] = set()
+    kept: list[Any] = []
+    for entry in entries:
+        key = entry.thread.thread_id
+        if key not in seen:
+            seen.add(key)
+            kept.append(entry)
+    return kept
+
+
+def _dry_run_disputes(reviewer: PRReviewer, pr: int, result: Any) -> tuple[str, list[Any], list[Any], list[Any]]:
+    """What a real run would do with the fix check's dispute verdicts, each
+    thread once: the heading for the right ones it would act on, those, the
+    right ones it would not (the posting-time check of an acceptance,
+    :meth:`~answerable.review.PRReviewer._judged_dispute_stands`, voids a
+    dispute after anything by someone past the permission budget), and the
+    wrong ones it would reply to.  With the reviewer's identity unknown it
+    answers a right one and leaves the thread open."""
+    log = logging.getLogger("answerable.cli")
+    right = [ft for ft in result.fixed if ft.disputed]
+    wrong = _once(list(getattr(result, "rejected", None) or []))
+    try:
+        ctx = reviewer._trust_context(pr)
+        stands = [ft for ft in right if reviewer._judged_dispute_stands(ft, ft.thread, ctx)]
+        left_open = ctx.reviewer is None
+    except Exception:
+        log.debug("Re-checking the dispute verdicts for the dry run raised", exc_info=True)
+        stands, left_open = right, False
+    accepted = _once(stands)
+    taken = {ft.thread.thread_id for ft in accepted}
+    acted = {id(ft) for ft in stands}
+    not_accepted = _once([ft for ft in right if id(ft) not in acted and ft.thread.thread_id not in taken])
+    heading = "Rightly disputed (would reply and leave it open)" if left_open else "Rightly disputed (would resolve)"
+    return heading, accepted, not_accepted, wrong
+
+
 def _finish_dry_run(
     args: argparse.Namespace,
     reviewer: PRReviewer,
@@ -2038,10 +2076,12 @@ def _finish_dry_run(
                 f"(disputed on {d.existing}): {d.reason}"
             )
     # Settling a thread posts no finding, so it never fails the run.
+    right_heading, right, not_accepted, wrong = _dry_run_disputes(reviewer, args.pr, result)
     for heading, settled in (
         ("Fixed in the current code (would resolve)", [ft for ft in result.fixed if not ft.disputed]),
-        ("Rightly disputed (would resolve)", [ft for ft in result.fixed if ft.disputed]),
-        ("Wrongly disputed (would reply)", list(getattr(result, "rejected", None) or [])),
+        (right_heading, right),
+        ("Rightly disputed, not accepted (someone's permission was not read)", not_accepted),
+        ("Wrongly disputed (would reply)", wrong),
     ):
         if settled:
             _say(f"{heading}: {len(settled)}")

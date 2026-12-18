@@ -1021,7 +1021,11 @@ candidate.
 - Resolving threads never fails the run, though an answer
   [unusable twice](#claude-sessions) does. `--dry-run` lists the threads under
   *Fixed in the current code (would resolve)*, *Rightly disputed (would resolve)*
-  and *Wrongly disputed (would reply)*, and changes none.
+  (*would reply and leave it open* when the reviewer's identity can't be read),
+  *Rightly disputed, not accepted* (the dispute, or something after it, is by
+  someone [past the 50-person budget](#who-can-answer), so a real run does
+  nothing) and
+  *Wrongly disputed (would reply)*, each thread once, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
 

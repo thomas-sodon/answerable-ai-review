@@ -1356,3 +1356,71 @@ def test_a_late_dispute_past_the_budget_leaves_a_rejection_standing(judged: str,
     assert [t.thread_id for t in posted.rejected] == ["T1"]
     assert _notes(host) == [_DISPUTE_REJECTED_MARKER]
     assert "code contradicts it" in (_why(host) or "")
+
+
+# ------------------------------------------------------------------
+# What a dry run says it would do with a dispute (m2-reg1-trust-3)
+# ------------------------------------------------------------------
+
+
+def _dry_run(reviewer: PRReviewer, result: ReviewResult, capsys: pytest.CaptureFixture[str]) -> str:
+    import argparse
+
+    from answerable import cli
+    from answerable.report import RunReport
+    from answerable.settings import Settings
+
+    with pytest.raises(SystemExit) as stop:
+        cli._finish_dry_run(argparse.Namespace(pr=1), reviewer, RunReport(), result, Settings())
+    assert stop.value.code == 0
+    return capsys.readouterr().out
+
+
+def _reviewed(host: MagicMock, *verdicts: dict[str, Any], spent: int = 0) -> tuple[PRReviewer, ReviewResult]:
+    """Review the PR, after reading *spent* other people's permissions."""
+    reviewer = PRReviewer("o/r", code_host=host, verify_findings=False, dedupe_findings=False)
+    for n in range(spent):
+        reviewer._answerers(f"someone-{n}", strict=False)
+    with patch("answerable.review.query", new_callable=AsyncMock) as query:
+        query.side_effect = [_answer({"summary": "s", "findings": []}), _answer({"verdicts": list(verdicts)})]
+        return reviewer, asyncio.run(reviewer.review(1))
+
+
+def test_a_dry_run_does_not_say_it_would_resolve_a_right_dispute_past_the_budget(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The fix check judges a dispute by someone past the budget (X5), but a
+    # real run never accepts it: the dry run used to list it as one it would
+    # resolve.  Within the budget it is listed so, and resolved.
+    for spent, accepted in ((MAX_PERMISSION_LOOKUPS, False), (MAX_PERMISSION_LOOKUPS - 2, True)):
+        node = _node(("lead", DISPUTE))
+        host = _host(node)
+        host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "read"
+        reviewer, result = _reviewed(host, RIGHT, spent=spent)
+        assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", True)]
+        out = _dry_run(reviewer, result, capsys)
+        assert ("Rightly disputed (would resolve): 1" in out) is accepted, out
+        assert ("Rightly disputed, not accepted (someone's permission was not read): 1" in out) is not accepted, out
+        posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+        assert len(posted.resolved) == accepted
+
+
+def test_a_dry_run_says_a_right_dispute_is_left_open_with_the_reviewer_unknown(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    node = _node(("dev", DISPUTE))
+    reviewer, result = _reviewed(_unknown(_host(node)), RIGHT)
+    out = _dry_run(reviewer, result, capsys)
+    assert "Rightly disputed (would reply and leave it open): 1" in out, out
+    assert "would resolve" not in out, out
+
+
+def test_a_dry_run_lists_a_thread_with_several_disputes_judged_once(capsys: pytest.CaptureFixture[str]) -> None:
+    node = _node(("dev", DISPUTE), ("atk", SHORT))
+    node["comments"]["nodes"] += [{"body": "Fixed in abc1234", "author": _author(f"p{i}")} for i in range(50)]
+    host = _t0_then(node)
+    reviewer, result = _reviewed(host, {"id": 0, "verdict": "present", "reason": ""}, dict(WRONG, id=1),
+                                 dict(WRONG, id=2))
+    assert len(result.rejected) == 2
+    out = _dry_run(reviewer, result, capsys)
+    assert "Wrongly disputed (would reply): 1" in out, out
