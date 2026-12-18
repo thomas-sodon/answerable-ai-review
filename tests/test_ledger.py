@@ -73,7 +73,7 @@ class TestOfReview:
         assert (by_title["held"].reason, by_title["dup"].repeats) == ("min-confidence", "C2 by @bob")
         assert (by_title["refuted"].reason, by_title["refuted"].refutation_rule) == ("guarded above", "cache-ok")
         assert ledger.revised == [(original, revised, "is a bug")]
-        assert (ledger.summary, ledger.diff, ledger.complete) == ("sum", "d", ledger.complete)
+        assert (ledger.summary, ledger.diff, ledger.complete) == ("sum", "d", False)
 
     def test_a_disputed_match_waits_to_be_escalated(self) -> None:
         disputed = _f("disputed")
