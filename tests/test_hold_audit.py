@@ -466,6 +466,143 @@ class TestIssueLinkHold:
         host.reply_to_review_comment.assert_not_called()
 
 
+class TestTrackedInReplyHold:
+    """Part (b') (X2): a "tracked in" reply by someone who can answer on the
+    reviewer's own paired thread at the finding's place holds a finding of
+    any severity, and keeps the resolved thread from being reopened, as in
+    0.3.0.  Each clause that fails leaves the bug to be reopened or posted,
+    and the hold audit posts it whichever step held it back.
+    """
+
+    PERSISTS = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n{OWN}"
+    LINK = "Tracked in #12"
+    LEAD = Actor("lead", False)
+
+    def _linked(
+        self, *replies: tuple[str, Actor] | tuple[str, Actor, Actor], path: str = "app/a.py", line: int = 2,
+    ) -> dict[str, Any]:
+        """The reviewer's own thread, resolved by a maintainer, with *replies*
+        (body, author[, editor]) after its "defect persists" reply."""
+        node = _node(resolved=True, resolved_by=MAINTAINER, path=path, line=line)
+        for body, by, *editor in replies:
+            node["comments"]["nodes"].append(comment_node(body, by=by, edited_by=editor[0] if editor else None))
+        return node
+
+    def _host(self, node: dict[str, Any]) -> MagicMock:
+        return _host([node], push={PR_AUTHOR.login: True, self.LEAD.login: True})
+
+    def _audit(self, host: MagicMock, node: dict[str, Any], **kwargs: Any) -> list[str]:
+        """What the hold audit says of the bug when a step held it back on *node*."""
+        reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False, **kwargs)
+        audited = reviewer._audit_holds(1, [WithheldFinding(_bug(), "existing-thread")], [_thread(node)])
+        return [a.reason for a in audited]
+
+    @pytest.mark.parametrize("before", [(), ((PERSISTS, REVIEWER),)])
+    def test_a_maintainers_link_after_the_reviewers_last_persists_holds_a_bug(
+        self, before: tuple[tuple[str, Actor], ...],
+    ) -> None:
+        node = self._linked(*before, (self.LINK, MAINTAINER))
+        host = self._host(node)
+        bug = _bug()
+        result = _post(host, [bug])
+        assert (result.skipped, result.reopened, result.posted, result.audited) == ([bug], [], [], [])
+        host.reply_to_review_comment.assert_not_called()
+        host.unresolve_review_thread.assert_not_called()
+        assert self._audit(self._host(node), node) == []
+
+    @pytest.mark.parametrize("later", [
+        ("Reopened: the issue does not cover it", OUTSIDER),  # takes nothing back: can't answer
+        ("Thanks", MAINTAINER),
+        ("Tracked in #13 as well", OUTSIDER),
+    ])
+    def test_a_later_reply_that_takes_nothing_back_leaves_the_link_holding(
+        self, later: tuple[str, Actor],
+    ) -> None:
+        node = self._linked((self.PERSISTS, REVIEWER), (self.LINK, MAINTAINER), later)
+        result = _post(self._host(node), [_bug()])
+        assert len(result.skipped) == 1 and result.reopened == [] and result.posted == []
+
+    def test_a_trusted_bots_link_holds_a_bug(self) -> None:
+        node = self._linked((self.PERSISTS, REVIEWER), (self.LINK, ROBOT))
+        host = self._host(node)
+        reviewer = PRReviewer("owner/repo", code_host=host, verify_findings=False, trusted_bots="helper-bot")
+        bug = _bug()
+        result = reviewer.post_review(1, [bug], "S", diff=None)
+        assert (result.skipped, result.reopened, result.audited) == ([bug], [], [])
+        assert self._audit(self._host(node), node, trusted_bots="helper-bot") == []
+
+    @pytest.mark.parametrize("replies", [
+        pytest.param(((PERSISTS, REVIEWER), (LINK, PR_AUTHOR)), id="the-pr-author-with-write-access"),
+        pytest.param(((PERSISTS, REVIEWER), (LINK, MAINTAINER, OUTSIDER)), id="edited-by-someone-else"),
+        pytest.param(((PERSISTS, REVIEWER), (LINK, MAINTAINER, LEAD)), id="edited-by-another-writer"),
+        pytest.param(((PERSISTS, REVIEWER), (LINK, ROBOT)), id="a-bot-not-in-trusted-bots"),
+        pytest.param(((PERSISTS, REVIEWER), (LINK, OUTSIDER)), id="someone-without-write-access"),
+        pytest.param(((LINK, MAINTAINER), (PERSISTS, REVIEWER)), id="before-the-latest-persists"),
+        pytest.param(
+            ((PERSISTS, REVIEWER), (LINK, MAINTAINER), (PERSISTS, REVIEWER)), id="before-a-second-persists",
+        ),
+        pytest.param(((PERSISTS, REVIEWER), ("See #12", MAINTAINER)), id="a-mention-see"),
+        pytest.param(((PERSISTS, REVIEWER), ("Fixed by #12", MAINTAINER)), id="a-mention-fixed-by"),
+        pytest.param(((PERSISTS, REVIEWER), ("issue #12", MAINTAINER)), id="a-mention-issue"),
+        pytest.param(
+            ((PERSISTS, REVIEWER), (LINK, MAINTAINER), ("Reopened: the issue is about something else", LEAD)),
+            id="reopened-later-by-a-writer",
+        ),
+        pytest.param(
+            ((PERSISTS, REVIEWER), (LINK, MAINTAINER), ("Reopened: I linked the wrong issue", MAINTAINER)),
+            id="reopened-later-by-its-author",
+        ),
+        pytest.param(
+            ((PERSISTS, REVIEWER), (LINK, MAINTAINER), ("Fixed in abc1234.", LEAD)), id="fixed-later-by-a-writer",
+        ),
+        pytest.param(
+            ((PERSISTS, REVIEWER), (LINK, MAINTAINER), (f"{_DEFECT_PERSISTS_MARKER} in the current PR", LEAD)),
+            id="a-writers-copy-of-persists-later",
+        ),
+        pytest.param(((PERSISTS, REVIEWER), ("> Tracked in #12", MAINTAINER)), id="quoted"),
+    ])
+    def test_a_link_that_fails_a_clause_holds_no_bug(
+        self, replies: tuple[tuple[str, Actor] | tuple[str, Actor, Actor], ...],
+    ) -> None:
+        node = self._linked(*replies)
+        host = self._host(node)
+        bug = _bug()
+        result = _post(host, [bug])
+        assert (result.reopened, result.skipped, result.posted) == ([bug], [], [])
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_DEFECT_PERSISTS_MARKER)
+        host.unresolve_review_thread.assert_called_once_with("PRRT_0")
+        # Whichever step held it back, the audit posts it.
+        assert self._audit(self._host(node), node) == ["not-gating"]
+
+    def test_a_link_on_a_thread_in_another_file_holds_no_bug(self) -> None:
+        node = self._linked((self.PERSISTS, REVIEWER), (self.LINK, MAINTAINER), path="app/b.py")
+        host = self._host(node)
+        bug = _bug()
+        result = _post(host, [bug])
+        assert (result.posted, result.reopened, result.skipped) == ([bug], [], [])
+        host.reply_to_review_comment.assert_not_called()
+        assert self._audit(self._host(node), node) == ["no-record"]
+
+    @pytest.mark.parametrize("line", [8, 12, 22])
+    def test_a_link_on_a_thread_more_than_five_lines_away_holds_no_bug(self, line: int) -> None:
+        # Paired (within 20 lines) and so reopened, or not paired at all and
+        # posted; never held by a link that is about another place.
+        node = self._linked((self.PERSISTS, REVIEWER), (self.LINK, MAINTAINER), line=line)
+        host = self._host(node)
+        bug = _bug()
+        result = _post(host, [bug])
+        assert result.skipped == [] and result.audited == []
+        assert (result.reopened, result.posted) == (([bug], []) if line - 2 <= 20 else ([], [bug]))
+        assert self._audit(self._host(node), node) != []
+
+    def test_a_link_holds_a_nit_and_a_suggestion_too(self) -> None:
+        node = self._linked((self.PERSISTS, REVIEWER), (self.LINK, MAINTAINER))
+        for severity in ("nit", "suggestion"):
+            finding = _bug(severity=severity)
+            result = _post(self._host(node), [finding])
+            assert result.skipped == [finding] and result.posted == [] and result.audited == []
+
+
 class TestReviewBodyHold:
     """_dedupe -> _overflow_holds: one of the reviewer's review bodies."""
 
