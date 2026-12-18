@@ -1067,9 +1067,14 @@ such as a thank-you or anything from someone who can't answer, doesn't stop it.
 For *Dispute not accepted*, that includes anyone whose permission the review
 didn't read ([past 50 people](#who-can-answer), or a failed lookup): the reply
 check reads them and still counts the dispute if they can't answer. A thread
-such a person resolved gets the reply and stays resolved, and the reply check
-fails unless their resolve [answers](#what-counts-as-answered) it. *Dispute
-accepted* isn't posted after a change by them. A disputed thread is checked even
+someone past the 50 resolved is unresolved after the reply, as one resolved by
+someone who can't answer. A thread resolved by someone whose permission
+couldn't be read gets the reply and stays resolved, and the reply check fails
+unless their resolve [answers](#what-counts-as-answered) it. *Dispute
+accepted* isn't posted after a change by either. Nor does anything by someone
+past the 50 keep a dispute from being checked: their replies, notes, resolves
+and links on the thread are passed over, and a dispute of theirs is checked,
+though never accepted. A disputed thread is checked even
 if a finding from this run matches it, as the review may not have known the
 reason. A dispute of a [finding without a thread](#findings-without-a-thread)
 isn't checked.
@@ -2013,6 +2018,17 @@ and takes the side that keeps the finding in sight: their link or dispute holds
 nothing back, and a bug found again reopens a thread of the reviewer's that
 they resolved.
 
+The 50-person budget never relaxes the gate, as anyone with enough accounts
+can push someone past it. In a review, someone past it can't answer: their
+link, dispute or resolve holds nothing back and settles no dispute, and a bug
+found again reopens a thread of the reviewer's that they resolved. Where that
+would itself let a finding through, it goes the other way. Nothing of theirs
+keeps a dispute from being [checked](#disputed-threads) or its *Dispute not
+accepted* from being posted, and a dispute of theirs is checked too; but no
+dispute is accepted after anything of theirs, and their reply or note keeps a
+*Could not prove* from being [escalated](#de-duplication-rules) to an issue, so
+a bug found again there is raised again.
+
 A bot's reply doesn't count, and neither does its resolving a thread, unless you
 name it in `trusted-bots` (for example
 `trusted-bots: my-app[bot]`; with or without `[bot]`). It is read from
@@ -2799,6 +2815,10 @@ Before posting, the reviewer filters findings against the PR's current state:
   answer edited, are skipped, and a note of the reviewer's after the dispute
   ends the search: a reply that starts like one of the reviewer's notes is
   never the dispute, whoever wrote it, as the notes quote the model's words.
+  A reply or such a note by someone [past the 50-person
+  budget](#who-can-answer) ends the search too, unless it is the dispute
+  itself, which doesn't count: an escalation holds a bug that would
+  otherwise be raised again, reopened or posted.
   The thread must have no link that holds the finding, and the
   [fix check](#disputed-threads) must have left the dispute standing this
   run. On an outdated thread only a bug is escalated; a nit or suggestion
@@ -2907,7 +2927,12 @@ where 0.3.0 passed them:
   author, whoever edited it.
 - **At most 50 people's permissions are read per run.** Past that, a reply or
   resolve that would answer doesn't count, and the reason says so; a `reopened`
-  still counts.
+  still counts. The budget never relaxes the gate: in a review, nothing by
+  someone past it keeps a dispute from being checked or its *Dispute not
+  accepted* from being posted (a thread they resolved is unresolved after it),
+  their dispute is checked but never accepted, and their reply or note keeps a
+  *Could not prove* from being escalated, so the bug found again is raised
+  again.
 - **Threads someone else started hold nothing back.** An open thread by a
   person with write access, or by a bot, no longer keeps a finding from being
   posted, and the reviewer no longer reopens a resolved thread someone else
