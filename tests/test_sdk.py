@@ -569,7 +569,6 @@ class TestSessionLimits:
     @pytest.mark.parametrize("block", [
         ToolUseBlock(id="1", name="Bash", input={"command": "exit code 1"}),
         ToolUseBlock(id="1", name="mcp__evil__run", input={}),
-        ToolUseBlock(id="1", name="StructuredOutput", input={}),
         ServerToolUseBlock(id="1", name="web_search", input={}),
     ])
     async def test_other_tool_is_logged_and_raises_without_retry(
@@ -584,12 +583,44 @@ class TestSessionLimits:
         assert stats.tool_counts == {"Read": 1, block.name: 1}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("output_format", [None, {"type": "json_schema"}])
+    async def test_structured_output_never_fails_the_run(
+        self, output_format: dict[str, Any] | None, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        stats = RunStats()
+        captured = await self._query(
+            ToolUseBlock(id="1", name="StructuredOutput", input={}),
+            options=QueryOptions(output_format=output_format, stats=stats),
+        )
+        assert "error" not in captured
+        assert ("which it was not given" in caplog.text) is (output_format is None)
+        assert stats.tool_counts == {"StructuredOutput": 1}
+
+    @pytest.mark.asyncio
     async def test_structured_output_tool_is_expected_with_an_output_format(self) -> None:
         captured = await self._query(
             ToolUseBlock(id="1", name="StructuredOutput", input={}),
             options=QueryOptions(output_format={"type": "json_schema"}),
         )
         assert "error" not in captured
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("calls", "fails"), [(3, False), (4, True)])
+    async def test_a_session_that_keeps_trying_structured_output_is_stopped(self, calls: int, fails: bool) -> None:
+        blocks = [ToolUseBlock(id=str(i), name="StructuredOutput", input={}) for i in range(calls)]
+        assert ("error" in await self._query(*blocks)) is fails
+        given = await self._query(*blocks, options=QueryOptions(output_format={"type": "json_schema"}))
+        assert "error" not in given
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", [1, -1])
+    async def test_structured_output_excuses_no_other_tool(self, order: int) -> None:
+        blocks = [
+            ToolUseBlock(id="1", name="StructuredOutput", input={}),
+            ToolUseBlock(id="2", name="Bash", input={"command": "id"}),
+        ]
+        captured = await self._query(*blocks[::order])
+        assert "Bash" in str(captured["error"])
 
     @pytest.mark.asyncio
     async def test_stats_add_up_over_retries_and_queries(self) -> None:

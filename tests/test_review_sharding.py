@@ -16,6 +16,7 @@ from answerable.fences import Fence
 from answerable.prompt import CODE_REVIEW_PROMPT, FIX_CHECK_PROMPT, VERIFY_FINDINGS_PROMPT, review_prompt
 from answerable.review import AnswerError, PRReviewer, ReviewResult
 from answerable.sdk import QueryResult, QueryUsage
+from answerable.shard import Unreviewed
 
 
 def _file(path: str, lines: int = 8) -> str:
@@ -474,3 +475,25 @@ async def test_shard_review_verify_and_fix_check_queries_run_concurrently() -> N
         result = await reviewer.review(7)
     assert peak == {"review": 2, "verify": 2, "fix": 2}
     assert len(result.findings) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_shards", [1, 2])
+async def test_result_names_files_not_fully_reviewed(max_shards: int) -> None:
+    diff = _file("a.py") + _file("b.py") + _file("c.py", 40) + _file("yarn.lock", 90)
+    result, _ = await _run(
+        lambda kind, p: _result({"summary": "s", "findings": []}),
+        host=_host(diff), max_shards=max_shards,
+    )
+    # One review drops the largest files first; parts are filled in order.
+    omitted = ("a.py", "c.py") if max_shards == 1 else ("c.py",)
+    assert result.unreviewed == Unreviewed(omitted=omitted)
+
+
+@pytest.mark.asyncio
+async def test_sharded_result_names_a_file_cut_short() -> None:
+    result, _ = await _run(
+        lambda kind, p: _result({"summary": "s", "findings": []}),
+        host=_host(A + _file("big.py", 90)),
+    )
+    assert result.unreviewed == Unreviewed(cut=("big.py",))

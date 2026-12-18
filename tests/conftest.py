@@ -50,7 +50,9 @@ _RUNNER_ENV = (
 
 @pytest.fixture(autouse=True)
 def _isolate_review_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a developer's ANSWERABLE_* environment, and the runner's, out of every test."""
+    """Keep a developer's ANSWERABLE_* environment, and a CI job's GITHUB_* and runner setup, out of every test."""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
     monkeypatch.delenv(IGNORE_REPO_CONFIG_ENV_VAR, raising=False)
     for key in _CONFIG_KEYS:

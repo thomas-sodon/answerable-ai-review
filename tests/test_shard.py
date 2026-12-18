@@ -9,14 +9,18 @@ import pytest
 from answerable.review import PRReviewer
 from answerable.shard import (
     ShardPlan,
+    Unreviewed,
     chunk_path,
     chunk_paths,
+    display_name,
+    file_name,
     file_paths,
     is_noise_chunk,
     omitted_note,
     plan_shards,
     shard_header,
     split_file_chunks,
+    unreviewed_note,
 )
 
 
@@ -147,7 +151,9 @@ def test_empty_diff() -> None:
 def test_non_positive_budget_yields_no_shards(chars: int, files: int, shards: int) -> None:
     diff = _file("a.py") + _file("b.py")
     plan = plan_shards(diff, max_diff_chars=chars, max_files=files, max_shards=shards)
-    assert plan == ShardPlan(shards=(), files=(), omitted=2)
+    assert plan == ShardPlan(
+        shards=(), files=(), omitted=2, omitted_files=("a.py", "b.py"),
+    )
 
 
 def test_fits_in_one_shard_equals_truncated_diff() -> None:
@@ -350,3 +356,56 @@ def test_shard_header_caps_file_list() -> None:
     header = shard_header(plan, 0)
     assert ", ".join(names[:20]) + ", … (+5 more)]" in header
     assert "f20.py" not in header
+
+
+def test_plan_names_omitted_files_but_not_noise() -> None:
+    files = [_file(f"f{i}.py", 10) for i in range(4)]
+    diff = _file("yarn.lock") + "".join(files) + _file("x.min.js")
+    plan = plan_shards(diff, max_diff_chars=len(files[0]), max_files=50, max_shards=2)
+    # x.min.js adds short lines, so it is not minified: a name alone never
+    # makes a file noise (noise_reason; stricter than 0.3.0, P1).
+    assert plan.omitted_files == ("f2.py", "f3.py", "x.min.js")
+    assert plan.cut_files == ()
+    none = plan_shards(diff, max_diff_chars=0, max_files=50, max_shards=2)
+    assert none.omitted_files == ("f0.py", "f1.py", "f2.py", "f3.py", "x.min.js")
+
+
+def test_plan_names_files_cut_short() -> None:
+    """Both ways: a hunk over the budget, and packing that stops inside a file."""
+    giant, hunky = _file("giant.py", 100), _hunks("hunky.py", 4)
+    budget = len(_hunks("hunky.py", 1)) + 5
+    plan = plan_shards(giant + hunky, max_diff_chars=budget, max_files=50, max_shards=3)
+    assert plan.cut_files == ("giant.py", "hunky.py")
+    assert plan.omitted_files == ()
+    whole = plan_shards(giant + hunky, max_diff_chars=10_000, max_files=50, max_shards=3)
+    assert whole.cut_files == ()
+
+
+@pytest.mark.parametrize(("header", "name"), [
+    ("diff --git a/a.py b/a.py", "a.py"),
+    # A quoted name is read (chunk_path unquotes it), not shown as the header.
+    (r'diff --git "a/\303\251.py" "b/\303\251.py"', "\u00e9.py"),
+    ("diff --git ", "(unnamed file)"),
+    ("--- a/a.py", "(unnamed file)"),
+])
+def test_file_name(header: str, name: str) -> None:
+    assert file_name(f"{header}\n+x\n") == name
+
+
+def test_display_name_is_inert() -> None:
+    assert display_name("src/a-b_c (1)#@%.py") == "src/a-b_c (1)#@%.py"
+    assert display_name("a`b*c<!--d-->\r\n\x1b\x85\u2028\u202e\u2066.py") == "a?b?c?!--d--????????.py"
+    assert display_name("##[error]#[x]###[[y].py") == "##?error]#[x]###?[y].py"
+    assert len(display_name("x" * 500)) == 200
+
+
+def test_unreviewed_note() -> None:
+    assert unreviewed_note(Unreviewed()) == ""
+    assert unreviewed_note(Unreviewed(omitted=("big.py",), cut=("huge.py",))) == (
+        "Not fully reviewed: the pull request is over the size limits. Left out: `big.py`. "
+        "Cut short: `huge.py`. Raise max-diff-chars, max-files or max-shards to cover them."
+    )
+    many = Unreviewed(omitted=tuple(f"f{i}.py" for i in range(23)))
+    assert "`f19.py` and 3 more." in unreviewed_note(many)
+    assert "f20.py" not in unreviewed_note(many)
+    assert "`f22.py`." in unreviewed_note(many, cap=None)

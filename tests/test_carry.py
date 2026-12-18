@@ -243,7 +243,7 @@ def _thread(*, root_by: Actor | None = REVIEWER, replies: list[tuple[str, Actor 
             resolved: bool = True, resolver: Actor | None = None, resolved_by: str = "",
             reply_at: list[str] | None = None) -> ReviewThread:
     return ReviewThread(
-        thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**", all_bodies="",
+        thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**",
         reply_bodies=[body for body, _ in replies], is_resolved=resolved,
         root_by=written(root_by), reply_by=[written(by) for _, by in replies],
         resolver=resolver, resolved_by=resolved_by, reply_at=reply_at or [],
@@ -486,8 +486,10 @@ class TestReviewerCarriesForward:
         # may be closed by the next run on this diff, which must then post it.
         settings = _settings()
         host = _host()
+        # An ai-review issue with the finding's title (D5: the label and the title key).
         host.list_issues.return_value = [{
-            "number": 9, "title": "Division by zero in parser", "body": "a.py: division by zero in parser",
+            "number": 9, "title": "AI Review: Division by zero in parser",
+            "body": "a.py: division by zero in parser", "labels": [{"name": "ai-review"}],
         }]
         posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
             1, [_finding(), _finding(title="Unclosed file handle leaks descriptors")], "Summary",
@@ -507,8 +509,10 @@ class TestReviewerCarriesForward:
         # the next run on this diff, which must then post the bug.
         settings = _settings()
         host = _host()
+        # An ai-review issue with the finding's title (D5: the label and the title key).
         host.list_issues.return_value = [{
-            "number": 9, "title": "Division by zero in parser", "body": "a.py: division by zero in parser",
+            "number": 9, "title": "AI Review: Division by zero in parser",
+            "body": "a.py: division by zero in parser", "labels": [{"name": "ai-review"}],
         }]
         held = _finding()
         duplicate = DuplicateFinding(

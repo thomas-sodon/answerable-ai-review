@@ -95,7 +95,7 @@ class _Branch:
 
 
 def _thread() -> ReviewThread:
-    return ReviewThread(thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**", all_bodies="")
+    return ReviewThread(thread_id="T", comment_id=1, path="a.py", body="🐛 **Bug**")
 
 
 def _main(

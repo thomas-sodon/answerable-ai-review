@@ -712,18 +712,25 @@ class TestForkRecipe:
         assert "fails (result `withheld`) while a pull request from your repository is open at its head" in recipe
 
     def test_the_recipe_needs_the_replies_check_in_a_job_of_its_own(self) -> None:
-        # The quickstart runs `mode: replies` as a step of its one `review`
-        # job, and a job-level `if:` that is false skips every step: with the
-        # recipe's `if:` alone nothing runs for a fork's pull request, and its
-        # skipped review passes the only check of every pull request at its
-        # head commit.
+        # The quickstart of 0.2.0 and earlier ran `mode: replies` as a step
+        # of its one `review` job, and a job-level `if:` that is false skips
+        # every step: with the recipe's `if:` alone nothing runs for a fork's
+        # pull request, and its skipped review passes the only check of every
+        # pull request at its head commit. The quickstart now has the replies
+        # job of its own, and the review job's fork `if:`.
         readme = " ".join(DOCS["README.md"].split())
         recipe = readme[readme.index("**Pull requests from forks.**"):readme.index("**Sign the markers.**")]
-        assert "This recipe needs the replies check in a job of its own" in recipe
+        assert "This recipe needs the replies check in a job of its own, as the quickstart has it" in recipe
         assert "the replies job of *Run the gate even when the review fails* above, required as `replies`" in recipe
-        assert "a `mode: replies` step in the `review` job, as in the quickstart, is skipped with it" in recipe
+        assert (
+            "a `mode: replies` step in the `review` job, as in the quickstart of 0.2.0 and earlier, "
+            "is skipped with it"
+        ) in recipe
         assert "The replies job above still runs" not in recipe
-        always_on = readme[readme.index("Every run also does these"):readme.index("The example uses the moving")]
+        quickstart = readme[readme.index("## Quickstart"):readme.index("## Workflow recipes")]
+        assert "if: github.event.pull_request.head.repo.full_name == github.repository" in quickstart
+        assert "replies: needs: review if: ${{ !cancelled() }}" in quickstart
+        always_on = readme[readme.index("Every run also does these"):readme.index("The examples use the moving")]
         assert "That relies on the replies check running for the fork's pull request too" in always_on
         reference = " ".join(DOCS["docs/REFERENCE.md"].split())
         policy = reference[reference.index("**Same head commit.**"):]

@@ -1,5 +1,5 @@
 name: Answerable AI Review
-description: AI PR review with Claude that blocks the merge until every finding is fixed, disputed or tracked.
+description: AI PR review with Claude, plus a check that can hold the merge until each finding is resolved or answered.
 author: thomas-sodon
 branding:
   icon: check-circle
@@ -27,7 +27,7 @@ inputs:
     required: false
     default: ${{ github.event.pull_request.number || github.event.issue.number }}
   mode:
-    description: "'review' (review the diff and post findings), 'replies' (read-only check that every reviewer finding has a reply; needs no Claude credential) or 'command' (run the /answerable comment command of an issue_comment event; needs actions: write, no Claude credential and no checkout). On a merge_group event every mode runs the replies check."
+    description: "'review' (review the diff and post findings), 'replies' (read-only check that fails while a reviewer finding is neither resolved nor answered; needs no Claude credential) or 'command' (run the /answerable comment command of an issue_comment event; needs actions: write, no Claude credential and no checkout). On a merge_group event every mode runs the replies check."
     required: false
     default: review
   dry-run:
@@ -43,7 +43,7 @@ inputs:
     required: false
     default: ""
   resolve-fixed-threads:
-    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone; 'false' skips it. Empty means the settings file decides, else true."
+    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; 'false' skips it. Empty means the settings file decides, else true."
     required: false
     default: ""
   profile:
@@ -215,15 +215,11 @@ inputs:
     required: false
     default: ""
   resolvers:
-    description: "'has-reply' counts a resolved or outdated finding thread as answered only with a reply; 'any' counts resolving it (empty = the settings file, else any)."
+    description: "'can-answer' counts a finding thread as answered when someone who can answer resolves it; 'has-reply' also needs a stated answer on it. Outdated threads are never exempt. Empty means the settings file decides, else can-answer."
     required: false
     default: ""
-  answer-authors:
-    description: "Whose replies and acknowledgements answer a finding: any, humans (no bots), or write-access (people with push access, and the bot-login bot). Empty means the settings file decides, else any."
-    required: false
-    default: ""
-  bot-login:
-    description: The one bot, such as my-app[bot], whose replies count under answer-authors write-access. Never read from the settings file. Empty means none.
+  trusted-bots:
+    description: "Bot logins, comma-separated, such as my-app[bot], whose answers, acknowledgements, resolves, disputes and issue links count. Never read from the settings file. Empty means none: only people with write access can answer."
     required: false
     default: ""
   review-instructions:
@@ -423,8 +419,7 @@ runs:
         INPUT_ON_ERROR: ${{ inputs.on-error }}
         INPUT_FAIL_ON_INCOMPLETE: ${{ inputs.fail-on-incomplete }}
         INPUT_RESOLVERS: ${{ inputs.resolvers }}
-        INPUT_ANSWER_AUTHORS: ${{ inputs.answer-authors }}
-        INPUT_BOT_LOGIN: ${{ inputs.bot-login }}
+        INPUT_TRUSTED_BOTS: ${{ inputs.trusted-bots }}
         INPUT_REVIEW_INSTRUCTIONS: ${{ inputs.review-instructions }}
         INPUT_INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}
         INPUT_LEARNINGS_FILE: ${{ inputs.learnings-file }}
@@ -569,8 +564,7 @@ runs:
         [ -n "$INPUT_ON_ERROR" ] && args+=(--on-error "$INPUT_ON_ERROR")
         bool_arg fail-on-incomplete "$INPUT_FAIL_ON_INCOMPLETE"
         [ -n "$INPUT_RESOLVERS" ] && args+=(--resolvers "$INPUT_RESOLVERS")
-        [ -n "$INPUT_ANSWER_AUTHORS" ] && args+=(--answer-authors "$INPUT_ANSWER_AUTHORS")
-        [ -n "$INPUT_BOT_LOGIN" ] && args+=(--bot-login="$INPUT_BOT_LOGIN")
+        [ -n "$INPUT_TRUSTED_BOTS" ] && args+=(--trusted-bots="$INPUT_TRUSTED_BOTS")
         [ -n "$INPUT_REVIEW_INSTRUCTIONS" ] && args+=(--review-instructions="$INPUT_REVIEW_INSTRUCTIONS")
         [ -n "$INPUT_INSTRUCTIONS_FILE" ] && args+=(--instructions-file="$INPUT_INSTRUCTIONS_FILE")
         [ -n "$INPUT_LEARNINGS_FILE" ] && args+=(--learnings-file="$INPUT_LEARNINGS_FILE")

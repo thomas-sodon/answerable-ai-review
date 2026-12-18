@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -27,6 +27,7 @@ from answerable.review import (
     ReviewThread,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
+from answerable.shard import Unreviewed
 
 # ------------------------------------------------------------------
 # Helpers
@@ -51,14 +52,24 @@ AUTO = f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread was resolved.
 def _node(
     thread_id: str = "PRRT_1", body: str = AI_ROOT, *, resolved: bool = False,
     outdated: bool = False, path: str = "app/a.py", comment_id: int = 100,
-    replies: tuple[str, ...] = (),
+    replies: tuple[str | dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
+    """A thread whose root is the reviewer's (``github-actions``).  A reply
+    given as a string has no author, so :func:`hosts.with_authors` gives it
+    one: the reviewer for its own replies, else the maintainer.  One made with
+    :func:`_by_alice` is alice's, who may write.  Resolved by alice."""
     root = {"databaseId": comment_id, "path": path, "body": body, "line": 2,
             "author": {"login": "github-actions"}}
     return {
         "id": thread_id, "isResolved": resolved, "isOutdated": outdated,
-        "comments": {"nodes": [root, *({"body": r} for r in replies)]},
+        "resolvedBy": {"__typename": "User", "login": "alice"} if resolved else None,
+        "comments": {"nodes": [root, *(r if isinstance(r, dict) else {"body": r} for r in replies)]},
     }
+
+
+def _by_alice(body: str) -> dict[str, Any]:
+    """A reply by alice."""
+    return {"body": body, "author": {"__typename": "User", "login": "alice"}}
 
 
 def _thread(node: dict[str, Any]) -> ReviewThread:
@@ -80,6 +91,8 @@ def _host(nodes: list[dict[str, Any]]) -> MagicMock:
     host.get_pr_comment_bodies.return_value = []
     host.list_issues.return_value = []
     host.resolve_review_thread.return_value = True
+    # Everyone may write (0.3.0's get_permission "write"), through the bridge
+    # from get_push_permission.
     return trusted(host)
 
 
@@ -230,6 +243,7 @@ class TestReplyToReviewComment:
     (_node(replies=("Will fix",)), True),  # answered but still open
     (_node(resolved=True), False),  # already resolved
     (_node(replies=("Tracked in #12",)), False),  # an issue tracks it
+    (_node(replies=("Fixed in abc1234, the same way as #12.",)), True),  # only mentions one
     (_node(body=HUMAN_ROOT), False),  # someone else's thread
     (_node(body=HUMAN_ROOT, replies=(PERSISTS,)), True),  # reviewer reopened it
     (_node(body=HUMAN_ROOT, replies=(PERSISTS, "on it")), True),
@@ -408,13 +422,18 @@ async def test_thread_the_dedupe_matched_is_not_checked() -> None:
 
 @pytest.mark.asyncio
 async def test_a_disputed_thread_the_dedupe_matched_is_not_checked() -> None:
-    """The finding posting escalates still says its thread's defect is present."""
+    """The finding posting escalates still says its thread's defect is present.
+    Its dispute is still judged, as 0.3.0 judges every standing dispute (D9),
+    but the thread is not up to be called fixed."""
     reworded = {**BUG, "title": "Zero denominator in ratio"}
     host = _host([_node(replies=("Could not prove this defect.",))])
     dedupe = _result({"duplicates": [{"id": 0, "existing": "T0", "reason": "same"}]})
-    result, mock_query = await _run(host, _review([reworded]), dedupe, dedupe=True)
+    check = _result({"verdicts": [_fixed()]})
+    result, mock_query = await _run(host, _review([reworded]), dedupe, check, dedupe=True)
 
-    assert mock_query.await_count == 2  # review + dedupe, no fix check
+    assert mock_query.await_count == 3  # review + dedupe + the dispute's judging
+    prompt = mock_query.await_args_list[2].kwargs["prompt"]
+    assert "#### Dispute of thread 0 [" in prompt
     assert [d.thread.thread_id for d in result.disputed_matches if d.thread] == ["PRRT_1"]
     assert result.fixed == []
 
@@ -628,12 +647,16 @@ def test_resolves_alongside_new_findings() -> None:
 @pytest.mark.parametrize(("node", "unreplied"), [
     (_node(resolved=True, replies=(AUTO,)), False),  # resolved: answered
     (_node(replies=(AUTO,)), True),  # someone reopened it without a word
-    (_node(replies=(AUTO, "It is still broken because ...")), False),
+    (_node(replies=(AUTO, "It is still broken because ...")), True),  # says why, answers nothing
+    (_node(replies=(AUTO, _by_alice("Tracked in #12"))), False),
 ])
 def test_gate_does_not_count_the_auto_resolve_reply(
     node: dict[str, Any], unreplied: bool,
 ) -> None:
-    assert PRReviewer._is_unreplied_ai_thread(_thread(node)) is unreplied
+    host = MagicMock()
+    host.get_permission.return_value = "write"
+    reason = PRReviewer("owner/repo", code_host=host)._unanswered_reason(_thread(node))
+    assert (reason is not None) is unreplied
 
 
 # ------------------------------------------------------------------
@@ -653,7 +676,9 @@ class _Result:
     revised: list[object] = field(default_factory=list)
     duplicates: list[DuplicateFinding] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
+    rejected: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
+    unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
 
 def test_cli_passes_fixed_and_resolving_does_not_fail_the_run(
@@ -718,7 +743,7 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
         patch("answerable.cli.PRReviewer") as mock_cls,
         patch("answerable.cli.asyncio") as mock_asyncio,
     ):
-        mock_asyncio.run.return_value = _Result([ft])
+        mock_asyncio.run.return_value = _Result([ft, replace(ft, disputed=True)], rejected=[ft])
         mock_cls.return_value._filter_tracked_findings.side_effect = lambda f, _pr=None: f
         with pytest.raises(SystemExit) as exc:
             cli.main()
@@ -726,6 +751,8 @@ def test_cli_dry_run_lists_threads_it_would_resolve(
     assert exc.value.code == 0
     out = capsys.readouterr().out
     assert "Fixed in the current code (would resolve): 1" in out
+    assert "Rightly disputed (would resolve): 1" in out
+    assert "Wrongly disputed (would reply): 1" in out
     assert "app/a.py:2 — Division by zero: guarded at line 2" in out
     mock_cls.return_value.post_review.assert_not_called()
 

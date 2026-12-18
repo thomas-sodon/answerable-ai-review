@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import string
 from typing import Any
 
 import pytest
@@ -65,8 +66,21 @@ def _all(ctx: ReviewContext | None = None) -> dict[str, str]:
         "fix": fix_check_prompt(
             fence=fence, context=context, diff=DIFF,
             threads="### Thread 0\n" + fence.wrap("review thread 0", "On a.py:1\n\nz"),
+            dispute_key="0123abcd",
         ),
     }
+
+
+def test_prompt_formats_with_review_placeholders() -> None:
+    """The template formats with exactly the placeholders ``review`` passes
+    (main's test; the template's fields are the branch's fenced ones, S4)."""
+    fields = {name for _, name, _, _ in string.Formatter().parse(CODE_REVIEW_PROMPT) if name}
+    assert fields == {
+        "context_dirs", "data_rules", "team", "part", "linters", "extra", "finding_rule",
+        "language", "pr", "diff", "issues", "end",
+    }
+    rendered = _review(title="T", body="B", diff="D")
+    assert "Title: T" in rendered
 
 
 class TestLayout:

@@ -33,8 +33,8 @@ _FIXED_LOCALLY_MARKER = "Fixed locally with implementation-plan context."
 
 # Opening of the reply the reviewer posts on a resolved review thread whose
 # defect is still present, before unresolving the thread.  The reply-coverage
-# gate treats a thread whose *last* reply carries it as still awaiting an
-# answer, so the reviewer's own reply never counts as one.
+# gate counts no answer given before it, and the reply itself never counts as
+# one.
 _DEFECT_PERSISTS_MARKER = (
     "This finding was previously resolved, but the defect persists"
 )
@@ -42,12 +42,24 @@ _DEFECT_PERSISTS_MARKER = (
 # Opening of the reply the reviewer posts after it resolves one of its own
 # review threads because the fix-check session found the defect gone from the
 # current code.  The reviewer resolves first and replies only once that
-# succeeds.  A thread that is unresolved again while its *last* reply carries
-# this marker was reopened by someone who has not said why, so the
-# reply-coverage gate treats it as awaiting an answer, and later reviews never
-# resolve it again.
+# succeeds.  A thread that is unresolved again without an answer after this
+# reply was reopened by someone who has not said why, so the reply-coverage gate
+# treats it as awaiting an answer, and later reviews never resolve it again.
 _AUTO_RESOLVED_MARKER = (
     "Resolved automatically: this defect is no longer present"
+)
+
+# Openings of the replies the reviewer posts once the fix-check session has read
+# a "disputed: <reason>" answer against the code.  Accepted: it has resolved the
+# thread, and never resolves it again after someone unresolves it.  Rejected: the
+# dispute no longer counts, and the thread awaits another answer.
+_DISPUTE_ACCEPTED_MARKER = "Dispute accepted: the current code bears out the reason"
+_DISPUTE_REJECTED_MARKER = "Dispute not accepted: the current code contradicts the reason"
+
+# The openings of every reply the reviewer posts on a thread after which no
+# earlier answer counts.
+_REVIEWER_NOTE_MARKERS = (
+    _DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER, _DISPUTE_REJECTED_MARKER,
 )
 
 # Every terminal verdict phrase a comment-remediation tool can post — bug verdicts

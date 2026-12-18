@@ -1,55 +1,162 @@
 # Answerable
 
-**AI code review for GitHub pull requests that blocks the merge until every
-finding is answered.** Answerable reads a PR's diff, asks Claude (via the
-[Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)) for a structured
-review, and posts the findings as inline review comments. The check fails while
-new findings are unaddressed, so a PR stays blocked until someone fixes,
-disputes or tracks each one.
+**AI code review for GitHub pull requests, with a reply check that can keep a
+pull request from merging until every finding is resolved, or answered as fixed,
+disputed or tracked.** The check holds the merge once you
+[make it required](#make-the-checks-required). Answerable reads a PR's diff, asks
+Claude (via the [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/))
+for a structured review, and posts the findings as inline review comments.
+
+To answer a finding, someone with write access resolves its thread or replies
+`fixed in <commit>`, `disputed: <reason>` or `tracked in #<issue>`. "ok" or a
+question isn't an answer. The check reads the words, not the code: it doesn't
+check that the commit fixes the bug. The next review does
+[check a dispute's reason](docs/REFERENCE.md#disputed-threads). See
+[what counts as answered](docs/REFERENCE.md#what-counts-as-answered).
+
+Upgrading from 0.3.0, 0.2.x or earlier?
+[Replies that used to count may not](docs/REFERENCE.md#upgrading).
 
 [![CI](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml/badge.svg)](https://github.com/thomas-sodon/answerable-ai-review/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 
-<!-- demo screenshot goes here -->
+![A pull request thread: Answerable reports that a config change would publish releases automatically and suggests a one-line fix; the reply says the suggestion was applied.](docs/images/finding-and-fix.png)
 
-## Quickstart (GitHub Action, 2 minutes)
+*A real finding on [this repository's own pull request](https://github.com/thomas-sodon/answerable-ai-review/pull/15#discussion_r4846963934),
+with its suggested fix. Claude Code wrote the reply and applied the fix.*
+
+## Quickstart (GitHub Action)
 
 1. Add an `ANTHROPIC_API_KEY` (or a `CLAUDE_CODE_OAUTH_TOKEN`) as a repository
    secret.
-2. Commit this as `.github/workflows/ai-review.yml`:
+2. Commit these two files to your default branch. The first reviews each push
+   and then runs the reply check:
 
 ```yaml
+# .github/workflows/ai-review.yml
 name: AI review
 on:
   pull_request:
 
-permissions:
-  contents: write       # resolving a fixed thread needs it; nothing is pushed
-  pull-requests: write
-  issues: write
-
 jobs:
   review:
+    # Fork pull requests get no secrets, so they can't be reviewed.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # resolving a fixed thread needs it; nothing is pushed
+      pull-requests: write
+      issues: write
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - uses: thomas-sodon/answerable-ai-review@v0
+        continue-on-error: true
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           # or: claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-      # Optional: fail while any finding is still unanswered. Run it after the
-      # review so threads the review just resolved as fixed count as answered.
+      # Findings are held by the replies job. Fail here only if the review, or a
+      # pass after it, broke.
+      - run: >-
+          jq -e '(.outcome == "passed" or .failure_reason == "findings")
+          and (.unusable_passes // [] | length == 0)'
+          "$RUNNER_TEMP/answerable-run-review.json"
+
+  # Fails while any finding is neither resolved nor answered. Makes no Claude call.
+  replies:
+    needs: review
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
       - uses: thomas-sodon/answerable-ai-review@v0
         with:
           mode: replies
 ```
 
-3. Open a pull request. Findings appear as inline review comments, and the job
-   fails when something new was posted.
+   The second re-runs only the `replies` job when someone answers a finding, so
+   an answer doesn't pay for another review:
+
+```yaml
+# .github/workflows/ai-review-answers.yml
+name: AI review answers
+on:
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  actions: write          # re-runs the replies job
+  contents: read
+  pull-requests: read
+
+jobs:
+  recheck:
+    # Only these people can start it, because it holds an actions: write token.
+    if: >-
+      (github.event.pull_request.head.repo.full_name == github.repository ||
+       (github.event.issue.pull_request && contains(toJSON(github.event), 'answerable:overflow-ack'))) &&
+      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
+       github.event.comment.user.login == (github.event.pull_request.user.login || github.event.issue.user.login))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: ai-review-answers-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          info="$(gh pr view "$PR" --json headRefOid,isCrossRepository --jq '"\(.headRefOid) \(.isCrossRepository)"')"
+          read -r sha fork <<< "$info"
+          [ "$fork" = "false" ] || exit 0
+          # A job can be re-run only once its whole run has finished.
+          for _ in $(seq 120); do
+            info="$(gh run list --workflow ai-review.yml --event pull_request --commit "$sha" --limit 1 --json databaseId,status --jq '.[0] | "\(.databaseId) \(.status)"')"
+            read -r run state <<< "$info"
+            [ "$run" != "null" ] || exit 0
+            [ "$state" != "completed" ] || break
+            sleep 20
+          done
+          if [ "$state" != "completed" ]; then
+            echo "::error::The AI review run is still going. Re-run this job once it finishes."
+            exit 1
+          fi
+          job="$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "replies") | .databaseId')"
+          if [ -z "$job" ]; then
+            echo "::error::The AI review run has no replies job to re-run."
+            exit 1
+          fi
+          gh api -X POST "repos/$GH_REPO/actions/jobs/$job/rerun" --silent
+```
+
+3. Open a pull request. Findings appear as inline review comments, and `replies`
+   fails until each one is resolved or answered. Its log says for each finding
+   why a reply didn't count and which words would; annotations show the first
+   few.
+4. [Make the checks required](#make-the-checks-required). Until you do, a
+   failing check doesn't stop anyone from merging.
+
+Only an answer from someone with write access counts. If a bot answers findings
+for you, name it in [`trusted-bots`](docs/REFERENCE.md#who-can-answer).
+
+A comment re-runs `replies` when GitHub marks it as from the repository's owner, a member or a collaborator,
+or when it is from the pull request's author; otherwise, on a public repository,
+any passer-by could use up the re-runs. Resolving a thread starts no workflow,
+and neither may an answer from someone whose organization membership is private.
+To count those, open the failed run and choose **Re-run failed jobs**; while
+`review` is green that re-runs only `replies`. GitHub allows
+[50 re-runs of a run, within 30 days](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs);
+after that, push a commit.
 
 Every run also does these, with no setting:
 
@@ -77,19 +184,53 @@ Every run also does these, with no setting:
 - It writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs).
 - Nothing the PR's author wrote can keep a finding from being posted.
-  Answerable's own threads and *Additional findings* lines, issues
-  Answerable or a person with push access opened, a reply by one of them
-  that names an issue, and feedback by a person with push access can (fewer
-  of them a bug, and anyone else's feedback a finding that doesn't fail the
-  check); see the [Security model](#security-model).
+  Answerable's own threads and *Additional findings* lines, `ai-review`
+  issues Answerable or a person with write access opened, a `tracked in`
+  reply by one of them or a trusted bot, and feedback by a person with write
+  access can (fewer of them a bug, and anyone else's feedback a finding that
+  doesn't fail the check); see the [Security model](#security-model).
 - `mode: replies` also fails while another open pull request at the same head
   commit has a blocking unanswered finding, and while a pull request from a
   fork and one from your repository are open at the same head commit. That
   relies on the replies check running for the fork's pull request too, in a
-  job of its own (*Pull requests from forks* under
+  job of its own, as the quickstart's `replies` job does (*Pull requests from
+  forks* under [Workflow recipes](#workflow-recipes)).
+
+### Make the checks required
+
+First get both checks to pass on one pull request: GitHub expects a required
+check to have
+[passed in the repository in the last seven days](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks).
+Then use one of these, as a repository admin:
+
+- **Branch protection:** go to **Settings > Branches**, and add a classic branch
+  protection rule for your default branch or edit the one it has. Select
+  **Require status checks to pass before merging**, then search for and select
+  `review` and `replies`.
+- **Ruleset:** go to **Settings > Rulesets**, choose **New ruleset > New branch
+  ruleset**, and set its enforcement status to **Active**. Add your default
+  branch as a target, select the rule that requires status checks to pass, and
+  add `review` and `replies` with the plus button.
+
+`review` fails when the review, or one of the passes after it, broke, and
+`replies` when a finding is neither resolved nor answered. What happens on some
+pull requests may surprise you:
+
+- **From a fork:** GitHub gives them no secrets, so `review` is skipped, which
+  counts as success, and `replies` finds nothing and passes. Both checks are
+  green and nothing was reviewed, so have a person review those. While a pull
+  request from your repository is open at the same head commit, `replies`
+  fails on both instead (*Pull requests from forks* under
+  [Workflow recipes](#workflow-recipes)).
+- **From Dependabot:** they don't get your Actions secrets either, so `review`
+  fails unless you also add the key as a
+  [Dependabot secret](https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions#accessing-secrets).
+- **In GitHub's merge queue:** add `merge_group:` to the first workflow's
+  `on:`. There `review` is skipped and `replies` checks the pull request the
+  queue names, with no Claude credential (*Merge queue* under
   [Workflow recipes](#workflow-recipes)).
 
-The example uses the moving `@v0` tag for brevity; pin a full commit SHA in
+The examples use the moving `@v0` tag for brevity; pin a full commit SHA in
 your own workflows (see [Security model](#security-model)). All action
 inputs are listed in [docs/REFERENCE.md](docs/REFERENCE.md#github-action-inputs).
 Settings can also go in `answerable.toml` on your default branch; see
@@ -150,9 +291,10 @@ no longer count. If your CI must also run on those, leave `review` and
 `replies` out of it and keep them in the quickstart's workflow, which has no
 `push` trigger.
 
-**Run the gate even when the review fails.** The replies job runs after the
-review, so threads the review just resolved count as answered, and is skipped
-only when a newer push cancelled the review:
+**Run the gate even when the review fails.** The quickstart's replies job
+runs after the review, so threads the review just resolved count as answered,
+and runs when the review failed or was skipped too. With *One review per pull
+request at a time*, skip it only when a newer push cancelled the review:
 
 ```yaml
   replies:
@@ -168,9 +310,9 @@ only when a newer push cancelled the review:
           mode: replies
 ```
 
-**Make the checks required.** In a ruleset (Settings, Rules, Rulesets) for
-your default branch, turn on *Require status checks to pass* and add `review`
-and `replies` (the job names), and every job `review` needs, each with
+**Make the checks required.** As in
+[Make the checks required](#make-the-checks-required) above, require `review`
+and `replies` (the job names), and also every job `review` needs, each with
 *GitHub Actions* (app ID 15368) as its source, so no other app or commit
 status can stand in for them. A pull request runs the
 workflow files it changes, so also require a code owner's review for
@@ -205,22 +347,22 @@ credential ([Merge queue](docs/REFERENCE.md#merge-queue)). Keep the queue's
 only its own pull request.
 
 **Pull requests from forks.** They get no repository secrets and a read-only
-token, so skip the review there, and keep the replies job, which needs
-neither:
+token, so the quickstart skips the review there, and keeps the replies job,
+which needs neither:
 
 ```yaml
   review:
     if: github.event.pull_request.head.repo.full_name == github.repository
 ```
 
-This recipe needs the replies check in a job of its own: the replies job of
-*Run the gate even when the review fails* above, required as `replies`
-(*Make the checks required*), whose `if:` still runs it when `review` is
-skipped. An `if:` on a job that is false skips every step of it, so a
-`mode: replies` step in the `review` job, as in the quickstart, is skipped
-with it: nothing would run for a fork's pull request, and its skipped
-`review` would pass that check for every pull request at its head commit,
-with nothing failing there.
+This recipe needs the replies check in a job of its own, as the quickstart
+has it: the replies job of *Run the gate even when the review fails* above,
+required as `replies` (*Make the checks required*), whose `if:` still runs it
+when `review` is skipped. An `if:` on a job that is false skips every step of
+it, so a `mode: replies` step in the `review` job, as in the quickstart of
+0.2.0 and earlier, is skipped with it: nothing would run for a fork's pull
+request, and its skipped `review` would pass that check for every pull
+request at its head commit, with nothing failing there.
 
 The replies job still runs. With no review there are no findings, so it
 passes: review a fork's pull request yourself. A skipped job passes its check
@@ -300,8 +442,9 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **Fetch:** reads the PR diff and metadata through the `gh` CLI, truncated to a
   configurable size and file count — or, with `--max-shards`, reviewed in parts.
   Lockfiles, and generated or minified files that carry the signs of one, are
-  left out; `include-paths` and `exclude-paths` narrow it further, and the
-  posted review names the files it did not read. See
+  left out; `include-paths` and `exclude-paths` narrow it further, and
+  [files left out or cut short are named](docs/REFERENCE.md#files-not-fully-reviewed)
+  in the log, an annotation, the job summary and any review it posts. See
   [Diff scope](docs/REFERENCE.md#diff-scope). Drafts, labels, base branches
   and bot authors can [skip the review](docs/REFERENCE.md#skipping-a-review).
 - **Review:** sends the diff to Claude with read-only `Read`/`Glob`/`Grep`
@@ -332,8 +475,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   that repeats feedback that may hold it back: a bug, only Answerable's own
   finding threads or a thread Answerable linked to an issue; a finding that fails the
   check, also Answerable's own *Additional findings* lines that fail it and
-  feedback by a person with push access; a finding that doesn't, any
-  feedback. Other repeats are posted (see
+  feedback by a person with write access who isn't the PR's author; a
+  finding that doesn't, any feedback. Other repeats are posted (see
   [Dedupe](docs/REFERENCE.md#dedupe-against-existing-feedback)). What the
   PR's author wrote is context only and never makes a finding a duplicate.
   A bug that repeats a *resolved* thread is still broken, so instead of
@@ -346,24 +489,32 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
   replying with the evidence. A thread that a finding from this run matches is
-  never resolved, and when the session is unsure the thread stays open. Turn
-  it off with `resolve-fixed-threads: false`.
-- **De-duplicate:** drops findings already tracked by an issue that a
-  maintainer opened, or by the issue Answerable opened for that finding, or
-  matching one of Answerable's own open review threads. It replies on and unresolves its own resolved thread whose
-  bug is still there, says the same on its own outdated thread, and
-  escalates disputed findings to a GitHub issue instead of re-posting them.
-  A bug that matches anyone else's thread is posted as a new finding: that
+  never resolved as fixed, and when the session is unsure the thread stays open. If you
+  disputed a finding, it checks your reason: it resolves the thread if you are
+  right, and replies if the code contradicts you. Turn it off with `resolve-fixed-threads: false`.
+- **De-duplicate:** skips a finding that one of Answerable's own threads
+  already raises under the same title near the same line, and drops one that
+  an open issue labelled `ai-review`, opened by Answerable or by a person with
+  write access who isn't the PR's author, tracks: it names the file and has
+  the same title. It replies on and unresolves its own resolved thread whose
+  bug is still there, unless a dispute it accepted, or a `tracked in` reply by
+  someone who can answer, keeps it shut, and says the same on its own outdated
+  thread. It opens such an issue when the last reply on its own open thread,
+  by someone who can answer, starts with *Could not prove this defect* (or
+  *bug*) and a later review finds it again under the same title, or when
+  someone who can answer resolved its thread over *Dispute not accepted*.
+  Other replies, such as "disputed: by design", don't open one. A bug that
+  matches a thread someone else started is posted as a new finding: that
   thread's author could delete it.
 - **Post and gate:** posts one review (inline comments, plus an *Additional
   findings* list for findings that cannot be anchored to a diff line) and exits non-zero when anything
   new was posted. A separate reply-coverage mode (`mode: replies`) makes no
-  Claude call and fails while any finding is still unanswered, or while
-  another open pull request at the same head commit has one. `fail-on: bug`
-  fails only on bugs, `observe: true` reports without failing, `on-error:
-  warn` passes a review that could not run for want of a credential or
-  because GitHub was down, and `answer-authors` and `resolvers` decide what
-  counts as an answer. See [Gate policy](docs/REFERENCE.md#gate-policy).
+  Claude call and fails while any finding is neither resolved nor answered,
+  or while another open pull request at the same head commit has one.
+  `fail-on: bug` fails only on bugs, `observe: true` reports without failing,
+  `on-error: warn` passes a review that could not run for want of a
+  credential or because GitHub was down, and `resolvers` and `trusted-bots`
+  decide what counts as an answer. See [Gate policy](docs/REFERENCE.md#gate-policy).
 - **Report:** writes a [job summary](docs/REFERENCE.md#job-summary) and sets
   [step outputs](docs/REFERENCE.md#action-outputs) such as `result` and
   `blocking-count`. On request it also writes a findings file (every finding
@@ -387,7 +538,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
 
 - **What the model can do.** Every Claude session gets three tools, `Read`,
   `Glob` and `Grep`. There is no shell, write, web, subagent or MCP tool, and
-  if a session calls any other tool the run fails. Versions up to 0.1.4 only
+  if a session calls any other tool the run fails (but for
+  [one harmless exception](docs/REFERENCE.md#claude-sessions)). Versions up to 0.1.4 only
   pre-approved those three and left the rest available, so Claude could also
   use others, such as read-only shell commands, and read files anywhere on the
   runner. Fetching the PR, posting comments and opening issues are done by the
@@ -436,12 +588,14 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   get one warning, and never a one-click suggestion. Log lines can't be read as
   workflow commands. See [Output safety](docs/REFERENCE.md#output-safety).
 - **The PR's author can't hold back a finding.** A finding is held back only
-  by Answerable's own threads, an issue Answerable or a person with push
-  access opened, a reply by one of them that names an issue explicitly, or
-  feedback the dedupe session finds it repeats: an *Additional findings*
-  line of Answerable's that fails the check too, or feedback by a person with
-  push access; a bug, only by Answerable's own threads or a thread linked to
-  an issue. A finding that doesn't fail the check (below `fail-on`) is also
+  by Answerable's own threads, an `ai-review` issue Answerable or a person
+  with write access opened, a `tracked in` reply by one of them or a trusted
+  bot, or feedback the dedupe session finds it repeats: an *Additional
+  findings* line of Answerable's that fails the check too, or feedback by a
+  person with write access; a bug, only by Answerable's own threads (a
+  `tracked in` reply on one of them holds it once posted after Answerable's
+  latest *defect persists* reply there) or a thread Answerable linked to an
+  issue. A finding that doesn't fail the check (below `fail-on`) is also
   held back by anyone else's feedback it repeats. None of them counts when
   the PR's author wrote it or someone else edited it. Before posting, one
   last check re-reads every finding that fails the check and that a step
@@ -460,9 +614,11 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   [Trust and markers](docs/REFERENCE.md#trust-and-markers).
 - **What this doesn't prevent.** The PR's text can still try to talk the model
   into missing a defect or posting a misleading comment, and files past the
-  [size limits](docs/REFERENCE.md#cli-usage) aren't reviewed (the review says
-  which). Someone who can
-  change the workflow file can change or remove the review. Treat it as a check
+  [size limits](docs/REFERENCE.md#files-not-fully-reviewed) aren't reviewed
+  (the run names them, and doesn't fail for it unless
+  `fail-on-incomplete: true`). Someone who can
+  change the workflow file can change or remove the review and the reply check.
+  Treat it as a check
   on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic
   credential and the GitHub token to the reviewer only as environment variables

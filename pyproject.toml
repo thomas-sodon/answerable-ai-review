@@ -1,7 +1,7 @@
 [project]
 name = "answerable"
-version = "0.2.0"
-description = "AI code review for GitHub pull requests that blocks the merge until every finding is answered"
+version = "0.3.0"
+description = "AI code review for GitHub pull requests, with a reply check that can hold the merge until every finding gets a response"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

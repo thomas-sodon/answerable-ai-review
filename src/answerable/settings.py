@@ -71,8 +71,8 @@ CONFIDENCES = ("low", "medium", "high")
 PRE_EXISTING_POLICIES = ("block", "non-blocking", "omit")
 # The gate policy's choices (answerable.policy).
 ON_ERROR_POLICIES = ("fail", "warn")
-RESOLVERS = ("any", "has-reply")
-ANSWER_AUTHORS = ("any", "humans", "write-access")
+# Whose resolve answers a finding thread (answerable.policy).
+RESOLVERS = ("can-answer", "has-reply")
 
 # The values each ``profile`` sets.  A preset sits below the settings file in
 # :func:`resolve`: any layer that sets one of these keys wins over it.
@@ -653,25 +653,18 @@ SPECS: tuple[SettingSpec, ...] = (
         ),
     ),
     SettingSpec(
-        "resolvers", "enum", "any", input="resolvers", choices=RESOLVERS,
+        "resolvers", "enum", "can-answer", input="resolvers", choices=RESOLVERS,
         help=(
-            "'has-reply': a resolved or outdated finding thread counts as answered "
-            "only with a reply; 'any': resolving it is enough"
+            "'can-answer': a finding thread counts as answered when someone who can "
+            "answer resolves it; 'has-reply': it also needs a stated answer on it. "
+            "Outdated threads are never exempt"
         ),
     ),
     SettingSpec(
-        "answer_authors", "enum", "any", input="answer-authors", choices=ANSWER_AUTHORS,
+        "trusted_bots", "str", "", file_ok=False, input="trusted-bots", metavar="LOGINS",
         help=(
-            "Whose replies and acknowledgements answer a finding: 'any', 'humans' (no "
-            "bots), or 'write-access' (people with push access, and the bot-login bot)"
-        ),
-    ),
-    SettingSpec(
-        "bot_login", "str", "", file_ok=False, input="bot-login", validate=validate_login,
-        metavar="LOGIN",
-        help=(
-            "The one bot (such as my-app[bot]) whose replies count under "
-            "answer-authors write-access"
+            "Comma-separated bot logins whose answers count, such as "
+            "my-app[bot] (default: none; only people with write access)"
         ),
     ),
     # -- Team instructions and context (answerable.instructions) --------------

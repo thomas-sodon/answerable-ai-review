@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -300,6 +301,12 @@ _ISSUE_COMMENTS_QUERY = (
     f"comments(first:100,after:$after){{{_PAGE_INFO} nodes{{databaseId body {_EDIT_FIELDS}}}}}"
     "}}}"
 )
+_PR_COMMENTS_QUERY = (
+    "query($owner:String!,$repo:String!,$pr:Int!,$after:String){"
+    "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
+    f"comments(first:100,after:$after){{{_PAGE_INFO} nodes{{body {_EDIT_FIELDS}}}}}"
+    "}}}"
+)
 _OPEN_ISSUES_QUERY = (
     "query($owner:String!,$repo:String!,$after:String){"
     "repository(owner:$owner,name:$repo){"
@@ -308,6 +315,8 @@ _OPEN_ISSUES_QUERY = (
     f"timelineItems(itemTypes:[RENAMED_TITLE_EVENT],last:1){{nodes{{... on RenamedTitleEvent{{actor{_ACTOR}}}}}}}"
     "}}}}"
 )
+# A label Python names in a query: plain text, never a value from a comment.
+_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,49}")
 _CLOSING_ISSUES_QUERY = (
     "query($owner:String!,$repo:String!,$pr:Int!){"
     "repository(owner:$owner,name:$repo){pullRequest(number:$pr){"
@@ -391,6 +400,10 @@ class CodeHost(Protocol):
 
     def get_pr_comment_bodies(self, pr_number: int) -> list[str]: ...
 
+    def get_pr_comments(self, pr_number: int) -> list[dict[str, Any]]: ...
+
+    def get_permission(self, login: str) -> str: ...
+
     def check_connectivity(self, pr_number: int) -> None: ...
 
     def reply_to_review_comment(
@@ -435,7 +448,7 @@ class CodeHost(Protocol):
 
     def get_pr_issue_comments(self, pr_number: int) -> list[CommentRecord]: ...
 
-    def list_open_issues(self) -> list[IssueRecord]: ...
+    def list_open_issues(self, *, labels: Sequence[str] = ()) -> list[IssueRecord]: ...
 
     def get_push_permission(self, login: str) -> bool: ...
 
@@ -573,9 +586,8 @@ class GitHubClient:
         endpoint (``gh pr view``, behind the overflow review bodies and the
         ack roll-up) and the GraphQL endpoint (``gh api graphql``, behind the
         inline review threads — the audit's primary data source).
-        The GraphQL probe is skipped only when no valid repo is
-        configured, mirroring :meth:`get_pr_review_threads`, which then makes no
-        GraphQL call at all (returns ``[]`` unconditionally).
+        The GraphQL probe is skipped only when the repo isn't ``owner/repo``;
+        :meth:`get_pr_review_threads` then raises.
         """
         self._run([
             "gh", "pr", "view", str(pr_number),
@@ -1099,6 +1111,30 @@ class GitHubClient:
         payload: dict[str, Any] = data["data"]
         return payload
 
+    @staticmethod
+    def _page_of(page: Any, what: str, *, exact: bool) -> tuple[list[Any], str | None]:
+        """A connection *page*'s nodes and the cursor of the page after it.
+
+        The cursor is ``None`` on the last page.  Raises :class:`GitHubError`
+        for a page that leaves the list incomplete: no node list, no
+        ``pageInfo``, or a next page without a cursor.  An *exact* page also
+        needs ``hasNextPage`` to be a boolean and every node to be an object,
+        since a null node is an item GitHub could not return.
+        """
+        items = page.get("nodes") if isinstance(page, dict) else None
+        info = page.get("pageInfo") if isinstance(page, dict) else None
+        if not isinstance(items, list) or not isinstance(info, dict):
+            raise GitHubError(f"Could not read {what}: GitHub returned no list")
+        more = info.get("hasNextPage")
+        if exact and (not isinstance(more, bool) or not all(isinstance(n, dict) for n in items)):
+            raise GitHubError(f"Could not read {what}: GitHub returned part of a page")
+        if more is not True:
+            return items, None
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise GitHubError(f"Could not read {what}: no cursor for the next page")
+        return items, cursor
+
     def _paginate(
         self,
         query: str,
@@ -1108,30 +1144,31 @@ class GitHubClient:
         *,
         max_pages: int = MAX_PAGES,
         strict: bool = True,
+        exact: bool = False,
+        after: str | None = None,
     ) -> list[Any]:
         """Every node of the connection at *path* in *query*'s data, page by page.
 
-        *query* takes ``$after``.  Past *max_pages* a *strict* read raises
-        :class:`GitHubError` (fail closed); otherwise it returns what it read.
-        A page without ``pageInfo`` or a node list raises.
+        *query* takes ``$after``; the first page read is the one after
+        *after*.  Past *max_pages* a *strict* read raises :class:`GitHubError`
+        (fail closed); otherwise it returns what it read.  A page without
+        ``pageInfo`` or a node list raises.  An *exact* read also raises on
+        a malformed page (:meth:`_page_of`) and on a cursor GitHub returned
+        before, so it never takes part of a list for all of it.
         """
         nodes: list[Any] = []
-        after: str | None = None
+        seen = {after}
         for _page in range(max_pages):
             data: Any = self._graphql(query, {**variables, "after": after}, what)
             for key in path:
                 data = data.get(key) if isinstance(data, dict) else None
-            page = data if isinstance(data, dict) else None
-            items = page.get("nodes") if page else None
-            info = page.get("pageInfo") if page else None
-            if not isinstance(items, list) or not isinstance(info, dict):
-                raise GitHubError(f"Could not read {what}: GitHub returned no list")
+            items, cursor = self._page_of(data, what, exact=exact)
             nodes.extend(items)
-            cursor = info.get("endCursor")
-            if info.get("hasNextPage") is not True:
+            if cursor is None:
                 return nodes
-            if not isinstance(cursor, str) or not cursor:
-                raise GitHubError(f"Could not read {what}: no cursor for the next page")
+            if exact and cursor in seen:
+                raise GitHubError(f"Could not read {what}: GitHub returned the same page cursor twice")
+            seen.add(cursor)
             after = cursor
         if strict:
             raise GitHubError(
@@ -1148,37 +1185,37 @@ class GitHubClient:
 
         Each node is GraphQL's ``{id isResolved isOutdated resolvedBy
         comments{nodes}}``; a comment carries its author (with
-        ``__typename``), ``createdAt``, ``lastEditedAt`` and ``editor``.  Threads and each
-        thread's comments are read page by page; a PR that needs more than
-        :data:`MAX_PAGES` pages raises :class:`GitHubError`, as does any
-        failed or malformed read, so the gate never decides on part of them.
-        ``[]`` without a valid repo.
+        ``__typename``), ``createdAt``, ``lastEditedAt`` and ``editor``.
+        Threads and each thread's comments are read page by page.  Raises
+        :class:`GitHubError` if any of them can't be read: a thread or a reply
+        left out here would look answered to the reply-coverage gate.  So a
+        PR that needs more than :data:`MAX_PAGES` pages raises, as does a repo
+        that is not ``owner/repo`` and any failed or malformed read.
         """
         parts = self._valid_repo_parts()
         if parts is None:
-            return []
+            raise GitHubError(
+                f"Could not read review threads: repo must be owner/repo, not {self._repo!r}",
+            )
         owner, repo = parts
-        what = f"review threads for PR #{pr_number}"
+        what = f"all review threads for PR #{pr_number}"
         threads = self._paginate(
             _THREADS_QUERY, {"owner": owner, "repo": repo, "pr": pr_number},
-            ("repository", "pullRequest", "reviewThreads"), what,
+            ("repository", "pullRequest", "reviewThreads"), what, exact=True,
         )
         budget = MAX_PAGES
         for thread in threads:
-            if not isinstance(thread, dict):
-                continue
             comments = thread.get("comments")
-            info = comments.get("pageInfo") if isinstance(comments, dict) else None
-            nodes = comments.get("nodes") if isinstance(comments, dict) else None
-            if not isinstance(info, dict) or not isinstance(nodes, list):
+            if not isinstance(comments, dict):
                 raise GitHubError(f"Could not read {what}: a thread came back without its comments")
-            if info.get("hasNextPage") is not True:
+            nodes, cursor = self._page_of(comments, what, exact=True)
+            if cursor is None:
                 continue
             thread_id = thread.get("id")
-            cursor = info.get("endCursor")
-            if not isinstance(thread_id, str) or not isinstance(cursor, str):
+            if not isinstance(thread_id, str) or not thread_id:
                 raise GitHubError(f"Could not read {what}: no cursor for a thread's comments")
             rest: list[Any] = []
+            seen = {cursor}
             after: str | None = cursor
             while after is not None:
                 budget -= 1
@@ -1192,18 +1229,17 @@ class GitHubClient:
                 )
                 node = data.get("node")
                 page = node.get("comments") if isinstance(node, dict) else None
-                more = page.get("nodes") if isinstance(page, dict) else None
-                page_info = page.get("pageInfo") if isinstance(page, dict) else None
-                if not isinstance(more, list) or not isinstance(page_info, dict):
+                if not isinstance(page, dict):
                     raise GitHubError(f"Could not read {what}: a thread's replies came back empty")
+                more, after = self._page_of(page, what, exact=True)
                 rest.extend(more)
-                next_cursor = page_info.get("endCursor")
-                if page_info.get("hasNextPage") is True:
-                    if not isinstance(next_cursor, str) or not next_cursor:
-                        raise GitHubError(f"Could not read {what}: no cursor for a thread's comments")
-                    after = next_cursor
-                else:
-                    after = None
+                if after is not None:
+                    if after in seen:
+                        raise GitHubError(
+                            f"Could not read {what}: GitHub returned the same cursor twice for a "
+                            "thread's replies",
+                        )
+                    seen.add(after)
             thread["comments"] = {
                 "nodes": [*nodes, *rest],
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
@@ -1285,26 +1321,38 @@ class GitHubClient:
             ))
         return records
 
-    def list_open_issues(self) -> list[IssueRecord]:
+    def list_open_issues(self, *, labels: Sequence[str] = ()) -> list[IssueRecord]:
         """The repository's open issues, newest first, with authors and edits.
 
+        With *labels*, only issues GitHub returns for them (the ``issues``
+        connection's ``labels:`` argument, which matches any of them), so a
+        large repository costs a page of its labelled issues, not of all of
+        them.  Callers still check each issue's labels themselves.
         At most :data:`MAX_ISSUE_PAGES` pages: fewer issues only means fewer
-        findings count as tracked.  Raises :class:`GitHubError` on a failed read.
+        findings count as tracked.  Raises :class:`GitHubError` on a failed
+        read, and :class:`ValueError` for a label that is not plain text.
         """
+        for label in labels:
+            if not isinstance(label, str) or not _LABEL_RE.fullmatch(label):
+                raise ValueError("a label in a query is plain text")
         parts = self._valid_repo_parts()
         if parts is None:
             raise GitHubError("No valid owner/repo configured")
         owner, repo = parts
+        query = _OPEN_ISSUES_QUERY
+        if labels:
+            names = ",".join(json.dumps(label) for label in labels)
+            query = query.replace("issues(states:OPEN,", f"issues(states:OPEN,labels:[{names}],", 1)
         nodes = self._paginate(
-            _OPEN_ISSUES_QUERY, {"owner": owner, "repo": repo},
+            query, {"owner": owner, "repo": repo},
             ("repository", "issues"), "open issues", max_pages=MAX_ISSUE_PAGES, strict=False,
         )
         records: list[IssueRecord] = []
         for node in nodes:
             if not isinstance(node, dict) or not isinstance(node.get("number"), int):
                 continue
-            labels = node.get("labels")
-            label_nodes = labels.get("nodes") if isinstance(labels, dict) else None
+            label_list = node.get("labels")
+            label_nodes = label_list.get("nodes") if isinstance(label_list, dict) else None
             by = authorship_of(node)
             timeline = node.get("timelineItems")
             renames = timeline.get("nodes") if isinstance(timeline, dict) else None
@@ -1422,7 +1470,7 @@ class GitHubClient:
     def get_pr_comment_bodies(self, pr_number: int) -> list[str]:
         """Fetch the bodies of a PR's issue comments, oldest first.
 
-        Used to locate the roll-up overflow acknowledgement comment.
+        Used to show the dedupe session what was already said.
         """
         comments = self._view_pr(pr_number, "comments").get("comments") or []
         return [
@@ -1430,6 +1478,55 @@ class GitHubClient:
             for comment in comments
             if isinstance(comment, dict)
         ]
+
+    def get_pr_comments(self, pr_number: int) -> list[dict[str, Any]]:
+        """Return every issue comment of the PR, oldest first, with its author.
+
+        Each has a ``body`` and an ``author`` (``__typename`` and ``login``, or
+        null for a deleted account), with ``lastEditedAt`` and ``editor``;
+        ``gh pr view`` doesn't say which authors are bots.  Raises
+        :class:`GitHubError` unless every page is read in full.  The gate reads
+        overflow acknowledgements through :meth:`get_pr_issue_comments`, which
+        records who wrote and who edited each comment.
+        """
+        parts = self._valid_repo_parts()
+        if parts is None:
+            raise GitHubError(
+                f"Could not read PR comments: repo must be owner/repo, not {self._repo!r}",
+            )
+        owner, repo = parts
+        nodes: list[dict[str, Any]] = self._paginate(
+            _PR_COMMENTS_QUERY, {"owner": owner, "repo": repo, "pr": pr_number},
+            ("repository", "pullRequest", "comments"), f"all comments for PR #{pr_number}",
+            exact=True,
+        )
+        return nodes
+
+    def get_permission(self, login: str) -> str:
+        """Return *login*'s permission on the repository.
+
+        One of ``admin``, ``write``, ``read`` and ``none``, counting every grant
+        (repository, team, organisation).  GitHub reports the base role, so
+        ``maintain`` is ``write`` and ``triage`` is ``read``.  A login that is no
+        user's has ``none``; any other failure raises.
+        """
+        if not self._repo:
+            raise GitHubError("Cannot read a permission: no repo configured")
+        try:
+            result = self._run([
+                "gh", "api",
+                f"repos/{self._repo}/collaborators/{quote(login, safe='')}/permission",
+                "--jq", ".permission",
+            ])
+        except GitHubError as exc:
+            if "is not a user" in str(exc):
+                return "none"
+            raise GitHubError(
+                f"Could not read @{login}'s permission on this repository, so their "
+                "reply can't be counted. The token needs metadata: read, which "
+                f"github.token has by default.\n{exc}"
+            ) from exc
+        return result.stdout.strip()
 
     # -- Best-effort methods ------------------------------------------------
 

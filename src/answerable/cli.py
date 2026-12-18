@@ -32,24 +32,38 @@ reply saying the defect persists and is unresolved instead.
 
 Another fresh session checks the reviewer's open review threads against the
 current code. Threads whose defect is gone are resolved, with a reply saying
-why; threads this run's findings match again are never resolved. When unsure,
-the thread stays open. ``--skip-resolve-fixed`` turns that pass off.
+why; threads this run's findings match again are never resolved as fixed. When unsure,
+the thread stays open. It also checks the reason of a "disputed: <reason>" answer:
+the thread is resolved if the reason holds, and gets a reply, after which it needs
+another answer, if the code contradicts it. ``--skip-resolve-fixed`` turns that
+pass off.
 
 Exits 1 whenever the reviewer produces a comment — i.e. a finding of any
 severity (bug, suggestion, or nit) is newly posted, or a bug is flagged as
 persisting on one of the reviewer's own resolved threads — so the PR is
-blocked until those comments are addressed. Findings already tracked by open issues, escalated to issues,
-or matching an existing review thread are not freshly produced and do not
+blocked until those comments are addressed. A finding is not posted when an
+open issue labelled ``ai-review`` names its file and has the same title, and
+the reviewer or someone with write access (not the PR's author) opened it.
+When someone with write access replies "Could not prove this defect" (or
+"bug") on one of the reviewer's own open threads and a later review finds it
+again, it becomes such an issue instead. Findings held back by an issue,
+escalated to one, or matching an existing review thread are not freshly produced and do not
 affect the exit code, and neither do threads resolved as fixed. Infrastructure failures (API errors, SDK crashes) also
 exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
-was not given and an answer from Claude that is unusable twice in a row.
+was not given (a few refused calls to ``StructuredOutput`` aside) and an answer from Claude that is unusable twice in a row.
 
 With ``--mode replies`` (or ``--require-comment-replies``) the diff review and posting are skipped
 entirely: the run becomes a read-only audit that makes no model call and exits
 1 if any of the reviewer's own findings (inline thread or overflow) still lack
-a reply. A gh/GraphQL outage during the audit fails the gate closed (exit 1)
-rather than being mistaken for "all comments replied" — the audit probes
-connectivity first.
+an answer. A thread is answered when someone with write access to the
+repository resolved it or replied "fixed in <commit>", "disputed: <reason>" or
+"tracked in #<issue>"; an overflow finding needs the same words in a PR comment.
+Bots' replies count only if named in ``--trusted-bots``. A gh/GraphQL outage
+during the audit, or a permission that can't be read, fails the gate closed
+(exit 1) rather than being mistaken for "everything answered".
+
+Files the size limits left out or cut short are named in the log, in a posted
+review and, under GitHub Actions, in an annotation and the job summary.
 
 ``--run-record PATH`` writes a small JSON summary of the run to PATH.  Under
 GitHub Actions the run also writes the action outputs and a job summary
@@ -102,14 +116,15 @@ from answerable.noise import REASON_TEXT as NOISE_REASON_TEXT
 from answerable.onerror import allowed_error
 from answerable.output import OutputPolicy
 from answerable.pinning import is_commit_sha
+from answerable.policy import _INLINE_ANSWER_HELP as _INLINE_ANSWER_HELP
 from answerable.policy import GatePolicy
 from answerable.provider import base_url_host
 from answerable.report import ReportItem, RunReport, md_code
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
-    ACK_AUTHOR,
     ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
+    ACK_NO_WRITE,
     ACK_NOT_FIRST,
     ACK_PASTED_FINDING,
     ACK_SHOWN_HANDLE,
@@ -119,14 +134,23 @@ from answerable.review import (
     PostReviewResult,
     PRReviewer,
     ReviewThread,
+    UnrepliedComments,
     WithheldFinding,
     _extract_thread_title,
 )
-from answerable.sanitize import SafeLogFormatter, safe_json, safe_lines, safe_log, scrub_secrets
+from answerable.sanitize import (
+    SafeLogFormatter,
+    escape_annotation,
+    safe_json,
+    safe_lines,
+    safe_log,
+    scrub_secrets,
+)
 from answerable.sarif import sarif_document, unlocated_findings
 from answerable.scope import OMIT_REASONS, REASON_TEXT, Coverage
 from answerable.sessions import setup_problems
 from answerable.settings import Settings
+from answerable.shard import Unreviewed, unreviewed_note
 from answerable.skip import decide_skip, skip_rules_set
 from answerable.transcripts import TranscriptLog
 from answerable.trust import Tampering
@@ -136,18 +160,19 @@ from answerable.trust import Tampering
 # stdout as a GitHub Actions annotation, which cannot span lines, and stdout is
 # not UTF-8 on every runner.
 _OVERFLOW_ANSWER_HELP = (
-    "To answer an overflow finding, add a PR comment (a conversation comment, "
-    f"not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
-    "finding's of-<hash> handle and a verdict: a fix in plain words (fixed in "
-    "<commit>, fixed by #<PR>) or one of these verdict phrases: "
+    "To answer an overflow finding, someone with write access adds a PR comment "
+    f"(a conversation comment, not a review) containing {_OVERFLOW_ACK_SENTINEL} and a line with the "
+    "finding's of-<hash> handle and a verdict: fixed in <commit>, fixed by #<PR>, "
+    "disputed: <reason>, tracked in #<issue>, or one of these verdict phrases: "
     + " | ".join(_ALL_COMMENT_TERMINAL_MARKERS)
     + " Example line: of-1a2b3c4d - Fixed in abc1234. One finding "
     "per line: only the first handle on a line is counted. Then re-run this check."
 )
 _OVERFLOW_ACK_NOTES = {
-    ACK_AUTHOR: (
-        "an acknowledgement for this handle was written by someone whose answers "
-        "do not count under the answer-authors setting, so it was not counted"
+    ACK_NO_WRITE: (
+        "an acknowledgement comment answers this handle, but its author doesn't "
+        "have write access to this repository, or is a bot not listed in "
+        "trusted-bots, so it was not counted"
     ),
     ACK_PASTED_FINDING: (
         "an acknowledgement comment lists this handle on a line copied from the "
@@ -163,8 +188,8 @@ _OVERFLOW_ACK_NOTES = {
     ),
     ACK_WITHOUT_VERDICT: (
         "an acknowledgement comment lists this handle, but on a line with no "
-        "verdict (neither a fix in plain words nor one of the verdict phrases), "
-        "so it was not counted"
+        "verdict (no fix, dispute with a reason, issue or verdict phrase), or in "
+        "a quote or a code block, so it was not counted"
     ),
     ACK_NOT_FIRST: (
         "an acknowledgement comment lists this handle after another one on the "
@@ -185,6 +210,13 @@ _OVERFLOW_ACK_NOTES = {
         "list this handle instead"
     ),
 }
+
+# What the gate says about a thread it counts as unanswered, after the reason:
+# :data:`answerable.policy._INLINE_ANSWER_HELP`, whose ``{resolve}`` slot
+# :meth:`GatePolicy.inline_answer_help` fills from the ``resolvers`` setting.
+
+# GitHub shows about ten error annotations per step and drops the rest.
+_MAX_ANNOTATIONS = 10
 
 # ---------------------------------------------------------------------------
 # Config defaults — optionally loaded from a TOML [review] section and/or
@@ -255,6 +287,87 @@ def _in_checkout(path: Path) -> bool:
         return real.is_relative_to(Path(os.path.realpath(Path.cwd())))
     except (OSError, ValueError):
         return True
+
+
+def _ascii(message: str) -> str:
+    """*message* in ASCII, for an annotation: stdout is not UTF-8 on every runner."""
+    return message.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _annotate(level: str, message: str) -> None:
+    """Print *message* as a GitHub Actions annotation; do nothing elsewhere.
+
+    *message* may quote the pull request, so it is encoded as a workflow
+    command's data must be, or a line break in it could start another command.
+    ASCII only, because stdout is not UTF-8 on every runner.  Unlike
+    :meth:`RunReport.annotate` it adds nothing to the job summary and may be
+    called more than once per kind of message.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    print(f"::{level} title=Answerable::{escape_annotation(_ascii(message))}", flush=True)
+
+
+def _one_line(text: str, limit: int) -> str:
+    """Return *text*, which the pull request may have chosen, safe for a log line.
+
+    One line of at most *limit* printable characters, without the ``##[`` that
+    the Actions runner reads as a workflow command anywhere in a line.
+    """
+    text = " ".join(text.split()).replace("##[", "##?")
+    return "".join(c if c.isprintable() else "?" for c in text)[:limit]
+
+
+def _report_unanswered(
+    unreplied: UnrepliedComments, log: logging.Logger, gate: GatePolicy, *, room: int = _MAX_ANNOTATIONS,
+) -> None:
+    """Say, for each unanswered finding, why, and which words would answer it.
+
+    Each gets a log line and, while there is *room* (GitHub shows about ten
+    error annotations per step), an annotation; one more annotation counts
+    the rest.  The words follow the ``resolvers`` setting
+    (:meth:`GatePolicy.inline_answer_help`).
+    """
+    messages: list[str] = []
+    for thread in unreplied.inline:
+        title = _one_line(_extract_thread_title(thread.body or "") or "(untitled)", 120)
+        where = _one_line(f"{thread.path}:{thread.line}" if thread.line else str(thread.path), 200)
+        why = unreplied.inline_notes.get(thread.thread_id, "")
+        how = gate.inline_answer_help(resolved=thread.is_resolved)
+        messages.append(f'Unanswered: {where} "{title}". {why} {how}')
+    for finding in unreplied.overflow:
+        handle = _answer_handle(finding)
+        title = _one_line(finding.title, 120)
+        where = _one_line(f"{finding.file}:{finding.line}", 200)
+        note = _OVERFLOW_ACK_NOTES.get(
+            unreplied.overflow_notes.get(handle, ""),
+            "No PR comment acknowledges this handle",
+        )
+        messages.append(f'Unanswered: {_one_line(handle, 40)} {where} "{title}": {note}.')
+    for message in messages:
+        log.error("%s", message)
+
+    shown = messages if len(messages) <= room else messages[: max(room - 1, 0)]
+    for message in shown:
+        _annotate("error", message)
+    if len(messages) > len(shown):
+        _annotate("error", f"{len(messages) - len(shown)} more unanswered finding(s): see the log.")
+
+
+def _report_unreviewed(unreviewed: object, log: logging.Logger, report: RunReport) -> None:
+    """Name the files the size limits kept from a full review.
+
+    A run that finds nothing posts nothing, so this is the only sign that such
+    a pull request wasn't read in full: a log line naming every file, and an
+    annotation and a job summary line naming the first few.
+    """
+    if not isinstance(unreviewed, Unreviewed):
+        return
+    note = unreviewed_note(unreviewed)
+    if not note:
+        return
+    log.warning("%s", unreviewed_note(unreviewed, cap=None))
+    report.annotate("warning", "unreviewed", _ascii(note), note=f"**Answerable:** {note}")
 
 
 def _log_ignored_files(log: logging.Logger, report: RunReport) -> None:
@@ -724,6 +837,7 @@ def main() -> None:
             verify_findings=settings.get_bool("verify_findings"),
             dedupe_findings=settings.get_bool("dedupe_findings"),
             resolve_fixed=settings.get_bool("resolve_fixed_threads"),
+            trusted_bots=settings.get_str("trusted_bots"),
             settings=settings,
             checkout=_session_root(),
             gitattributes=gitattributes,
@@ -1255,6 +1369,12 @@ def _run(
         _finish_carried_forward(result, carried, log, report, settings)
         return
     _note_checkout(result, report)
+    report.unusable_passes = [str(name) for name in result.unusable]
+    unreviewed = getattr(result, "unreviewed", None)
+    if isinstance(unreviewed, Unreviewed):
+        report.files_left_out = len(unreviewed.omitted)
+        report.files_cut_short = len(unreviewed.cut)
+    _report_unreviewed(unreviewed, log, report)
     if report.exports is not None and report.exports.wants_findings:
         report.ledger = FindingsLedger.of_review(result)
     disputed_matches = _disputed_matches(result)
@@ -1303,9 +1423,12 @@ def _run(
         )
     if result.fixed:
         log.info(
-            "Fix check found %d open thread(s) fixed in the current code",
+            "Fix check found %d open thread(s) fixed in the current code or rightly disputed",
             len(result.fixed),
         )
+    rejected = list(getattr(result, "rejected", None) or [])
+    if rejected:
+        log.info("Fix check found %d dispute(s) that the code contradicts", len(rejected))
     _note_trusted_file_edits(result, log, report)
     _note_sensitive_paths(result, settings, log, report)
     _note_coverage(result, log, report)
@@ -1328,6 +1451,8 @@ def _run(
             suppressed=[finding for finding, _ in _suppressed(result)],
             disputed_matches=disputed_matches,
             duplicates=_duplicates(result),
+            unreviewed=getattr(result, "unreviewed", None),
+            rejected=getattr(result, "rejected", None),
         )
     except Exception as exc:
         log.exception("Failed to post review comment")
@@ -1380,8 +1505,14 @@ def _run(
 
     if post_result.resolved:
         log.info(
-            "Resolved %d review thread(s) whose defect is fixed",
+            "Resolved %d review thread(s) whose defect is fixed or whose dispute is right",
             len(post_result.resolved),
+        )
+
+    if post_result.rejected:
+        log.warning(
+            "Replied on %d review thread(s) that the code contradicts the dispute; they need another answer",
+            len(post_result.rejected),
         )
 
     # A refused resolve does not fail the run (resolving is best-effort), but
@@ -1389,7 +1520,7 @@ def _run(
     if post_result.unresolvable:
         message = (
             f"Could not resolve {len(post_result.unresolvable)} review thread(s) "
-            "whose defect is fixed; they stay open. If GitHub refused the "
+            "whose defect is fixed or whose dispute is right; they stay open. If GitHub refused the "
             "resolve as FORBIDDEN, give the token contents: write as well as "
             "pull-requests: write."
         )
@@ -1774,11 +1905,12 @@ def _finish_dry_run(
     log = logging.getLogger("answerable.cli")
     noise = NoisePolicy.from_settings(settings if isinstance(settings, Settings) else Settings())
     # Apply the same filtering as the real run so the exit code matches.
-    # _filter_tracked_findings removes findings already tracked by open
-    # GitHub issues; _categorize_by_thread_state further skips findings
-    # with existing unresolved review threads.  Any finding that survives
-    # both filters (i.e. would actually be posted or cause a reopen)
-    # triggers exit 1, regardless of severity.
+    # _categorize_by_thread_state skips findings with existing unresolved
+    # review threads (it needs all of them, to pair each thread with one);
+    # _filter_tracked_findings removes the ones already tracked by open
+    # GitHub issues.  Any finding that survives both filters (i.e. would
+    # actually be posted or cause a reopen) triggers exit 1, regardless of
+    # severity.
     # Bugs the dedupe matched to one of the reviewer's own resolved threads
     # would get a reply and reopen it, so they count too unless an open issue
     # tracks them.
@@ -1793,18 +1925,27 @@ def _finish_dry_run(
     skipped: list[Any] = []
     tracked: list[Any] = []
     audited: list[Any] = []
+    # A thread whose dispute the fix check judged escalates nothing in this
+    # run, as in post_review.
+    reviewer._judged_threads = frozenset(
+        entry.thread.thread_id
+        for entry in [*getattr(result, "fixed", []), *(getattr(result, "rejected", None) or [])]
+        if getattr(entry, "disputed", False) is True
+    )
     try:
-        filtered_findings = reviewer._filter_tracked_findings(result.findings, args.pr)
-        tracked = [f for f in result.findings if f not in filtered_findings]
         reopening: set[str] = set()
-        if filtered_findings:
+        if result.findings:
             new_findings, skipped, reopen = reviewer._categorize_by_thread_state(
-                args.pr, filtered_findings,
+                args.pr, result.findings,
             )
-            reopened = [f for f, _ in reopen]
-            reopening |= {t.thread_id for _, t in reopen}
         else:
-            new_findings, reopened = [], []
+            new_findings, skipped, reopen = [], [], []
+        raised = [*new_findings, *(f for f, _ in reopen)]
+        kept = reviewer._filter_tracked_findings(raised, args.pr) if raised else []
+        tracked = [f for f in raised if f not in kept]
+        new_findings = [f for f in new_findings if f in kept]
+        reopened = [f for f, _ in reopen if f in kept]
+        reopening |= {t.thread_id for f, t in reopen if f in kept}
         if persisting:
             kept = reviewer._filter_tracked_findings(persisting, args.pr)
             reopened += kept
@@ -1881,10 +2022,15 @@ def _finish_dry_run(
                 f"  [{f.severity}] {f.file}:{f.line} — {f.title} "
                 f"(disputed on {d.existing}): {d.reason}"
             )
-    if result.fixed:
-        # Resolving a thread posts no finding, so it never fails the run.
-        _say(f"Fixed in the current code (would resolve): {len(result.fixed)}")
-        for ft in result.fixed:
+    # Settling a thread posts no finding, so it never fails the run.
+    for heading, settled in (
+        ("Fixed in the current code (would resolve)", [ft for ft in result.fixed if not ft.disputed]),
+        ("Rightly disputed (would resolve)", [ft for ft in result.fixed if ft.disputed]),
+        ("Wrongly disputed (would reply)", list(getattr(result, "rejected", None) or [])),
+    ):
+        if settled:
+            _say(f"{heading}: {len(settled)}")
+        for ft in settled:
             t = ft.thread
             where = f"{t.path}:{t.line}" if t.line else t.path
             title = _extract_thread_title(t.body or "") or "(untitled)"
@@ -1979,11 +2125,22 @@ def _run_replies(
         unreplied_report = reviewer.find_unreplied_comments(args.pr)
     except Exception as exc:
         log.exception("Reply-coverage check failed")
+        # A permission that can't be read names the login on its first line.
+        text = str(exc) or repr(exc)
+        why = text.splitlines()[0] if text.splitlines() else text
+        report.annotate(
+            "error", "replies-failed", _ascii(f"Reply-coverage check failed: {_one_line(why, 300)}"),
+            note="The reply-coverage check failed. See the log.",
+        )
         _fail(report, type(exc).__name__)  # infrastructure failure — surface in CI
 
+    gate = GatePolicy.from_settings(settings)
     for thread in unreplied_report.inline:
         title = _extract_thread_title(thread.body or "") or "(untitled)"
-        log.error("Unreplied inline comment: %s — %s", thread.path, title)
+        log.error(
+            "Unreplied inline comment: %s — %s",
+            _one_line(str(thread.path), 200), _one_line(title, 120),
+        )
         report.unanswered_items.append(ReportItem(
             label="inline",
             location=f"{thread.path}:{thread.line}" if thread.line else str(thread.path),
@@ -1993,21 +2150,25 @@ def _run_replies(
         handle = _answer_handle(finding)
         log.error(
             "Unreplied overflow comment: %s %s:%d",
-            handle, finding.file, finding.line,
+            _one_line(handle, 40), _one_line(str(finding.file), 200), finding.line,
         )
         note = _OVERFLOW_ACK_NOTES.get(unreplied_report.overflow_notes.get(handle, ""))
         if note:
-            log.error("  %s: %s", handle, note)
+            log.error("  %s: %s", _one_line(handle, 40), note)
         report.unanswered_items.append(ReportItem(
             label="overflow",
             location=f"{finding.file}:{finding.line}",
             title=f"{handle} {finding.title}",
         ))
+    room = _MAX_ANNOTATIONS
     if unreplied_report.overflow:
         # An overflow finding has no thread, so nothing on the PR shows
         # what an answer looks like or why one was not counted.
         log.error("%s", _OVERFLOW_ANSWER_HELP)
         report.annotate("error", "overflow-help", _OVERFLOW_ANSWER_HELP)
+        room -= 1
+    # Why each is unanswered, and which words would answer it.
+    _report_unanswered(unreplied_report, log, gate, room=room)
     quiet = _note_non_blocking(unreplied_report, log, report)
     _note_other_marker_writers(unreplied_report, log, report)
     withheld = _items(getattr(unreplied_report, "withheld", []), int)
@@ -2017,7 +2178,6 @@ def _run_replies(
     report.displaced_prs = displaced
     report.fork_prs = forks
 
-    gate = GatePolicy.from_settings(settings)
     unreplied = len(unreplied_report.inline) + len(unreplied_report.overflow)
     report.findings = unreplied + quiet
     report.unanswered = unreplied + quiet
@@ -2027,12 +2187,12 @@ def _run_replies(
         report.failure_reason = "unanswered_findings"
         log.log(
             logging.WARNING if gate.observe else logging.ERROR,
-            "%s: %d unreplied comment(s) on PR #%d",
-            "Would fail (observe is on)" if gate.observe else "Failing review",
+            "%s: %d unanswered finding(s) on PR #%d",
+            "Would fail (observe is on)" if gate.observe else "Failing check",
             unreplied, args.pr,
         )
     else:
-        log.info("No blocking unreplied comments on PR #%d", args.pr)
+        log.info("No blocking unanswered findings on PR #%d", args.pr)
     # Observe never relaxes a pull request of the other origin at this commit
     # (decide_exit), so it names the failure even with unanswered findings.
     if ((withheld or displaced or forks) and not unreplied) or ((displaced or forks) and gate.observe):

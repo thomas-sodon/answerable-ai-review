@@ -40,7 +40,7 @@ def _f(title: str = "T", **overrides: Any) -> ReviewFinding:
 
 
 def _thread() -> ReviewThread:
-    return ReviewThread(thread_id="T1", comment_id=1, path="app/a.py", body="b", all_bodies="b",
+    return ReviewThread(thread_id="T1", comment_id=1, path="app/a.py", body="b",
                         is_resolved=True, line=2)
 
 

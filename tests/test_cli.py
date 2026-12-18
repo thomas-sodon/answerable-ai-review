@@ -26,6 +26,7 @@ from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     ACK_FIX_HELD_BACK,
     ACK_IN_REVIEW,
+    ACK_NO_WRITE,
     ACK_NOT_FIRST,
     ACK_WITHOUT_MARKER,
     ACK_WITHOUT_VERDICT,
@@ -35,8 +36,9 @@ from answerable.review import (
     UnrepliedComments,
     _parse_overflow_ack,
 )
-from answerable.sdk import RunStats
+from answerable.sdk import QueryResult, QueryUsage, RunStats
 from answerable.settings import Settings
+from answerable.shard import Unreviewed
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -55,8 +57,10 @@ class FakeResult:
     duplicates: list[object] = field(default_factory=list)
     persisting: list[object] = field(default_factory=list)
     fixed: list[object] = field(default_factory=list)
+    rejected: list[object] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    unreviewed: Unreviewed = field(default_factory=Unreviewed)
 
 
 @dataclass
@@ -369,9 +373,8 @@ class TestDryRun:
             reviewer.post_review.assert_not_called()
 
     def test_dry_run_filter_with_findings_uses_categorize_result(self) -> None:
-        """Covers the success path of dry-run filtering (cli.py:116): the
-        filtered list is non-empty so _categorize_by_thread_state is invoked
-        and its ``new`` + ``reopen`` findings become the actioned set."""
+        """Covers the success path of dry-run filtering: the ``new`` and
+        ``reopen`` findings that no issue tracks become the actioned set."""
         result = FakeResult(summary="s", findings=[BUG_FINDING, SUGGESTION_FINDING])
 
         with (
@@ -390,16 +393,13 @@ class TestDryRun:
 
             # A bug survived filtering → exit 1.
             assert exc.value.code == 1
-            reviewer._filter_tracked_findings.assert_called_once_with(
-                result.findings, 1,
-            )
-            reviewer._categorize_by_thread_state.assert_called_once()
+            # Threads are matched against every finding, as in a real run.
+            reviewer._categorize_by_thread_state.assert_called_once_with(1, result.findings)
+            reviewer._filter_tracked_findings.assert_called_once_with([BUG_FINDING], 1)
             reviewer.post_review.assert_not_called()
 
-    def test_dry_run_filter_empty_skips_categorize(self) -> None:
-        """Covers the else branch of dry-run filtering (cli.py:117-118): when
-        _filter_tracked_findings returns an empty list, the code takes the
-        ``actioned = []`` path and never calls _categorize_by_thread_state."""
+    def test_dry_run_all_tracked_passes(self) -> None:
+        """Findings that open issues track would not be posted: exit 0."""
         result = FakeResult(summary="s", findings=[BUG_FINDING])
 
         with (
@@ -409,6 +409,7 @@ class TestDryRun:
         ):
             mock_asyncio.run.return_value = result
             reviewer = mock_cls.return_value
+            reviewer._categorize_by_thread_state.return_value = ([BUG_FINDING], [], [])
             reviewer._filter_tracked_findings.return_value = []
 
             with pytest.raises(SystemExit) as exc:
@@ -419,7 +420,6 @@ class TestDryRun:
             reviewer._filter_tracked_findings.assert_called_once_with(
                 result.findings, 1,
             )
-            reviewer._categorize_by_thread_state.assert_not_called()
 
 
 class TestPostReviewLogBranches:
@@ -535,6 +535,7 @@ class TestTomlConfigIntegration:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
     def test_gh_timeout_cli_override(self) -> None:
@@ -559,6 +560,7 @@ class TestTomlConfigIntegration:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
 
@@ -649,7 +651,7 @@ class TestRequireCommentReplies:
     The flag turns the run into a read-only reply-coverage audit: the diff
     review and posting are skipped entirely (reviewer.review / asyncio.run are
     never called), and the exit code reflects whether any of the reviewer's own
-    findings still lack a reply.
+    findings still lack an answer.
     """
 
     @staticmethod
@@ -659,7 +661,6 @@ class TestRequireCommentReplies:
             comment_id=1,
             path="a.py",
             body=body,
-            all_bodies=body,
             reply_bodies=[],
         )
 
@@ -680,6 +681,7 @@ class TestRequireCommentReplies:
         """≥1 unreplied finding → exit 1; review/asyncio.run never called; logged."""
         report = UnrepliedComments(
             inline=[self._thread("🐛 **Bare finding**\nDetails")],
+            inline_notes={"t1": "No one has replied."},
             overflow=[self._overflow()],
         )
 
@@ -699,9 +701,9 @@ class TestRequireCommentReplies:
         reviewer.find_unreplied_comments.assert_called_once_with(1)
         reviewer.review.assert_not_called()
         mock_asyncio.run.assert_not_called()
-        assert "Unreplied inline comment: a.py — Bare finding" in caplog.text
-        assert "Unreplied overflow comment: of-abc12345 b.py:10" in caplog.text
-        assert "Failing review: 2 unreplied comment(s)" in caplog.text
+        assert 'Unanswered: a.py "Bare finding". No one has replied. Someone with write access has to' in caplog.text
+        assert 'Unanswered: of-abc12345 b.py:10 "Overflow finding": No PR comment' in caplog.text
+        assert "Failing check: 2 unanswered finding(s)" in caplog.text
 
     @pytest.mark.parametrize("in_actions", [True, False])
     def test_unanswered_overflow_finding_says_how_to_answer(
@@ -748,17 +750,18 @@ class TestRequireCommentReplies:
         assert (f"::error title=Answerable::{how_to}" in out) is in_actions
 
     @pytest.mark.parametrize(("reason", "expected"), [
-        (ACK_WITHOUT_VERDICT, "of-abc12345: an acknowledgement comment lists this handle, but on a line with no verdict"),
-        (ACK_FIX_HELD_BACK, "of-abc12345: an acknowledgement comment gives this handle a fix in plain words, but a word"),
-        (ACK_NOT_FIRST, "of-abc12345: an acknowledgement comment lists this handle after another one on the same line"),
-        (ACK_IN_REVIEW, "of-abc12345: an acknowledgement for this handle was submitted as a review"),
-        (ACK_WITHOUT_MARKER, "of-abc12345: a PR comment gives this handle a verdict, but the comment lacks the"),
+        (ACK_NO_WRITE, "an acknowledgement comment answers this handle, but its author doesn't have write access"),
+        (ACK_WITHOUT_VERDICT, "an acknowledgement comment lists this handle, but on a line with no verdict"),
+        (ACK_FIX_HELD_BACK, "an acknowledgement comment gives this handle a fix in plain words, but a word"),
+        (ACK_NOT_FIRST, "an acknowledgement comment lists this handle after another one on the same line"),
+        (ACK_IN_REVIEW, "an acknowledgement for this handle was submitted as a review"),
+        (ACK_WITHOUT_MARKER, "a PR comment gives this handle a verdict, but the comment lacks the"),
     ])
     def test_uncounted_acknowledgement_is_explained(
         self, reason: str, expected: str, caplog: pytest.LogCaptureFixture,
     ) -> None:
         """When someone did write an acknowledgement that the gate does not
-        count, the log says which finding and why, next to its unreplied line."""
+        count, the log says which finding and why, on its line."""
         report = UnrepliedComments(
             overflow=[self._overflow()],
             overflow_notes={"of-abc12345": reason},
@@ -774,11 +777,8 @@ class TestRequireCommentReplies:
                 review_pr_mod.main()
 
         assert exc.value.code == 1
-        assert "Unreplied overflow comment: of-abc12345 b.py:10" in caplog.text
-        assert expected in caplog.text
-        lines = [record.getMessage() for record in caplog.records]
-        at = lines.index("Unreplied overflow comment: of-abc12345 b.py:10")
-        assert expected in lines[at + 1], "the reason follows its finding's line"
+        (line,) = [m for r in caplog.records if (m := r.getMessage()).startswith("Unanswered: ")]
+        assert line.startswith(f'Unanswered: of-abc12345 b.py:10 "Overflow finding": {expected}')
 
     def test_inline_only_failure_does_not_mention_overflow(
         self, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str],
@@ -799,7 +799,9 @@ class TestRequireCommentReplies:
                 review_pr_mod.main()
 
         assert review_pr_mod._OVERFLOW_ANSWER_HELP not in caplog.text
-        assert "::error" not in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert out.count("::error") == 1
+        assert "tracked in #<issue>" in out
 
     def test_no_unreplied_findings_exit_zero(self) -> None:
         """A genuinely empty report → exit 0; review/asyncio.run never called.
@@ -892,6 +894,7 @@ class TestTomlDefaultsNotFrozenAtImport:
                 verify_findings=True,
                 dedupe_findings=True,
                 resolve_fixed=True,
+                trusted_bots="",
             )
 
 
@@ -1286,6 +1289,7 @@ class TestRunRecord:
             "posted": 0, "blocking": 0, "unanswered": None, "omitted_files": None,
             "excluded_files": None, "truncated_files": None, "not_reviewed": {},
             "coverage_complete": None,
+            "files_left_out": 0, "files_cut_short": 0, "unusable_passes": [],
             "skipped_reason": None, "config_source": "none", "provider": "anthropic",
             "models": [], "fallback_sessions": 0, "session_caps": {}, "incomplete_passes": [],
             "instructions": [], "refuted_by_rule": {}, "suppressed": {}, "capped": 0, "hold_audit": {},
@@ -1308,6 +1312,13 @@ class TestRunRecord:
         assert json.loads(path.read_text())["failure_reason"] == "unusable_answer"
         assert self._main(path, "--dry-run", result=FakeResult("s", [], unusable=["fix check"])) == 1
         assert json.loads(path.read_text())["mode"] == "dry-run"
+
+    def test_unusable_pass_is_recorded_next_to_findings(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        result = FakeResult("s", [BUG_FINDING], unusable=["dedupe"])
+        assert self._main(path, result=result, posted=[BUG_FINDING]) == 1
+        record = json.loads(path.read_text())
+        assert (record["failure_reason"], record["unusable_passes"]) == ("findings", ["dedupe"])
 
     def test_failed_audit_names_only_the_exception_class(self, tmp_path: Path) -> None:
         path = tmp_path / "run.json"
@@ -1397,3 +1408,146 @@ class TestRunRecord:
             self._main(path, "--require-comment-replies", **{"find_unreplied_comments.side_effect": KeyboardInterrupt()})
         record = json.loads(path.read_text())
         assert (record["outcome"], record["failure_reason"]) == ("failed", "KeyboardInterrupt")
+
+
+class TestFilesNotFullyReviewed:
+    """Files the size limits kept out are named on every run, posted or not."""
+
+    UNREVIEWED = Unreviewed(omitted=("big.py",), cut=("huge.py",))
+
+    @pytest.fixture(autouse=True)
+    def _in_actions(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        self.summary = tmp_path / "summary.md"
+        self.summary.write_text("Earlier step\n")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(self.summary))
+
+    def _run(self, tmp_path: Path, unreviewed: Unreviewed, *argv: str, **kwargs: object) -> tuple[int, dict[str, object]]:
+        path = tmp_path / "run.json"
+        result = FakeResult("s", [], unreviewed=unreviewed)
+        code = TestRunRecord._main(path, *argv, result=result, **kwargs)  # type: ignore[arg-type]
+        return code, json.loads(path.read_text())
+
+    @pytest.mark.parametrize("argv", [(), ("--dry-run",)])
+    def test_named_on_a_clean_run(
+        self, argv: tuple[str, ...], tmp_path: Path,
+        capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        code, record = self._run(tmp_path, self.UNREVIEWED, *argv)
+
+        assert code == 0
+        out = capsys.readouterr().out
+        assert out.count("::warning title=Answerable::Not fully reviewed") == 1
+        for text in (out, caplog.text, self.summary.read_text()):
+            assert "Left out: `big.py`. Cut short: `huge.py`." in text
+        assert self.summary.read_text().startswith("Earlier step\n")
+        assert (record["files_left_out"], record["files_cut_short"]) == (1, 1)
+
+    def test_clean_run_posts_nothing(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """From the diff to the exit code, with only GitHub and Claude faked."""
+        def file(name: str, size: int) -> str:
+            return f"diff --git a/{name} b/{name}\n+++ b/{name}\n@@ -0,0 +1 @@\n+{'x' * size}\n"
+
+        host = MagicMock()
+        host.get_pr_diff.return_value = file("yarn.lock", 900) + file("big.py", 900) + file("a.py", 9)
+        host.get_pr_info.return_value = {"title": "T", "body": ""}
+        host.get_pr_review_threads.return_value = []
+        answer = QueryResult(response='{"findings": [], "summary": "ok"}', usage=QueryUsage())
+        with (
+            patch.object(sys, "argv", [*BASE_ARGV, "--max-diff-chars", "500"]),
+            patch("answerable.cli._load_review_defaults", return_value={}),
+            patch("answerable.review.GitHubClient", return_value=host),
+            patch("answerable.review.query", AsyncMock(return_value=answer)),
+        ):
+            review_pr_mod.main()
+
+        host.post_pr_review.assert_not_called()
+        out = capsys.readouterr().out
+        assert "::warning title=Answerable::Not fully reviewed" in out
+        assert "`big.py`" in out
+        # The note names no noise file.  (The always-on warning about edits to
+        # files that steer CI names yarn.lock on its own line: C1.)
+        (note,) = [line for line in out.splitlines() if "Not fully reviewed" in line]
+        assert "yarn.lock" not in note
+
+    def test_passed_on_for_the_review_body(self) -> None:
+        with (
+            patch.object(sys, "argv", BASE_ARGV),
+            patch("answerable.cli.PRReviewer") as mock_cls,
+            patch("answerable.cli.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.run.return_value = FakeResult("s", [], unreviewed=self.UNREVIEWED)
+            mock_cls.return_value.post_review.return_value = _post_result()
+            review_pr_mod.main()
+        assert mock_cls.return_value.post_review.call_args.kwargs["unreviewed"] == self.UNREVIEWED
+
+    def test_silent_when_everything_was_reviewed(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _, record = self._run(tmp_path, Unreviewed())
+        assert "::warning" not in capsys.readouterr().out
+        # The job summary is always written (C1); it says nothing of coverage.
+        summary = self.summary.read_text()
+        assert summary.startswith("Earlier step\n")
+        assert "Not fully reviewed" not in summary
+        assert (record["files_left_out"], record["files_cut_short"]) == (0, 0)
+
+    def test_no_annotation_outside_actions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.delenv("GITHUB_ACTIONS")
+        self._run(tmp_path, self.UNREVIEWED)
+        assert "::" not in capsys.readouterr().out
+
+    def test_long_list_is_clipped_except_in_the_log(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        self._run(tmp_path, Unreviewed(omitted=tuple(f"f{i}.py" for i in range(30))))
+        assert "and 10 more" in capsys.readouterr().out
+        assert "`f29.py`" in caplog.text
+
+    def test_hostile_file_names_stay_text(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        names = ("a%0A::error::x.py", "b\n::error::forged", "c`**<b>.py", "caf\u00e9.py")
+        self._run(tmp_path, Unreviewed(omitted=names))
+        lines = [ln for ln in capsys.readouterr().out.splitlines() if "::" in ln]
+        assert len(lines) == 1
+        assert lines[0].startswith("::warning title=Answerable::")
+        assert "`a%250A::error::x.py`, `b?::error::forged`, `c????b?.py`, `caf\\xe9.py`" in lines[0]
+        assert "`caf\u00e9.py`" in self.summary.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize("name", ["##[stop-commands]x.py", "##[add-mask]x.py", "a/##[error]x.py"])
+    def test_file_names_hold_no_legacy_workflow_command(
+        self, name: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The runner reads "##[command]" anywhere in a line, the log's included."""
+        self._run(tmp_path, Unreviewed(omitted=(name,), cut=(name,)))
+        shown = name.replace("[", "?")
+        for text in (capsys.readouterr().out, caplog.text, self.summary.read_text(encoding="utf-8")):
+            assert "##[" not in text
+            assert text.count(f"`{shown}`") == 2
+
+    def test_unwritable_summary_does_not_change_the_result(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path))  # a directory
+        code, _ = self._run(tmp_path, self.UNREVIEWED)
+        assert code == 0
+        assert "Could not write the job summary" in caplog.text
+
+    def test_counts_are_null_when_nothing_was_reviewed(self, tmp_path: Path) -> None:
+        path = tmp_path / "run.json"
+        TestRunRecord._main(path, "--require-comment-replies", **{
+            "find_unreplied_comments.return_value": UnrepliedComments(),
+        })
+        record = json.loads(path.read_text())
+        assert (record["files_left_out"], record["files_cut_short"]) == (None, None)
+
+
+def test_annotation_data_cannot_start_another_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    review_pr_mod._annotate("error", "50%\r\n::error::x \u2014 y")
+    assert capsys.readouterr().out == (
+        "::error title=Answerable::50%25%0D%0A::error::x \\u2014 y\n"
+    )

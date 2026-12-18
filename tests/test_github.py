@@ -9,10 +9,12 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hosts import REVIEWER, pr_meta
 
 from answerable.fences import Fence
 from answerable.github import DiffTooLargeError, GitHubClient, GitHubError
-from answerable.markers import diff_hash
+from answerable.markers import _DEFECT_PERSISTS_MARKER, diff_hash
+from answerable.review import PRReviewer
 
 
 class TestListIssuesUsesRun:
@@ -194,8 +196,9 @@ class TestGetPrDiff:
         assert "--repo" not in cmd
 
 
-# The pageInfo of a connection's last page.
-_LAST_PAGE = {"hasNextPage": False, "endCursor": None}
+def _page(nodes: object, cursor: str | None = None) -> dict[str, object]:
+    """A GraphQL connection: the last page, or one that *cursor* continues."""
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}}
 
 
 class TestGetPrReviewThreads:
@@ -206,7 +209,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page([])}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -231,7 +234,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page([])}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -250,7 +253,7 @@ class TestGetPrReviewThreads:
         client = GitHubClient(repo="owner/repo")
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": _LAST_PAGE}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page([])}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result) as mock_run:
@@ -261,17 +264,20 @@ class TestGetPrReviewThreads:
             cmd[i + 1] for i, v in enumerate(cmd)
             if v == "-f" and cmd[i + 1].startswith("query=")
         )
-        for fragment in ("line", "originalLine", "author{__typename login}", "lastEditedAt",
-                         "editor{__typename login}", "pageInfo{hasNextPage endCursor}"):
+        for fragment in (
+            "line", "originalLine", "author{__typename login}", "lastEditedAt",
+            "editor{__typename login}", "pageInfo{hasNextPage endCursor}",
+            "resolvedBy{__typename login}",
+        ):
             assert fragment in query_arg
 
     def test_success_returns_nodes(self) -> None:
         """get_pr_review_threads returns thread nodes on success."""
         client = GitHubClient(repo="owner/repo")
-        nodes = [{"id": "T1", "isResolved": False, "comments": {"nodes": [], "pageInfo": _LAST_PAGE}}]
+        nodes = [{"id": "T1", "isResolved": False, "comments": _page([])}]
         mock_result = MagicMock()
         mock_result.stdout = json.dumps({
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes, "pageInfo": _LAST_PAGE}}}},
+            "data": {"repository": {"pullRequest": {"reviewThreads": _page(nodes)}}},
         })
 
         with patch.object(client, "_run", return_value=mock_result):
@@ -279,10 +285,13 @@ class TestGetPrReviewThreads:
 
         assert result == nodes
 
-    def test_no_repo_returns_empty(self) -> None:
-        """get_pr_review_threads returns [] when no repo is configured."""
-        client = GitHubClient(repo=None)
-        assert client.get_pr_review_threads(1) == []
+    @pytest.mark.parametrize("repo", [None, "repo", "org/repo/extra", "github.com/owner/repo", "/repo"])
+    def test_repo_not_owner_slash_name_raises(self, repo: str | None) -> None:
+        """An empty list would read as "every finding is answered"."""
+        client = GitHubClient(repo=repo)
+        with patch.object(client, "_run") as run, pytest.raises(GitHubError, match="owner/repo"):
+            client.get_pr_review_threads(1)
+        run.assert_not_called()
 
     def test_github_error_raises(self) -> None:
         """get_pr_review_threads raises when the gh CLI fails."""
@@ -325,6 +334,105 @@ class TestGetPrReviewThreads:
             pytest.raises(GitHubError),
         ):
             client.get_pr_review_threads(1)
+
+    @staticmethod
+    def _threads(*pages: object) -> tuple[list[dict[str, object]], MagicMock]:
+        """Read PR 1's threads with *pages* as the successive GraphQL ``data``."""
+        client = GitHubClient(repo="owner/repo")
+        results = [MagicMock(stdout=json.dumps({"data": page})) for page in pages]
+        with patch.object(client, "_run", side_effect=results) as run:
+            return client.get_pr_review_threads(1), run
+
+    @staticmethod
+    def _thread_page(*args: object) -> dict[str, object]:
+        return {"repository": {"pullRequest": {"reviewThreads": _page(*args)}}}
+
+    def test_reads_every_page_of_threads(self) -> None:
+        first, second = ({"id": i, "comments": _page([{"body": i}])} for i in ("T1", "T2"))
+        threads, run = self._threads(
+            self._thread_page([first], "CUR"), self._thread_page([second]),
+        )
+
+        assert [t["id"] for t in threads] == ["T1", "T2"]
+        commands = [c.args[0] for c in run.call_args_list]
+        assert not any(arg.startswith("after=") for arg in commands[0])
+        assert commands[1][-2:] == ["-f", "after=CUR"]
+
+    def test_reads_every_page_of_comments(self) -> None:
+        """A reply past the first 100 decides whether the thread is answered."""
+        root = {"databaseId": 5, "path": "a.py", "body": "\U0001f41b **Leak**\n\nd"}
+        thread = {"id": "T1", "isResolved": False, "isOutdated": False,
+                  "comments": _page([root, {"body": "fixed"}], "C1")}
+        threads, run = self._threads(
+            self._thread_page([thread]),
+            {"node": {"comments": _page([{"body": "hm"}], "C2")}},
+            {"node": {"comments": _page([{
+                "body": f"{_DEFECT_PERSISTS_MARKER} in the current PR",
+                "author": {"__typename": "Bot", "login": "github-actions"},
+            }])}},
+        )
+
+        second, third = (c.args[0] for c in run.call_args_list[1:])
+        assert "id=T1" in second and "after=C1" in second
+        assert "id=T1" in third and "after=C2" in third
+        (parsed,) = PRReviewer._parse_review_threads(threads)
+        assert len(parsed.reply_bodies) == 3
+        reason = PRReviewer("owner/repo", code_host=MagicMock())._unanswered_reason(parsed)
+        assert reason is not None and "found it again" in reason
+
+    @pytest.mark.parametrize("threads", [
+        {"nodes": []},  # no pageInfo
+        {"nodes": [], "pageInfo": None},
+        {"nodes": [], "pageInfo": {"endCursor": None}},
+        {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
+        {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": ""}},
+        _page(None),
+        _page([None]),
+        _page([{"id": "T1", "comments": None}]),
+        _page([{"id": "T1", "comments": {"nodes": []}}]),
+        _page([{"id": "T1", "comments": _page([None])}]),
+        _page([{"comments": _page([], "C1")}]),  # more comments, but no id to ask with
+    ])
+    def test_incomplete_page_raises(self, threads: object) -> None:
+        with pytest.raises(GitHubError, match="Could not read all review threads for PR #1"):
+            self._threads({"repository": {"pullRequest": {"reviewThreads": threads}}})
+
+    def test_repeated_cursor_raises(self) -> None:
+        thread = {"id": "T1", "comments": _page([{"body": "x"}], "C1")}
+        again = {"node": {"comments": _page([], "C1")}}
+        for pages in (
+            [self._thread_page([], "CUR")] * 2,
+            [self._thread_page([thread]), again],
+            [self._thread_page([thread]), {"node": None}],
+        ):
+            with pytest.raises(GitHubError, match="Could not read all review threads for PR #1"):
+                self._threads(*pages)
+
+    def test_errors_beside_data_raise(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        result = MagicMock(stdout=json.dumps({
+            "data": self._thread_page([]), "errors": [{"message": "timeout"}],
+        }))
+        with (
+            patch.object(client, "_run", return_value=result),
+            pytest.raises(GitHubError, match="timeout"),
+        ):
+            client.get_pr_review_threads(1)
+
+    def test_reply_check_fails_closed_on_a_failed_later_page(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with (
+            patch.object(client, "check_connectivity"),
+            # Who the reviewer and the PR's author are is read first.
+            patch.object(client, "get_viewer", return_value=REVIEWER),
+            patch.object(client, "get_pr_meta", return_value=pr_meta()),
+            patch.object(client, "_run", side_effect=[
+                MagicMock(stdout=json.dumps({"data": self._thread_page([], "CUR")})),
+                GitHubError("HTTP 502"),
+            ]),
+            pytest.raises(GitHubError, match="502"),
+        ):
+            PRReviewer("owner/repo", code_host=client).find_unreplied_comments(1)
 
 
 class TestGetPrInfo:
@@ -422,6 +530,64 @@ class TestGetPrReviewBodies:
         cmd = mock_run.call_args[0][0]
         assert cmd == ["gh", "pr", "view", "1", "--json", "reviews"]
         assert "--repo" not in cmd
+
+
+class TestGetPrComments:
+    """Tests for GitHubClient.get_pr_comments."""
+
+    def test_reads_every_page_with_authors(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        author = {"__typename": "Bot", "login": "app"}
+        nodes = [{"body": "a", "author": author}, {"body": "b", "author": None}]
+        pages = [_page(nodes[:1], "CUR"), _page(nodes[1:])]
+        results = [
+            MagicMock(stdout=json.dumps({"data": {"repository": {"pullRequest": {"comments": p}}}}))
+            for p in pages
+        ]
+        with patch.object(client, "_run", side_effect=results) as run:
+            assert client.get_pr_comments(7) == nodes
+        first, second = (c.args[0] for c in run.call_args_list)
+        assert "pr=7" in first and "author{__typename login}" in " ".join(first)
+        assert "after=CUR" in second
+
+    def test_raises_when_the_list_is_incomplete(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        result = MagicMock(stdout=json.dumps({"data": {"repository": {"pullRequest": None}}}))
+        with (
+            patch.object(client, "_run", return_value=result),
+            pytest.raises(GitHubError, match="Could not read all comments for PR #7"),
+        ):
+            client.get_pr_comments(7)
+        with pytest.raises(GitHubError, match="owner/repo"):
+            GitHubClient(repo="bad").get_pr_comments(7)
+
+
+class TestGetPermission:
+    """Tests for GitHubClient.get_permission."""
+
+    def test_reads_the_base_role(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with patch.object(client, "_run", return_value=MagicMock(stdout="write\n")) as run:
+            assert client.get_permission("a/b") == "write"
+        assert run.call_args.args[0] == [
+            "gh", "api", "repos/owner/repo/collaborators/a%2Fb/permission", "--jq", ".permission",
+        ]
+
+    def test_unknown_login_has_none(self) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with patch.object(client, "_run", side_effect=GitHubError("gh: zed is not a user (HTTP 404)")):
+            assert client.get_permission("zed") == "none"
+
+    @pytest.mark.parametrize("error", [
+        "gh: Resource not accessible by integration (HTTP 403)", "gh: Not Found (HTTP 404)", "timed out",
+    ])
+    def test_any_other_failure_raises_and_names_the_permission(self, error: str) -> None:
+        client = GitHubClient(repo="owner/repo")
+        with (
+            patch.object(client, "_run", side_effect=GitHubError(error)),
+            pytest.raises(GitHubError, match=r"@zed's permission .* metadata: read"),
+        ):
+            client.get_permission("zed")
 
 
 class TestGetPrCommentBodies:
@@ -571,8 +737,8 @@ class TestCheckConnectivity:
     def test_no_repo_omits_flag_and_skips_graphql(self) -> None:
         """No repo: only the REST probe runs; the GraphQL probe is skipped.
 
-        get_pr_review_threads makes no GraphQL call without a valid repo
-        (returns ``[]`` unconditionally), so there is nothing to fail closed on.
+        get_pr_review_threads raises without a valid repo, so the gate still
+        fails closed.
         """
         client = GitHubClient(repo=None)
         mock_result = MagicMock()
@@ -680,14 +846,3 @@ class TestCommentOnIssue:
         client = GitHubClient(repo="owner/repo")
         with patch.object(client, "_run", side_effect=GitHubError("fail")):
             client.comment_on_issue(42, "Hello")  # should not raise
-
-
-class TestRepoWithMultipleSlashes:
-    """Repos with multiple slashes (e.g. 'org/repo/extra') pass the
-    '/' check but split(/, 1) gives wrong repo_name for GraphQL."""
-
-    def test_review_threads_multi_slash_returns_empty(self) -> None:
-        client = GitHubClient(repo="org/repo/extra")
-        result = client.get_pr_review_threads(1)
-        assert result == []
-

@@ -14,9 +14,16 @@ still set those afterwards:
   "Fixed automatically", "Tracked in #"); any other reply by
   :data:`MAINTAINER`.  An ``author`` without ``__typename`` is a user,
   but ``github-actions``, which is the reviewer.  None was edited.
+* a resolved thread without a ``resolvedBy`` was resolved by
+  :data:`MAINTAINER`; an explicit ``"resolvedBy": None`` stays unknown.
 * review bodies are the reviewer's, conversation comments and issues
   :data:`MAINTAINER`'s, who has push access.  An issue without a number
-  gets one from 1000 up.
+  gets one from 1000 up.  Conversation comments given the 0.3.0 way
+  (``get_pr_comments``: dicts with a ``body`` and an ``author``) are
+  written by that author instead.
+* a person's permission (``get_permission``, which decides who can answer)
+  is ``write`` when ``get_push_permission`` says they may push, else
+  ``read``, unless the test gave ``get_permission`` a value of its own.
 * the pull request's head is :data:`HEAD_SHA`, and no other open pull
   request shares it (the replies check's same-head-commit guard).
 
@@ -25,12 +32,12 @@ Tests of the strict paths build their nodes and records explicitly.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock
 
 from answerable.github import CommentRecord, IssueRecord, PRMeta, ReviewRecord
-from answerable.identity import Actor, Authorship
+from answerable.identity import Actor, Authorship, actor_of
 from answerable.markers import _AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER
 
 REVIEWER = Actor("answerable-reviewer[bot]", True)
@@ -101,7 +108,10 @@ def with_authors(node: object) -> object:
             )
         copy.setdefault("lastEditedAt", None)
         filled.append(copy)
-    return {**node, "comments": {**comments, "nodes": filled}}
+    out = {**node, "comments": {**comments, "nodes": filled}}
+    if out.get("isResolved") is True and "resolvedBy" not in out:
+        out["resolvedBy"] = actor_node(MAINTAINER)
+    return out
 
 
 def _wrap(mock: MagicMock, convert: Callable[[Any], Any]) -> None:
@@ -133,6 +143,42 @@ def _threads(value: Any) -> Any:
 
 def _list(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
+
+
+def _issue_comments(host: MagicMock, pr: object) -> list[CommentRecord]:
+    """The pull request's conversation comments as ``get_pr_issue_comments`` gives them.
+
+    From ``get_pr_comments`` when the test gave it (0.3.0's dicts with a
+    ``body`` and an ``author``), else from ``get_pr_comment_bodies``, by
+    :data:`MAINTAINER`.
+    """
+    given = host.get_pr_comments
+    if given.side_effect is not None or isinstance(given.return_value, list):
+        return [
+            CommentRecord(body=c["body"], by=written(actor_of(c.get("author"))))
+            for c in _list(given(pr)) if isinstance(c, dict) and isinstance(c.get("body"), str)
+        ]
+    return [
+        CommentRecord(body=b, by=written(MAINTAINER))
+        for b in _list(host.get_pr_comment_bodies(pr)) if isinstance(b, str)
+    ]
+
+
+def _open_issues(host: MagicMock, labels: Sequence[str]) -> list[IssueRecord]:
+    """``list_issues``' open issues as ``list_open_issues`` gives them, by :data:`MAINTAINER`."""
+    listed = (
+        host.list_issues(state="open", labels=list(labels), limit=1000) if labels
+        else host.list_issues(state="open")
+    )
+    return [
+        issue_record(
+            i["number"] if isinstance(i.get("number"), int) else 1000 + n,
+            str(i.get("title") or ""), str(i.get("body") or ""),
+            labels=_labels(i.get("labels")),
+        )
+        for n, i in enumerate(_list(listed))
+        if isinstance(i, dict)
+    ]
 
 
 def _labels(value: object) -> tuple[str, ...]:
@@ -174,20 +220,16 @@ def trusted(
             ReviewRecord(body=b, by=written(reviewer))
             for b in _list(host.get_pr_review_bodies(pr)) if isinstance(b, str)
         ]
-        host.get_pr_issue_comments.side_effect = lambda pr: [
-            CommentRecord(body=b, by=written(MAINTAINER))
-            for b in _list(host.get_pr_comment_bodies(pr)) if isinstance(b, str)
-        ]
-        host.list_open_issues.side_effect = lambda: [
-            issue_record(
-                i["number"] if isinstance(i.get("number"), int) else 1000 + n,
-                str(i.get("title") or ""), str(i.get("body") or ""),
-                labels=_labels(i.get("labels")),
-            )
-            for n, i in enumerate(_list(host.list_issues(state="open")))
-            if isinstance(i, dict)
-        ]
+        host.get_pr_issue_comments.side_effect = lambda pr: _issue_comments(host, pr)
+        host.list_open_issues.side_effect = lambda *, labels=(): _open_issues(host, labels)
         host.get_push_permission.return_value = push
+    if host.get_permission.side_effect is None:
+        def permission(login: str) -> object:
+            if isinstance(host.get_permission.return_value, str):
+                return DEFAULT  # the test's own value
+            return "write" if host.get_push_permission(login) is True else "read"
+
+        host.get_permission.side_effect = permission
     for lister in (host.get_open_prs_for_commit, host.get_open_prs_at_head):
         if lister.side_effect is None and not isinstance(lister.return_value, list):
             lister.return_value = []

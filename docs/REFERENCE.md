@@ -16,13 +16,16 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Findings and noise](#findings-and-noise)
 - [Output safety](#output-safety)
 - [Gate policy](#gate-policy)
+- [Files not fully reviewed](#files-not-fully-reviewed)
 - [Exit codes](#exit-codes)
+- [What counts as answered](#what-counts-as-answered)
 - [Run record](#run-record)
 - [Action outputs](#action-outputs)
 - [Job summary](#job-summary)
 - [Configuration](#configuration)
 - [GitHub Action inputs](#github-action-inputs)
 - [De-duplication rules](#de-duplication-rules)
+- [Upgrading](#upgrading)
 
 ## Credentials
 
@@ -34,7 +37,12 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
 unresolve them (GitHub refuses those mutations as FORBIDDEN, "Resource not accessible by integration", without it,
 even with `pull-requests: write`), and `issues: write` for the disputed-finding escalation. A refused resolve leaves
-the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated.
+the thread open and does not fail the run, but it is logged as a warning and, under GitHub Actions, annotated. When an
+unresolve is refused, the bug is posted as a new comment, so that the reply check still holds it.
+
+For the reply check, `contents: read` and `pull-requests: read` are enough. It also looks up the repository permission
+of people who answered a finding. GitHub lists that under `metadata: read`, which `github.token` always has. If it
+can't be read, the check fails and says so.
 
 Reading the settings file from the default branch (the action's default, see [Configuration](#configuration)) needs
 `contents: read`, in every mode. Without it the run stops with exit 1 and says so.
@@ -56,7 +64,10 @@ fix check) runs with the same limits, set in `src/answerable/sdk.py`:
 | `add_dirs` | the checked [`context_paths`](#team-instructions-and-context), else none | Directories outside the working directory that the session may also read |
 
 A call to any other tool, even one Claude Code refused, is logged and fails the
-run. A refused read outside the working directory doesn't fail it: the model
+run. The one exception is `StructuredOutput`, Claude Code's own tool for handing
+back a JSON answer. The model sometimes tries it without having been given it;
+Claude Code refuses, and the model then answers in text. A fourth such call in
+one session does fail the run. A refused read outside the working directory doesn't fail it: the model
 sees the refusal and carries on.
 
 **Credentials in the working directory.** Before the first session the run
@@ -345,9 +356,8 @@ answerable --repo owner/repo --pr 42 --sarif-file /tmp/answerable.sarif  # also 
 | `--observe`, `--no-observe` | off | Never fail on findings or an incomplete review; the result says `observe-would-fail`. Errors, and a fork's pull request at the same head commit as one from this repository, still fail |
 | `--on-error` | `fail` | `warn` lets a review pass when a credential, credit or quota error, or GitHub failing while the pull request is read, kept it from running |
 | `--fail-on-incomplete`, `--no-fail-on-incomplete` | off | Fail a review that did not read the whole diff or whose later pass stopped at a cap |
-| `--resolvers` | `any` | `has-reply`: a resolved or outdated finding thread needs a reply to count as answered |
-| `--answer-authors` | `any` | Whose answers count: `any`, `humans` or `write-access` |
-| `--bot-login LOGIN` | none | The one bot, such as `my-app[bot]`, whose replies count under `--answer-authors write-access` |
+| `--resolvers` | `can-answer` | `can-answer`: a finding thread counts as [answered](#what-counts-as-answered) when someone who can answer resolves it. `has-reply`: it also needs a stated answer on it. Outdated threads are never exempt |
+| `--trusted-bots LOGINS` | none | Comma-separated [bots whose answers count](#who-can-answer), such as `my-app[bot]` |
 | `--allow-credentials-in-checkout`, `--no-allow-credentials-in-checkout` | off | Run even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `--allowed-link-domains HOSTS` | none | More hosts that links in posted model text may point to, comma or newline separated. See [Output safety](#output-safety) |
 | `--sensitive-paths GLOBS` | none | Path globs added to the built-in [sensitive paths](#sensitive-paths), comma or newline separated |
@@ -785,7 +795,8 @@ A thread holds a finding back by what its root says, so a defect raised only
 in someone else's reply on it is matched to that reply, not to the thread. A
 `P` item is judged by its own author, as a conversation comment is: it never
 holds back a bug, and holds back a nit or suggestion that fails the check only
-when that author is a person with push access. A thread whose root is an `X`
+when that author is a person with write access who is not the pull request's
+author. A thread whose root is an `X`
 item keeps its replies in that item.
 
 Each item is clipped to 2,000 characters and the whole context to 60,000;
@@ -797,57 +808,62 @@ different severity, folded into a broader comment, or already resolved.
 
 - Duplicates are not posted. They are logged with the existing item they
   repeat, and `--dry-run` prints them under *Already raised on the PR*.
-- **A bug that repeats one of the reviewer's own resolved threads** (no
-  *Tracked in #N* reply of the reviewer's own: an issue link by a person
-  holds no bug) is not dropped: the finding was verified against the current
-  code, so that thread's defect was never fixed. At posting time the thread
-  is re-checked — still there, still resolved, still no such reply, and no
-  open issue tracking the finding — and then gets a reply that the defect
-  persists and is unresolved. One reply per thread. `--dry-run` prints these
-  under *Still broken on resolved threads (would reopen)*; they fail the run
-  like a newly posted finding. A nit or suggestion that repeats a resolved
-  thread is not reopened: it is dropped when the thread holds it back (one
-  of the reviewer's own finding threads, a thread an issue link tracks, or
-  a thread by a person with push access) or when it doesn't fail the
-  check, and is posted otherwise (see below).
+- **A bug that repeats one of the reviewer's own resolved threads** is not
+  dropped: the finding was verified against the current code, so that
+  thread's defect was never fixed. At posting time the thread is re-checked —
+  still there, still resolved, no [issue link](#issue-links) that holds a bug
+  (the reviewer's own *Tracked in #N* reply, or a `tracked in` reply by
+  someone who can answer posted after the reviewer's latest *defect persists*
+  reply), no dispute the reviewer accepted, no open issue tracking the
+  finding — and then gets a reply that the defect persists and is
+  unresolved. One reply per thread. `--dry-run` prints these under *Still
+  broken on resolved threads (would reopen)*; they fail the run like a newly
+  posted finding. A thread whose *Dispute not accepted* someone who can
+  answer overruled by resolving it is not reopened: the bug is escalated to
+  an issue (see [Disputed threads](#disputed-threads)), and the thread is
+  reopened only when the issue can't be filed. A nit or suggestion that
+  repeats a resolved thread is not reopened: it is dropped when the thread
+  holds it back (one of the reviewer's own finding threads, a thread an issue
+  link tracks, or a thread by a person with write access who is not the pull
+  request's author) or when it doesn't fail the check, and is posted
+  otherwise (see below).
 - **A bug that repeats anyone else's resolved thread** is posted as a new
   finding, and that thread is left as it is. It is never reopened: the
   finding would live only as a reply there, and the thread's author can
   delete its root.
 - **A persisting bug whose thread no longer needs reopening at posting time**
   is skipped only when the thread still holds it back: one of the reviewer's
-  own finding threads, or one the reviewer's own *Tracked in #N* reply now
-  links to an issue (a link by a person holds no bug back). A thread that is
-  gone, or no longer one of those, gates nothing, so the bug is posted as a
-  new finding instead, and so is every bug, or other finding that fails the
-  check, the dedupe dropped only because that thread was being reopened. Both
-  go through the usual posting rules (issue filter, thread skip).
+  own finding threads, one an [issue link](#issue-links) that holds a bug now
+  links to an issue, or one whose dispute the reviewer accepted. A thread
+  that is gone, or no longer one of those, gates nothing, so the bug is
+  posted as a new finding instead, and so is every bug, or other finding that
+  fails the check, the dedupe dropped only because that thread was being
+  reopened. Both go through the usual posting rules (issue filter, thread
+  skip).
 - **A bug that repeats one of the reviewer's own open, outdated threads**
-  (no *Tracked in #N* reply of the reviewer's own, the reviewer's last reply on it is not already the
-  *defect persists* one, and its last reply does not dispute the finding)
-  is not dropped either: an outdated thread no longer gates, so the thread
-  gets the *defect persists* reply at posting time, after the same
+  (no issue link that holds a bug, the reviewer's last reply on it is not
+  already the *defect persists* one, and its last reply does not dispute the
+  finding) is not dropped either: an outdated thread no longer gates, so the
+  thread gets the *defect persists* reply at posting time, after the same
   re-check, and stays open. It fails the run like a newly posted finding,
   and the replies check then needs an answer to it. A thread whose last
   reply disputes the finding (*Could not prove this defect*, from someone
-  [`answer-authors`](#gate-policy) counts) escalates the bug instead (next
-  rule); it gets the *defect persists* reply only when the issue can't be
-  filed.
+  who [can answer](#who-can-answer)) escalates the bug instead (next rule);
+  it gets the *defect persists* reply only when the issue can't be filed.
 - **A finding that repeats one of the reviewer's own open finding threads
   whose last reply disputes it** (*Could not prove this defect*, from
-  someone [`answer-authors`](#gate-policy) counts, and no issue link that
-  holds it: for a bug, only the reviewer's own *Tracked in #N* reply) is
-  escalated to an issue at posting time, as when the title matcher ties it
-  to the thread (see [De-duplication rules](#de-duplication-rules)): on an
-  outdated thread only a bug, and a nit or suggestion there is dropped as a
-  duplicate. This rule comes first: such a finding is escalated even where
-  the next rule would apply. At posting time the thread is re-checked. If it
-  no longer ends with that dispute (it was answered, resolved or linked to
-  an issue since, or is gone), the rules above apply instead: the thread
-  gets the *defect persists* reply where it needs one; otherwise the finding
-  is skipped while the thread still holds it back, and posted when it
-  doesn't. A bug the dedupe session found persisting on such a thread that
-  someone disputed by posting time is escalated the same way. When the
+  someone who [can answer](#who-can-answer), and no issue link that holds
+  it) is escalated to an issue at posting time, as when the title matcher
+  ties it to the thread (see [De-duplication rules](#de-duplication-rules)):
+  on an outdated thread only a bug, and a nit or suggestion there is dropped
+  as a duplicate. This rule comes first: such a finding is escalated even
+  where the next rule would apply. At posting time the thread is re-checked.
+  If it no longer ends with that dispute (it was answered, resolved or
+  linked to an issue since, or is gone), the rules above apply instead: the
+  thread gets the *defect persists* reply where it needs one; otherwise the
+  finding is skipped while the thread still holds it back, and posted when
+  it doesn't. A bug the dedupe session found persisting on such a thread
+  that someone disputed by posting time is escalated the same way. When the
   issue can't be filed (a token without `issues: write`, say), the finding
   gets what the rules here give it without the dispute: on an outdated
   thread a bug gets the *defect persists* reply, as does a finding that
@@ -855,11 +871,11 @@ different severity, folded into a broader comment, or already resolved.
   skipped. `--dry-run` prints these under *Disputed on its thread (a real
   run escalates it to an issue)*.
 - **A finding that repeats one of the reviewer's own open threads the gate
-  judges non-blocking** (not outdated, no issue link that holds the finding
-  (for a bug, only the reviewer's own *Tracked in #N* reply), and the reviewer's last
-  reply on it is not already the *defect persists* one), while the finding
-  itself fails the check, gets the same *defect persists* reply after the
-  same re-check (see [De-duplication rules](#de-duplication-rules)).
+  judges non-blocking** (not outdated, no issue link that holds the finding,
+  and the reviewer's last reply on it is not already the *defect persists*
+  one), while the finding itself fails the check, gets the same *defect
+  persists* reply after the same re-check (see
+  [De-duplication rules](#de-duplication-rules)).
 - **A bug that repeats a review summary, a conversation comment, or an open
   thread that is not one of the reviewer's own findings** is still posted:
   none of them gates the merge, and its author can answer, edit or delete it,
@@ -868,18 +884,20 @@ different severity, folded into a broader comment, or already resolved.
   shaped like a finding (severity icon, bold title), and nobody else edited.
   A thread the reviewer's own *Tracked in #N* reply links to an issue, or
   one another finding of the run is reopening, still holds a bug back. An
-  [issue link](#who-can-keep-a-finding-from-being-posted) by a person holds
-  only a nit or suggestion back: the issue it names may be about anything.
+  [issue link](#issue-links) by a person holds a bug back only on the
+  reviewer's own thread, as a `tracked in` reply posted after the reviewer's
+  latest *defect persists* reply there; anywhere else it holds only a nit or
+  suggestion back: the issue it names may be about anything.
 - **A nit or suggestion that fails the check** ([`fail-on`](#gate-policy),
   `pre-existing`; under the defaults every finding does) is posted for the
   same reason when the item it repeats is none of the threads that hold a
-  bug back and is not by a person (not a bot) with push access: anyone else
-  can leave a comment that repeats it, and delete it once the run has
-  passed. A person whose access can't be read counts as without it; a run
-  reads the access of at most 20 people, shared with
-  [issue links](#who-can-keep-a-finding-from-being-posted). The reviewer's
-  own items follow the next rule. A nit or suggestion that doesn't fail the
-  check is dropped as a duplicate of any item.
+  bug back and is not by a person (not a bot) with write access who is not
+  the pull request's author: anyone else can leave a comment that repeats
+  it, and delete it once the run has passed. A person whose access can't be
+  read counts as without it; a run reads the access of at most 20 people,
+  shared with [issue links](#issue-links). The reviewer's own items follow
+  the next rule. A nit or suggestion that doesn't fail the check is dropped
+  as a duplicate of any item.
 - **A nit or suggestion that fails the check and repeats one of the
   reviewer's own review bodies** is dropped only when that body's
   *Additional findings* lines at its place fail the check too: the lines on
@@ -915,17 +933,19 @@ different severity, folded into a broader comment, or already resolved.
   it lies more than 5 lines from that thread's line, its earlier answer
   then covering only the old thread. `--dry-run` prints what the audit
   would post under *Posted by the hold audit*.
-- Findings that the title matcher already ties to one of the reviewer's own
-  threads are not sent: posting still applies its deterministic skip,
-  *defect persists* re-flag and disputed-finding escalation to them. A
-  finding the session ties to a disputed thread of the reviewer's own is
-  escalated the same way (above).
+- Findings that [match one of the reviewer's own threads by title and
+  line](#de-duplication-rules) are not sent: posting still applies its
+  deterministic skip, *defect persists* re-flag and disputed-finding
+  escalation to them. Every other finding is, including one whose title only
+  resembles a thread's. A finding the session ties to a disputed thread of
+  the reviewer's own in its file is escalated the same way (above).
 - Fails open: a failed fetch or session, an unusable answer, or a
   duplicate citing an id that was not shown keeps the finding. An answer
   [unusable twice](#claude-sessions) also fails the run, after posting. The session is
   skipped when there are no candidate findings or no existing feedback.
 - Disable it with `--skip-dedupe`, `dedupe_findings = 0`, or the
-  `dedupe-findings: false` action input.
+  `dedupe-findings: false` action input. A finding that a later review words
+  differently is then posted again.
 
 ## Resolve fixed threads
 
@@ -934,54 +954,98 @@ sessions, checks the reviewer's open review threads against the current code.
 It receives the same truncated diff and each candidate thread's path, line,
 outdated state, root comment and replies, but not the PR title or description. It
 reads the code at the PR's head with the same read-only tools and answers one
-verdict per thread: `fixed`, `present` or `unsure`.
+verdict per thread: `fixed`, `present` or `unsure`. On a disputed thread it can
+also say whether [the dispute is right](#disputed-threads).
 
-A thread is a candidate when it is unresolved, has no issue link, and is the
-reviewer's to close. An issue link is a reply, by anyone, that names an issue;
-one posted before the reviewer's own latest *defect persists* reply does not
-count, unless it is the reviewer's own *Tracked in #N* reply: the reviewer
-raised the finding again on that thread past the link, which does not hold it
-(a person's link holds no bug; see
-[Dedupe against existing feedback](#dedupe-against-existing-feedback)), so it
+A thread is a candidate when it is unresolved, has no
+[issue link](#issue-links) that keeps it open, and is the reviewer's to close.
+Any reply that names an issue keeps it open, by anyone, except one posted
+before the reviewer's own latest *defect persists* reply (the reviewer's own
+*Tracked in #N* reply keeps it open wherever it is): the reviewer raised the
+finding again on that thread past the link, which does not hold it, so it
 resolves the thread once the defect is gone, as without the link. The
 reviewer's to close means:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title, written by the reviewer and edited by nobody else), open or outdated,
-  with or without replies; or
+  with or without replies, that the reviewer hasn't resolved once already (when
+  its latest note of the reviewer's is the *resolved automatically* or
+  *Dispute accepted* one, someone unresolved it since, and that stands); or
 - its root is someone else's, but the reviewer's latest reply on it is the
-  *"This finding was previously resolved, but the defect persists"* one.
+  *"This finding was previously resolved, but the defect persists"* one (a later
+  *"Dispute not accepted"* changes nothing): a release before 0.3.0 reopened
+  it, as the reviewer no longer reopens a thread someone else started; or
+- its answer is [a dispute to check](#disputed-threads).
 
 Only replies the reviewer wrote, and nobody else edited, count as its replies.
 When the reviewer's identity can't be read, no thread is a candidate.
 
-Threads that a finding from this run matches are never sent, because the
-reviewer just found that defect again. That covers a title match and a dedupe
-match. The session also runs when the review produced no findings, which is
-the usual case once every finding has been fixed. It is skipped only when no
-open thread is a candidate.
+Threads that a finding from this run may match are never sent, because the
+reviewer may just have found that defect again. That covers a dedupe match and
+the thread the finding [matches by title and line](#de-duplication-rules). For a
+finding with no such match, it covers every thread on the file with a similar
+title, wherever its line is. The session
+also runs when the review produced no findings, which is the usual case once
+every finding has been fixed. It is skipped only when no open thread is a
+candidate.
 
-- **Only a `fixed` verdict with a reason resolves a thread.** `present`,
+- **Only a `fixed` verdict with a reason resolves a thread,** or one that its
+  dispute is right. `present`,
   `unsure`, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
   open.
 - At posting time each thread is re-checked. It is skipped if it is gone,
-  resolved, now issue-linked, matched by a finding being posted, or has new
-  replies since the check (someone may have said it is not fixed). Otherwise
+  resolved, now issue-linked, matched by a finding in the same way (unless
+  disputed), or has
+  new replies since the check (someone may have said it is not fixed). Otherwise
   it is resolved, and once GitHub confirms that, it gets a reply starting
   *"Resolved automatically: this defect is no longer present"* with the
   session's reason. If resolving fails, nothing is posted and the next run
   tries again. If the reply fails, the thread is unresolved again, so it is
   never left resolved without the reply that records why.
 - **Someone can overrule it** by unresolving the thread. The reviewer never
-  resolves that thread again, and the reply-coverage gate counts it as
-  unanswered until someone replies after the automatic one.
+  resolves that thread again, unless a new dispute on it is right, and the reply check counts it as unanswered
+  until someone [answers](#what-counts-as-answered) after the automatic reply.
 - Resolving threads never fails the run, though an answer
   [unusable twice](#claude-sessions) does. `--dry-run` lists the threads under
-  *Fixed in the current code (would resolve)* and resolves none.
+  *Fixed in the current code (would resolve)*, *Rightly disputed (would resolve)*
+  and *Wrongly disputed (would reply)*, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
-  `resolve-fixed-threads: false` action input.
+  `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
+
+### Disputed threads
+
+When a thread's standing [answer](#what-counts-as-answered) is a dispute
+(`disputed: <reason>`, `not a bug: <reason>` and so on, or `Could not prove this
+defect`) and the thread is open, the same session checks the reason against the code:
+
+| The reason | What happens |
+|---|---|
+| Holds up | The thread is resolved with a reply starting *"Dispute accepted"* that cites the code. The reviewer doesn't reopen it, even if a later change brings the defect about, unless someone has since replied that it is fixed, tracked or reopened |
+| Is contradicted by the code | The thread stays open and gets a reply starting *"Dispute not accepted"* that says why. The dispute no longer counts, so the reply check fails until someone answers again or resolves the thread |
+| Can't be settled | Nothing. The dispute stands as an answer |
+
+An accepted dispute keeps a bug found again on the reviewer's own thread from
+being posted (see [the hold audit](#the-hold-audit)). On a thread someone else
+started, it resolves the thread but holds nothing back: a bug found there again
+is posted as a new finding. When the reviewer's identity can't be read, the
+thread gets the *"Dispute accepted"* reply but stays open, as the reviewer's
+resolve would count for nothing; someone who can answer then answers it.
+
+Someone who [can answer](#who-can-answer) has the last word: if they resolve the
+thread after *"Dispute not accepted"*, the reviewer doesn't reopen it, unless they
+also replied that it is fixed, tracked or reopened. A bug found again there is
+escalated to an [issue](#de-duplication-rules) instead, and the thread gets the
+reviewer's *Tracked in #N* reply, which holds the bug from then on; only when
+the issue can't be filed is the thread reopened. A new dispute is checked again. A reply that also says `fixed` or `tracked`, or is longer than
+6,000 characters, isn't checked, and its dispute stands.
+
+This happens when the review runs, on a push or a re-run, not when the reply is
+posted. Until then the dispute counts, so a pull request can be merged before its
+last disputes are checked. A disputed thread is checked even if a finding from this
+run matches it, as the review may not have known the reason. A dispute of a
+[finding without a thread](#findings-without-a-thread) isn't checked.
 
 ## Diff sharding
 
@@ -1005,7 +1069,8 @@ file order, into at most N parts, each within `--max-diff-chars` and
 - What does not fit in N parts is left out, and the last part notes
   `[N file(s) omitted due to size limits]`. Only files with no text in any
   part are counted; a file whose later hunks were left out is truncated, not
-  omitted, and marked `[truncated]` where its text stops.
+  omitted, and marked `[truncated]` where its text stops. Both kinds are
+  [named for you](#files-not-fully-reviewed).
 - In the fix check, a thread goes to the part whose diff shows its line, else
   the first part holding its file, else the first part.
 
@@ -1062,11 +1127,13 @@ The run tracks every file the review didn't read in full:
   changed or untracked file under a filter driver the repository's git configuration sets.
 - *reviewed in part*: cut short at the size limits, marked `[truncated]` where its text stops.
 
-A posted review ends with a line such as `**Not reviewed:** 3 files (lockfiles: 1, over the size limits: 2): …`,
-naming up to 10 files, and a `**Reviewed in part:**` line when files were cut short. The job summary lists the files
-and the reason for each. When files were not reviewed or reviewed in part, the run warns once; this fails the run
-only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)). When the rules leave out every changed file, no
-session starts and the summary says so.
+A posted review names the files the size limits left out or cut short in a *Not fully reviewed* note
+([Files not fully reviewed](#files-not-fully-reviewed)), and the others on a line such as
+`**Not reviewed:** 2 files (lockfiles: 1, no diff from GitHub: 1): …`, naming up to 10 files. Without the note,
+that line names the size-limit files too, with a `**Reviewed in part:**` line when files were cut short. The job
+summary lists the files and the reason for each. When files were not reviewed or reviewed in part, the run warns
+once; this fails the run only with `fail-on-incomplete: true` ([Gate policy](#gate-policy)). When the rules leave out
+every changed file, no session starts and the summary says so.
 
 GitHub refuses the diff of a pull request over 300 files or 20,000 lines (HTTP 406). The run then builds the diff
 from the list of changed files GitHub gives (`pulls/{n}/files`, up to 3,000 files). A file that list gives no patch
@@ -1327,61 +1394,66 @@ Nor does it when either identity can't be read.
   reviewer wrote the root and nobody else edited it. A finding that matches
   anyone else's open thread is posted, and so is a bug that matches anyone
   else's resolved thread: only the reviewer's own threads are reopened. A
-  root that starts like the reviewer's *defect persists* or *resolved
-  automatically* reply is not one of its own threads: it is a reply left
-  behind when someone deleted the thread's root. The exact match compares the thread's
-  title (its first bold text) with the finding's. The match by wording
-  ignores a thread title with more than twice as many significant words as
-  the finding's, so a title stuffed with words can't match many findings.
-  Both match a thread that is not outdated only when the finding is within 5
-  lines of the thread's line: two defects in one file often get similar
-  titles. A finding further away goes to the
+  root that starts like one of the reviewer's notes (*defect persists*,
+  *resolved automatically*, *Dispute accepted* or *Dispute not accepted*) is
+  not one of its own threads: it is a reply left behind when someone deleted
+  the thread's root. A finding matches a thread by its title: `**title**` on
+  the root's first line, where the reviewer writes it, or a first bold text
+  with the same words ([De-duplication rules](#de-duplication-rules) says
+  when two titles are the same). Bold text further down the root is the
+  model's description, which the pull request can steer, so it names no
+  finding. Each thread is paired with one finding at most, the nearest, up to
+  20 lines away (an outdated thread's line is the one it was posted on). A
+  paired thread skips the finding only at its place: within 5 lines of a
+  thread that is not outdated, as two defects in one file often get similar
+  titles, and by the title alone on an outdated thread or one without a line.
+  A finding reworded, or further away, goes to the
   [dedupe session](#dedupe-against-existing-feedback), which sees both places.
-  An outdated thread's line is not compared.
-- **Tracking issue.** An open issue tracks a finding only when the reviewer
-  opened it with the `ai-review` label (an escalation), or a person with push
-  access who is not the pull request's author opened it. Nobody else may have
-  edited it, and whoever gave it its current title must be one of those too.
-  An escalation tracks only the finding it was filed for, on any pull
-  request: its *File* line names exactly the finding's file, and its title
-  after the `AI Review:` prefix is the finding's title, matched as the
-  title matcher matches a thread's (the same words, or most of them, and
-  not many more). Its description and fix plan are never matched: they are
-  the model's words about that one defect, and another bug in the file
-  often shares two of them. A finding found again with a title that no
-  longer matches is posted. An issue a person opened is matched by keywords, as
-  before: the issue names the finding's file and holds two words of its
-  title. Words of the file's own path don't count, and neither do the words
-  Answerable writes into an escalation issue (the `AI Review:` title prefix,
-  the heading, the *File*, *Line* and *Severity* lines, the *Description*
-  and *Fix plan* labels, the suggested code and the closing line), should
-  the person have copied one. The 1,000 newest open issues are read, and a
-  run asks about the push access of at most 20 issue authors.
+- **Tracking issue.** An open issue tracks a finding only when it has the
+  `ai-review` label, the finding's title (after an `AI Review:` prefix) and
+  names the finding's file, and the reviewer opened it (an escalation) or a
+  person with write access who is not the pull request's author opened it.
+  Nobody else may have edited it, and whoever gave it its current title must
+  be one of those too. An escalation tracks only the finding it was filed
+  for, on any pull request: its *File* line names exactly the finding's file.
+  Its description and fix plan are never matched: they are the model's words
+  about that one defect, and they may name other files. A finding found again
+  with a title that no longer matches is posted. An issue a person opened must
+  also name the finding's file and hold two words of its title. Words of the
+  file's own path don't count, and neither do the words Answerable writes into
+  an escalation issue (the `AI Review:` title prefix, the heading, the *File*,
+  *Line* and *Severity* lines, the *Description* and *Fix plan* labels, the
+  suggested code and the closing line), should the person have copied one. The
+  1,000 newest open issues with the label are read, and a run asks about the
+  access of at most 20 issue authors.
 - **Issue link on a thread.** Only a reply links a thread to an issue, never
-  the root the model wrote, and only an explicit reference: `#123` right after
-  *tracked*, *tracking*, *issue*, *see*, *in* or *fixed by*, or the URL of an
-  issue of this repository on this host. A bare `#123` in a sentence is not a
-  link. The reply must be by a person with push access who is not the pull
-  request's author, as for a tracking issue, and nobody else may have edited
-  it; a bot's reply doesn't link the thread. Of the reviewer's own replies
-  only its *Tracked in #N* escalation reply links one: its *defect persists*
-  and *resolved automatically* replies hold the model's words, so they never
-  do, and neither does anyone's reply that starts like one of them. A run
-  asks about the push access of at most 20 people: the authors of replies
-  that name an issue, and of feedback a blocking nit or suggestion repeats
-  (see Dedupe below).
+  the root the model wrote, and only a stated one: a line that opens with
+  `Tracked in #12` or another [tracked answer](#issue-links). A mention such
+  as `see #12` or `fixed by #12` holds nothing back; it only keeps the
+  [fix check](#resolve-fixed-threads) from resolving the thread. The reply
+  must be by someone who can answer who is not the pull request's author, and
+  nobody else may have edited it. On the reviewer's own thread at the
+  finding's place, one posted after the reviewer's latest *defect persists*
+  reply there holds the finding whatever its severity, a trusted bot's
+  included; otherwise only a person's holds, and only a nit or suggestion. Of
+  the reviewer's own replies only its *Tracked in #N* escalation reply links
+  one: its other notes hold the model's words, so they never do, and neither
+  does anyone's reply that starts like one of them. A run asks about the
+  access of at most 20 people: the authors of replies that name an issue, and
+  of feedback a blocking nit or suggestion repeats (see Dedupe below).
 - **Dedupe.** Items by the pull request's author, or edited by someone else,
   are shown to the dedupe session as context only, and a finding is never a
   duplicate of one. A bug is dropped as a duplicate only of one of the
   reviewer's own finding threads, or a thread the reviewer's own *Tracked
-  in #N* reply links to an issue: a bug that repeats a thread only a
-  person's reply links to an issue, anyone else's open thread, a reply by
-  anyone but the reviewer on any thread, a review summary or a
-  conversation comment is posted. A nit or suggestion that fails the check
-  is dropped only as a duplicate of one of those threads, of a thread a
+  in #N* reply links to an issue, or one of its own threads a `tracked in`
+  reply by someone else who can answer holds (as above): a bug that repeats
+  any other thread a person's reply links to an issue, anyone else's open
+  thread, a reply by anyone but the reviewer on any thread, a review summary
+  or a conversation comment is posted. A nit or suggestion that fails the
+  check is dropped only as a duplicate of one of those threads, of a thread a
   person's reply links to an issue, of one of the reviewer's own review
   bodies whose *Additional findings* lines at its place fail the check
-  too, or of an item by a person with push access, as for an issue link;
+  too, or of an item by a person with write access, as for an issue link;
   one that repeats anyone else's is posted (see [Dedupe against existing feedback](#dedupe-against-existing-feedback)).
   The [hold audit](#the-hold-audit) then checks the item is at the
   finding's place and still gates it.
@@ -1410,9 +1482,10 @@ honest:
 - **One of the reviewer's own records.** A finding thread of the
   reviewer's own (its root the reviewer wrote, shaped like a finding,
   edited by nobody else) at the finding's place: the same file, and lines
-  at most 5 apart, or the title matcher's match (which compares no line on
-  an outdated thread), or the title of a *defect persists* reply of the
-  reviewer's own there. On a thread that is not outdated, a finding more
+  at most 5 apart, or, on an outdated thread or one without a line, the
+  thread's title, or the title of a *defect persists* reply of the
+  reviewer's own there. Being paired with a thread up to 20 lines away is
+  not enough. On a thread that is not outdated, a finding more
   than 5 lines away is somewhere else even with the thread's title: two
   defects in one file often get one. An outdated thread's line is the one
   its comment was made on, in the commit it was made on: GitHub doesn't
@@ -1424,25 +1497,45 @@ honest:
   again, to a second issue. It must still gate the finding: its root's
   recorded severity and `pre` fail the check, or the reviewer's own last
   reply on it says the defect persists, or this run replies on it that it
-  does. An outdated open thread holds a bug only with that reply; a
-  resolved one never holds a bug (a bug found again reopens it), and holds
-  nothing once the reviewer itself resolved it as fixed. Or,
+  does. An outdated open thread holds only a nit or suggestion unless that
+  reply says so. A resolved one never holds a bug (a bug found again
+  reopens it), and holds nothing once the reviewer itself resolved it as
+  fixed. A resolved thread that someone who can't answer resolved (one whose
+  permission isn't read counts as able), while an answer that counts still
+  stands on it, is judged as the open thread it was. Or,
   for a nit or suggestion, *Additional findings* lines of the reviewer's
   own review bodies at its place that all fail the check.
+- **A dispute the reviewer accepted.** For a finding of any severity: on
+  the reviewer's own resolved thread at its place, the reviewer's own
+  unedited *Dispute accepted* note is its latest note, after a dispute by
+  someone who can answer that nobody else edited; the thread was resolved
+  by the reviewer or by someone who can answer; and no later reply by
+  someone who can answer, or whose permission isn't read, says `fixed`,
+  `tracked` or `reopened`.
 - **A person's item.** For a nit or suggestion only, never a bug: the item
-  the dedupe session matched it to, by a person with push access who is
+  the dedupe session matched it to, by a person with write access who is
   not a bot, not the reviewer and not the pull request's author, edited by
   nobody else; a thread of theirs, or a reply on one, must be at the
-  finding's place. Or a thread at its place that such a person's reply
-  links to an issue. The steps hold a bug back by the same rule: a bug
-  found again on such a thread of the reviewer's own is raised again on
-  that thread, as without the link (a resolved one gets the *defect
-  persists* reply and is unresolved), rather than posted beside it.
+  finding's place. Or a thread at its place that such a person's
+  `tracked in` reply links to an issue.
+- **A `tracked in` reply on the reviewer's own thread.** For a finding of
+  any severity: on the reviewer's own thread paired with the finding and
+  at its place, a reply that states `tracked in` and names an issue (not a mention such as `see #12`),
+  by someone who can answer, a person or a trusted bot, who is neither the
+  reviewer nor the pull request's author, that nobody else edited, posted
+  after the reviewer's latest *defect persists* reply on the thread, and
+  not taken back by a later `fixed`, `tracked` or `reopened` from someone who
+  can answer (or whose permission isn't read). It also keeps the resolved
+  thread from being reopened. A link posted before that *defect persists*
+  reply holds no bug: the reviewer raised the finding again past it.
 - **An issue.** An open issue that tracks the finding (as above; the audit
   reads them for a finding nothing else holds, as the issue filter would
   have had the finding reached it), or one this run filed for it when it
   escalated the finding; or a thread at the finding's place that the
-  reviewer's own *Tracked in #N* reply links.
+  reviewer's own *Tracked in #N* reply links. A bug found again on the
+  reviewer's own resolved thread whose *Dispute not accepted* someone who
+  can answer overruled by resolving it is escalated, so this rule holds it;
+  if the escalation fails, the thread is reopened.
 - **What the rules above promise besides.** A nit or suggestion found again
   at the place of the reviewer's own outdated open thread, or of its own
   resolved thread a person resolved, is not posted again when the thread's
@@ -1451,7 +1544,10 @@ honest:
   on the disputed thread in its file the dedupe session tied it to.
 
 Anything else is posted after all, as a new finding (`max-findings` applies
-to it, so never to a bug), and counts toward the run's blocking count. The
+to it, so never to a bug), and counts toward the run's blocking count; a bug
+paired with the reviewer's own resolved thread that no rule holds reopens
+that thread instead, and is posted when the reopen fails. Threads someone
+else started hold nothing and are never reopened. The
 log, the [run record](#run-record) (`hold_audit`) and the job summary
 (*Posted by the hold audit*) say why, in fixed words: `no-record` (no
 trusted record carries it), `untrusted` (what held it back is not a trusted
@@ -1640,30 +1736,23 @@ error.
   ([What the review covered](#what-the-review-covered)) or a pass after it
   stopped at a [session cap](#models-effort-and-caps). The default is
   `false`: such a review only warns.
-- `resolvers` (`resolvers`): `has-reply` counts a resolved or outdated
-  finding thread as answered only when a reply that counts follows the last
-  reply that starts with the reviewer's *defect persists* or *resolved
-  automatically* words, whoever wrote it (or the root). A thread the
-  reviewer itself resolved as fixed, with its *resolved automatically*
-  reply last, stays answered: GitHub names the
-  reviewer, or nobody, as who resolved it (it names a bot as `name[bot]`
-  typed as a user, which is read as that bot). The default, `any`,
-  counts resolving the thread, or the code changing under it.
-- `answer_authors` (`answer-authors`): whose replies, overflow
-  acknowledgements and disputes count. `any` (the default) is everyone.
-  `humans` leaves out bots. `write-access` counts people with push access
-  to the repository, and one bot, the `bot_login` setting's. Under either,
-  an author who can't be told counts as nobody, and so does an item
-  someone else edited, unless the editor counts too. A reply that starts
-  with the reviewer's *defect persists* or *resolved automatically* words
-  never answers a finding, whoever wrote it; the reviewer's own *Tracked in
-  #N* escalation reply always does. A dispute
-  (*Could not prove this defect*) from someone who doesn't count is not
-  escalated to an issue.
-- `bot_login` (`bot-login`): the one bot, such as `my-app[bot]`, whose
-  replies `answer_authors = "write-access"` counts. Read only from flags and
-  the environment. It is not who the reviewer is: that is always the
-  token's account.
+- `resolvers` (`resolvers`): `can-answer` (the default) counts a resolved
+  finding thread as answered when the reviewer, or someone who
+  [can answer](#who-can-answer), resolved it. `has-reply` also needs a stated
+  answer that counts among its replies, after the last reply that starts like
+  one of the reviewer's notes, whoever wrote it (or the root). A thread the
+  reviewer itself resolved, with its *resolved automatically* or *Dispute
+  accepted* reply last, stays answered: GitHub names the reviewer as who
+  resolved it (it names a bot as `name[bot]` typed as a user, which is read as
+  that bot). Under `has-reply` neither the footer nor the replies check offers
+  to resolve a thread alone, and the *Dispute not accepted* reply asks for a new
+  answer. Under either value an outdated thread needs an answer like any other.
+- `trusted_bots` (`trusted-bots`): bots, comma-separated, such as
+  `my-app[bot]`, whose answers, acknowledgements, resolves, disputes and issue
+  links count as a person's with write access would
+  ([Who can answer](#who-can-answer)). Read only from flags, the action input
+  and the environment (`ANSWERABLE_TRUSTED_BOTS`), never from the settings
+  file. It is not who the reviewer is: that is always the token's account.
 
 The footer of each review body says what fails the check. Under the
 default settings it reads *AI-generated review by Answerable — new findings
@@ -1734,14 +1823,36 @@ other pull request does not restore the `review` check on that commit. Don't
 keep two open pull requests at one head commit: add a commit to one of them so
 the heads differ, or re-run a pull request's own review job from the Actions
 tab right before you merge it.
+## Files not fully reviewed
+
+When the size limits leave a file out, or cut one short, the run names it, with
+or without sharding:
+
+- in the log, always, with every name;
+- as a warning annotation, under GitHub Actions;
+- in the job summary, when `GITHUB_STEP_SUMMARY` is set;
+- in the review body, when a review is posted. A run with nothing to post
+  doesn't post a comment for this.
+
+The last three show up to 20 names per list. Characters in these names that
+could be read as markup or as a workflow command are shown as `?`. Git quotes a
+name that holds non-ASCII or special characters, so such a file is shown by its
+`diff --git` line. The [run record](#run-record) holds the two counts.
+
+It is a warning: the exit code doesn't change, unless `fail-on-incomplete: true`
+([Gate policy](#gate-policy)). To cover the files, raise
+`--max-diff-chars` or `--max-files`, or set `--max-shards`. Lockfiles and
+generated or minified files are skipped on purpose and aren't in this note;
+the review names them, and the files left out for other reasons, on a line of
+its own ([What the review covered](#what-the-review-covered)).
 
 ## Exit codes
 
 | Mode | Exit `0` | Exit `1` |
 |---|---|---|
-| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched an existing thread that is still open and gates no less strictly (or was resolved with an issue link: for a bug, the reviewer's own *Tracked in #N* reply). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when GitHub refuses the reviewed commit after a force-push ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
+| Review (default) | Nothing blocking was newly posted: no findings, an empty diff, a [skipped review](#skipping-a-review), or every finding was already tracked by an issue, escalated to an issue, or matched one of the reviewer's own threads at its place that is still open and gates no less strictly (or was resolved with an [issue link](#issue-links) that holds it, or a dispute the reviewer accepted). Resolving fixed threads does not change the exit code. Nor do findings the [noise settings](#findings-and-noise) hold back, findings below [`fail-on`](#gate-policy), or pre-existing findings posted with `pre-existing: non-blocking`. With `observe` or `fail-on-new-findings: false`, posted findings never fail it; with `on-error: warn`, neither does an [allowed error](#gate-policy) | At least one blocking finding was newly posted, or a bug was flagged as persisting with a reply on the reviewer's own resolved thread, which was unresolved, or on its own outdated thread, or a blocking finding was flagged as persisting on the reviewer's own open thread that the gate judges non-blocking; **or** the review failed (API/SDK error, a failed `gh` read of the diff or PR, a tool call outside the [session limits](#claude-sessions)); **or** an answer from Claude was [unusable twice](#claude-sessions); **or** posting the review failed (findings are then printed to the log), including when GitHub refuses the reviewed commit after a force-push ([The reviewed commit](#the-reviewed-commit)); **or** `fail-on-incomplete` is `true` and the review is incomplete |
 | `--dry-run` | No blocking finding would be posted or flagged as persisting after the same issue/thread filtering, noise settings and gate policy a real run applies | At least one blocking finding would be posted or flagged as persisting (if the filtering itself errors, any raw finding counts); **or** the review failed or an answer was unusable twice, as above |
-| `--mode replies` | Every blocking reviewer finding has been answered, and no other open pull request at the same head commit has a blocking unanswered finding (or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork). With `observe`, unanswered findings, and other pull requests' unanswered findings, never fail it; a pull request from a fork beside one from this repository still does | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork ([Same head commit](#gate-policy)); **or** the audit could not read the PR (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
+| `--mode replies` | Every blocking reviewer finding has been [answered](#what-counts-as-answered), and no other open pull request at the same head commit has a blocking unanswered finding (or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork). With `observe`, unanswered findings, and other pull requests' unanswered findings, never fail it; a pull request from a fork beside one from this repository still does | At least one blocking unanswered finding; **or** another open pull request at the same head commit has one, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork ([Same head commit](#gate-policy)); **or** the audit could not read the PR in full, every review thread and reply included, or the permission of someone whose answer it needs (a `gh`/GraphQL outage fails closed); **or** `tamper-check` is `fail` and Answerable's own reviews or comments were [changed by someone else](#tampering) |
 | `merge_group` event (any mode) | As `--mode replies`, for the pull request the merge queue branch names | As `--mode replies`; **or** the pull request cannot be told from the merge queue branch ([Merge queue](#merge-queue)) |
 | `--mode command` | The command ran, was refused (not a person with push access, the reviewer itself, a fork), or had nothing to do (not a command, no such check, a skipped check, the head moved) | The event is not `issue_comment` or its payload cannot be read; a GitHub read or write failed; or the check's workflow run did not finish within 40 minutes ([Comment commands](#comment-commands)) |
 | `--local` | Nothing blocking was found, by the same gate policy as a review | At least one blocking finding; **or** the diff cannot be read (not a git repository, an unknown `--base`, objects missing from a partial clone); **or** the review failed, as above ([Local review](#local-review)) |
@@ -1770,104 +1881,236 @@ now the files GitHub gives no patch for are not reviewed, which fails the run
 only with `fail-on-incomplete: true`, and when no file has one, no review runs
 and the run passes with a warning.
 
-A finding counts as **answered** when (with the default `resolvers` and
-`answer-authors`; see [Gate policy](#gate-policy) for the stricter values):
+A failing exit code stops a merge only when the check is required: see
+[Make the checks required](../README.md#make-the-checks-required).
 
-- *inline*: its thread is resolved, outdated, or has any reply — except
-  that an unresolved thread whose last reply starts with the reviewer's
-  *"This finding was previously resolved, but the defect persists"* words
-  is unanswered until someone replies after it, on any thread (including
-  ones other people opened, ones that aren't findings, and outdated ones),
-  and so is an unresolved thread whose last reply starts with its
-  *"Resolved automatically"* words (someone unresolved it without saying
-  why). A reply by anyone that starts with those words counts here, the
-  strict side: the reviewer's replies are told by how they start. Such a
-  reply by someone else can make the thread a bug, but never undo the
-  reviewer's *defect persists* ([Gate policy](#gate-policy)). A thread
-  whose root starts like one of those replies is read the same way: it is
-  what is left of a thread whose author deleted its root, so it is
-  unanswered until someone replies to it;
-- *overflow*: a PR comment containing the `<!-- answerable:overflow-ack -->` marker
-  lists its `of-<hash>` handle on a line together with a verdict. That is
-  either a fix in plain words, as anyone answers a finding (`fixed in <commit>`,
-  `fixed by #<PR>`, `addressed in …`, `resolved in …`, in any case), or one of
-  the phrases a comment-remediation tool posts: `Could not prove this defect`,
-  `Could not prove this bug`, `Fixed automatically`,
-  `Fixed locally with implementation-plan context.`, `Tracked in #`,
-  `Declined with implementation-plan context.`,
-  `Answered with implementation-plan context.` To decline a finding, use one of
-  those phrases: a plain `won't fix` or `not a bug` reads too much like the
-  prose around it to count. For example:
+## What counts as answered
 
-  ```markdown
-  <!-- answerable:overflow-ack -->
-  - of-1a2b3c4d — Fixed in abc1234: the cache is cleared on reload
-  ```
+The check (`mode: replies`) passes when every finding is resolved or answered.
+It applies to the reviewer's own findings, to any other thread the reviewer
+[reopened](#dedupe-against-existing-feedback), and to any thread with a comment
+that starts like one of the reviewer's notes (below), whoever posted it. An
+*inline* finding counts when either holds:
 
-  A plain fix has to start the answer. The line opens with the handle (after a
-  list marker or a ticked checkbox, `Re` or `Re:`, and markup), and the fix
-  comes right after it, past at most one bracketed aside and one separator (a
-  dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. An
-  aside needs a separator after it: `of-1a2b3c4d (not yet) fixed in abc1234` is
-  a sentence, not an answer.
-  Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
-  PR link. It has to name what fixed it, a commit (with at least one digit) or a
-  `#` PR, so a bare `fixed` doesn't count.
+- its thread is resolved, by someone who [can answer](#who-can-answer) or by
+  the reviewer itself. A thread GitHub names no resolver for isn't. Under
+  [`resolvers: has-reply`](#gate-policy) a resolved thread also needs one of
+  the answers below;
+- someone who can answer replied in one of these forms, and nobody else edited
+  the reply, unless whoever last edited it can answer too:
 
-  Prose that only contains the words is not an answer, wherever its punctuation
-  falls: `hasn't been fixed in abc1234`, `Pending: fixed by #50 once it merges`
-  and `no, fixed in abc1234 did not cover this` don't count. Neither does a
-  question (`Was of-1a2b3c4d fixed in abc1234?`), an unticked to-do
-  (`- [ ] of-1a2b3c4d — fixed in abc1234`), a quoted line (`> …`), or a finding
-  line pasted from the review, even with a fix added to its end. Nor does a fix
-  whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
-  plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
-  *soon*, *eventually*, *TBD*, *WIP*, *will*, *awaiting*, *waiting*, *locally*,
-  or a condition on the fix landing (*after*, *when*, *if* or *as soon as*
-  followed by *it*, *CI*, *review*, *merge*, *release* and the like). So
-  `fixed by #50 once it merges`, `fixed by #50 if CI passes` and `fixed by #50,
-  will land with the release` don't count, while `fixed by #42 after the
-  refactor` and `fixed in abc1234: the cache is now built once` do. The
-  clause after the fix's own, past the first `:`, `;`, spaced dash or full
-  stop, is read too: its first words count as the fix's own, past any bracket
-  or quote, so `fixed by #50 — once it merges` and `fixed by #50 in the parser
-  — will land with the release` don't count. Nor does it count with a `?`,
-  *soon*, *eventually*, *awaiting*, *waiting* or a condition on the fix
-  landing anywhere in it: `fixed by #50 for X: merging soon`. A commit named
-  as the cause rather than the cure doesn't count either: *broke*, *caused*,
-  *introduced*, *regressed* in the fix's own clause or at the start of the
-  next (`fixed in abc1234 broke this path`), while `fixed in abc1234: a stale
-  cache caused this` explains and counts. A fix taken
-  back, falling short or not landed anywhere later in the line doesn't count
-  either, whatever the punctuation: any negation (*not*, a word ending in
-  *n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
-  *revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
-  *still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
-  be merged* (or *landed*, *released*, *reviewed* ...), *needs review* (or
-  *testing*, *merging* ...), *next release* (or *week*, *version* ...),
-  *tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*,
-  *rolled back*, *rollback*, *backed out*
-  (`fixed in abc1234 —
-  reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
-  #50. Pending review`). An explanation that happens to use one of them reads as
-  no answer too. That list catches the common forms, not every sentence: a note
-  that isn't an answer yet is safest written without the fix words.
+| Answer | Forms |
+|---|---|
+| Fixed | `fixed in`, `fixed by`, `addressed in`, `applied in` or `resolved in` (with `automatically` or `locally` before *in* if you like), then a commit, a `#` PR, a URL or `the latest push`. Or just `fixed`, by itself or before punctuation |
+| Disputed | `disputed`, `not a bug`, `not a defect` or `false positive`, then `:` or a dash, then a reason: two words or more, or one long one such as `intentional` |
+| Tracked | `tracked in`, `tracked by`, `tracked as` or `tracked:`, then `#12`, `owner/repo#12`, a URL or a key such as `PROJ-12` |
+| Remediation tool phrases | `Could not prove this defect`, `Could not prove this bug`, `Fixed automatically`, `Fixed locally with implementation-plan context.`, `Declined with implementation-plan context.`, `Answered with implementation-plan context.` |
 
-  It has to be a conversation comment, not a review; the verdict has to be on
-  the handle's line; and
-  each finding needs a line of its own, since only the first handle on a line
-  is counted. An overflow finding has no thread to show such a mistake on, so
-  the review body says under its *Additional findings* list that an answer
-  has this form, and a failing gate prints the instructions in its log (and
-  as an error annotation in GitHub Actions). When an acknowledgement was
-  written but not counted, the log also says which finding and why: its plain
-  fix is followed by a word that makes it read as unfinished, it sits only on
-  a line copied from the review, its line has no verdict, it follows another
-  handle on its line, it was submitted as a review, its comment lacks the
-  marker, or its author doesn't count under `answer-authors`. A finding whose
-  line is in a review body Answerable did not write, or one someone else
-  edited, is listed by the handle that answers it, which may not be the one
-  the line shows ([Gate policy](#gate-policy)); the log then says so.
+The answer has to start a line, in any case except that the tool phrases are
+matched as written. A heading or list marker, a ticked checkbox, a check mark
+emoji or emphasis may come first, and before a fix *confirmed*, *valid*,
+*verified*, *agreed* or *right*. A fix that names a commit, PR or URL may also
+start a later sentence: `Good catch! Fixed in abc1234.` Any line of the reply
+will do; quoted lines, code blocks and HTML comments are skipped. A commit needs
+7 to 40 characters with at least one digit. The reason of a dispute may stand on
+the next line instead.
+
+So `ok`, `will fix`, `not fixed`, `fixed in the next push`, `disputed` without a
+reason and `tracked in the backlog` don't count. Neither does:
+
+- an answer with a question mark in its first sentence: `not a bug - is it?`;
+- a placeholder left as it was: `disputed: <reason>`;
+- a fix that reads as a plan or a retraction. Its own clause, up to the first
+  `:`, `;`, spaced dash or full stop, may not hold a word such as *not*, *once*,
+  *will*, *until*, *pending* or *reverted*, and what follows may not start with
+  one: `fixed by #50 once it merges`, `fixed: not yet`,
+  `fixed in abc1234 - reverted in 9f8e7d6`, `fixed in abc1234: still broken`. [Findings without a thread](#findings-without-a-thread)
+  lists the words; *not just* and *not only* are fine. This can catch an honest
+  answer, such as `fixed in abc1234 so it runs only once`. End the line after the
+  commit and explain on the next one.
+
+**The newest reply that says something decides.** Later chatter doesn't undo an
+answer. These do:
+
+- the reviewer's *"This finding was previously resolved, but the defect
+  persists"* reply, when it finds the bug again;
+- its *"Resolved automatically"* or *"Dispute accepted"* reply, if someone
+  unresolves the thread after it;
+- its *"Dispute not accepted"* reply, when [the code contradicts a
+  dispute](#disputed-threads);
+- a copy of any of those: a reply by anyone else, a bot included, that starts
+  the same way. The reviewer's replies are told by how they start, so the
+  thread needs an answer again. A thread whose root starts that way is what is
+  left of one whose author deleted its first comment, and needs an answer too;
+- a line starting with `reopened`, `reopened this` or `reopened it`, then
+  punctuation, *because*, *since* or the end of the line, by someone who can
+  answer or whose permission isn't read. It counts by its author, whoever
+  edited it.
+
+The reviewer's own *Tracked in #N* reply, posted when it
+[escalates a finding](#de-duplication-rules), is skipped: the dispute before it
+answers the finding.
+
+An outdated thread needs an answer like any other: a change to the line doesn't
+say that the bug is gone. The [fix check](#resolve-fixed-threads) resolves the
+threads whose defect it finds gone.
+
+### Who can answer
+
+People with write access to the repository: GitHub reports their permission as
+`write` or `admin`, which covers the *maintain* role and custom roles built on
+write, however they got it. The association shown next to a comment, such as
+*Member*, isn't enough. Anyone else's reply, and their resolving a thread, is
+ignored, so they can neither pass the check nor undo an answer. Nor does an
+answer count once someone who can't answer has edited it. Two exceptions: GitHub
+lets a pull request's author unresolve its threads, and a thread that was
+resolved without a reply then needs an answer; and a copy of one of the
+reviewer's notes, by anyone, makes the thread need an answer again (above).
+
+Each person's permission is read once per run, and at most 50 people's. Past
+that, a reply or resolve that would answer doesn't count, and the log says why;
+a `reopened` still counts. If the check can't read the permission of someone
+whose reply or resolve it needs, it fails and names them.
+
+A review goes by the same rule when it reads an [issue link](#issue-links), a
+dispute or a resolve on a thread; [comment commands](#comment-commands) go by
+push access instead. If a review can't read someone's permission, it logs that
+and takes the side that keeps the finding in sight: their link or dispute holds
+nothing back, and a bug found again reopens a thread of the reviewer's that
+they resolved.
+
+A bot's reply doesn't count, and neither does its resolving a thread, unless you
+name it in `trusted-bots` (for example
+`trusted-bots: my-app[bot]`; with or without `[bot]`). It is read from
+`--trusted-bots`, the `trusted-bots` input or `ANSWERABLE_TRUSTED_BOTS`, never
+from a settings file. Set it on the review step
+too if the bot links issues or disputes findings. Naming `github-actions`
+trusts every workflow that comments with the repository's own token. The
+reviewer knows itself by its token's account ([Trust and
+markers](#trust-and-markers)), and its own resolving of a thread counts. With
+the repository's own token that is `github-actions[bot]`, which your other
+workflows share, so one of those can clear a finding by resolving its thread. A
+resolve by any other bot, the one that posted the finding included, counts only
+when it is in `trusted-bots`, so run the review and replies jobs under the same
+token. An agent that comments from an ordinary
+user account counts as a person. The quickstart's second workflow doesn't start
+for a bot's reply, so after one, re-run the failed check.
+
+### What is not checked
+
+- A commit named in a reply isn't checked to exist or to fix the bug, and an
+  issue isn't checked to exist. A dispute's reason is [checked by the
+  review](#disputed-threads), not by the reply check.
+- Resolving a thread needs no reason.
+- If a bug is found again on an open thread already answered `fixed`, nothing
+  reopens it. The same goes for an answered thread that someone who can't answer
+  has resolved.
+- A nit or suggestion isn't posted when the
+  [dedupe session](#dedupe-against-existing-feedback) finds that a thread or
+  comment by a person with write access, at its place, already raises it, and the
+  check doesn't ask for an answer on that feedback.
+- Someone with write access can delete the reviewer's comment, and the check then
+  no longer sees that finding. [`tamper-check`](#tampering) reports a deleted
+  inline comment or overflow finding, and an edit.
+- One `of-` handle covers every overflow finding of that severity on that line.
+- Anyone can submit a review that looks like the reviewer's and turn the check
+  red, until someone with write access answers it.
+- On a pull request the workflow file comes from the pull request itself, so
+  someone with write access can change the check.
+
+### Findings without a thread
+
+An *overflow* finding, one under *Additional findings* in the review body, has no
+thread. It counts as answered when a PR comment by someone who
+[can answer](#who-can-answer), and edited by nobody who can't, contains the
+`<!-- answerable:overflow-ack -->` marker and lists the finding's `of-<hash>`
+handle on a line together with a verdict:
+
+- `fixed in <commit>` or `fixed by #<PR>` (or *addressed*, *resolved*). Here a
+  bare `fixed` doesn't count, and the rest of the line is read too, as described
+  below;
+- `disputed: <reason>` or `tracked in #<issue>`, in the forms of the table above,
+  with the reason on the same line;
+- one of the tool phrases above, or `Tracked in #12`, anywhere on the line.
+
+The marker and the line have to be the comment's own: quoted lines, code blocks,
+other HTML comments and unticked checkboxes don't count, and neither does a
+question.
+
+For example:
+
+```markdown
+<!-- answerable:overflow-ack -->
+- of-1a2b3c4d — fixed in abc1234: the cache is cleared on reload
+- of-5e6f7a8b — disputed: the caller already holds the lock
+```
+
+An answer in plain words has to start the line. The line opens with the handle
+(after a list marker or a ticked checkbox, `Re` or `Re:`, and markup), and the
+answer comes right after it, past at most one bracketed aside and one separator (a
+dash, `--`, `:` or `,`), as in `Re of-1a2b3c4d (a.py:3): fixed in abc1234`. An
+aside needs a separator after it: `of-1a2b3c4d (not yet) fixed in abc1234` is
+a sentence, not an answer.
+Markdown is fine: ``fixed in `abc1234` ``, `**Fixed** in abc1234`, a commit or
+PR link. A fix has to name what fixed it, a commit (with at least one digit) or a
+`#` PR, so a bare `fixed` doesn't count.
+
+Prose that only contains the words is not an answer, wherever its punctuation
+falls: `hasn't been fixed in abc1234`, `Pending: fixed by #50 once it merges`
+and `no, fixed in abc1234 did not cover this` don't count. Neither does a
+question (`Was of-1a2b3c4d fixed in abc1234?`), an unticked to-do
+(`- [ ] of-1a2b3c4d — fixed in abc1234`), a quoted line (`> …`), or a finding
+line pasted from the review, even with a fix added to its end. Nor does a fix
+whose own clause, up to the first `:`, `;`, spaced dash or full stop, holds a
+plan or a retraction: a `?`, or *once*, *pending*, *yet*, *later*, *until*,
+*soon*, *eventually*, *TBD*, *WIP*, *will*, *awaiting*, *waiting*, *locally*,
+or a condition on the fix landing (*after*, *when*, *if* or *as soon as*
+followed by *it*, *CI*, *review*, *merge*, *release* and the like). So
+`fixed by #50 once it merges`, `fixed by #50 if CI passes` and `fixed by #50,
+will land with the release` don't count, while `fixed by #42 after the
+refactor` and `fixed in abc1234: the cache is now built once` do. The
+clause after the fix's own, past the first `:`, `;`, spaced dash or full
+stop, is read too: its first words count as the fix's own, past any bracket
+or quote, so `fixed by #50 — once it merges` and `fixed by #50 in the parser
+— will land with the release` don't count. Nor does it count with a `?`,
+*soon*, *eventually*, *awaiting*, *waiting* or a condition on the fix
+landing anywhere in it: `fixed by #50 for X: merging soon`. A commit named
+as the cause rather than the cure doesn't count either: *broke*, *caused*,
+*introduced*, *regressed* in the fix's own clause or at the start of the
+next (`fixed in abc1234 broke this path`), while `fixed in abc1234: a stale
+cache caused this` explains and counts. A fix taken
+back, falling short or not landed anywhere later in the line doesn't count
+either, whatever the punctuation: any negation (*not*, except in *not just* and
+*not only*, a word ending in
+*n't* such as *didn't*, *isn't* or *couldn't*, *never*, *cannot*),
+*revert…*, *undone*, *unmerged*, *unpushed*, *still broken*, *still open*,
+*still failing*, *incomplete*, *partial(ly)*, *pending*, *WIP*, *TBD*, *to
+be merged* (or *landed*, *released*, *reviewed* ...), *needs review* (or
+*testing*, *merging* ...), *next release* (or *week*, *version* ...),
+*tomorrow*, *TODO*, *planned*, *draft*, *untested*, *hopefully*, *maybe*,
+*rolled back*, *rollback*, *backed out*
+(`fixed in abc1234 —
+reverted in 9f8e7d6`, `fixed in abc1234 did not cover this path`, `fixed by
+#50. Pending review`). An explanation that happens to use one of them reads as
+no answer too. That list catches the common forms, not every sentence: a note
+that isn't an answer yet is safest written without the fix words.
+
+It has to be a conversation comment, not a review; the verdict has to be on
+the handle's line; and
+each finding needs a line of its own, since only the first handle on a line
+is counted. An overflow finding has no thread to show such a mistake on, so
+the review body says under its *Additional findings* list that an answer
+has this form, and a failing gate prints the instructions in its log (and
+as an error annotation in GitHub Actions). When an acknowledgement was
+written but not counted, the log also says which finding and why: its author
+can't answer, or someone who can't edited it, its plain fix is followed by a word
+that makes it read as unfinished, it sits only on a line copied from the review,
+its line has no verdict or is in a quote or code block, it follows another handle
+on its line, it was submitted as a review, or
+its comment lacks the marker. A finding whose line is in a review body
+Answerable did not write, or one someone else edited, is listed by the handle
+that answers it, which may not be the one the line shows
+([Gate policy](#gate-policy)); the log then says so.
 
 ## Run record
 
@@ -1892,7 +2135,8 @@ review:
 | `mode` | `review`, `dry-run`, `replies`, `command` or `local` |
 | `outcome` | `passed` (exit 0) or `failed` |
 | `result` | What the run ended as: `passed`, `failed-findings` (blocking findings were posted or reopened, or would be in a dry run), `failed-unanswered` (`replies` mode), `failed-error` (the run failed, or an answer was unusable twice, even when findings were posted too), `failed-incomplete` (`fail-on-incomplete`), `observe-would-fail` (`observe`: it would have failed on findings or an incomplete review), `error-allowed` (`on-error: warn` allowed the error; the review did not run), `withheld` (`replies` mode: another open pull request at the same head commit has blocking unanswered findings, or, for a pull request from a fork, comes from this repository, or, for one from this repository, comes from a fork; `observe` never relaxes the last two), `carried-forward` ([Carrying a verdict forward](#carrying-a-verdict-forward)) or `skipped` ([Skipping a review](#skipping-a-review)). See [Gate policy](#gate-policy) |
-| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both |
+| `failure_reason` | `null`, `findings`, `unanswered_findings`, `withheld`, `incomplete` (with `fail-on-incomplete`, or what `observe` kept from failing), `unusable_answer`, `cap` (the review reached a [session cap](#models-effort-and-caps)), `setup` (model or provider settings, a provider variable, or no Anthropic credential), `credentials_in_checkout`, `context_paths` (a [context directory](#team-instructions-and-context) can't be used), `export_path` (an [export](#exports) path may not be written), `trusted_files` (an instructions or learnings file couldn't be read), `tampered` (`tamper-check` is `fail` and [tampering](#tampering) was found or could not be checked), `timeout` (a [comment command](#comment-commands) waited 40 minutes for the check), or the class name of the error that ended the run, such as `GitHubError`, `HeadMovedError`, `UnsafeOutputError`, `AnswerError`, `DisallowedToolError`, `MergeGroupError` (the [merge queue](#merge-queue) branch names no pull request), `CommandError` (no usable `issue_comment` event) or `LocalError` (the [local diff](#local-review) cannot be read). `findings` wins over `unusable_answer` when both apply; the log shows both, and `unusable_passes` still names the passes |
+| `unusable_passes` | Passes after the review whose answer was [unusable twice](#claude-sessions): any of `verification`, `dedupe` and `fix check`, or empty. `null` in `replies` mode, for a review whose verdict was carried forward, or if the review failed first |
 | `sessions` | Claude sessions started, including retries |
 | `tool_counts` | Tool calls by name, over all sessions, including refused ones |
 | `findings` | Findings left after verification and dedupe, before the [de-duplication rules](#de-duplication-rules); unanswered findings, blocking or not, in `replies` mode; `null` if the run failed first |
@@ -1905,6 +2149,7 @@ review:
 | `omitted_files` | Changed files the review could not read: past `max_files` or the size limits, with no diff from GitHub, or files `--local --uncommitted` left out. `null` if no review ran |
 | `excluded_files` | Changed files the [diff scope](#diff-scope) rules left out; `null` if no review ran |
 | `truncated_files` | Files reviewed in part; `null` if no review ran |
+| `files_left_out`, `files_cut_short` | How many files the [size limits](#files-not-fully-reviewed) kept from being reviewed at all, or in full; `null` in `replies` mode or if the review failed first |
 | `not_reviewed` | Files not reviewed, counted by reason: `lockfile`, `generated`, `minified`, `include-paths`, `exclude-paths`, `gitattributes`, `size`, `max-files`, `no-patch`, `file-name`, `api-limit`, `no-diff` (`--local`: git gave no diff of an untracked entry), `filter` (`--local --uncommitted`: under a filter driver the repository's git configuration sets) |
 | `coverage_complete` | `true` when the review read every file it didn't leave out, in full; `null` if no review ran |
 | `skipped_reason` | Why the review was [skipped](#skipping-a-review): `draft`, `base-branch`, `missing-label`, `label` or `author`; `null` when it wasn't |
@@ -2216,9 +2461,8 @@ Each setting takes its value from the first of these that has one:
 | `observe` | boolean | `false` | `--observe` | `observe` |
 | `on_error` | `fail` or `warn` | `fail` | `--on-error` | `on-error` |
 | `fail_on_incomplete` | boolean | `false` | `--fail-on-incomplete` | `fail-on-incomplete` |
-| `resolvers` | `any` or `has-reply` | `any` | `--resolvers` | `resolvers` |
-| `answer_authors` | `any`, `humans` or `write-access` | `any` | `--answer-authors` | `answer-authors` |
-| `bot_login` | login | empty (none) | `--bot-login` | `bot-login` |
+| `resolvers` | `can-answer` or `has-reply` | `can-answer` | `--resolvers` | `resolvers` |
+| `trusted_bots` | logins, comma-separated | empty (none) | `--trusted-bots` | `trusted-bots` |
 | `allow_credentials_in_checkout` | boolean | `false` | `--allow-credentials-in-checkout` | `allow-credentials-in-checkout` |
 | `allowed_link_domains` | list of hosts | empty (the GitHub host only) | `--allowed-link-domains` | `allowed-link-domains` |
 | `sensitive_paths` | list of globs | empty (the built-in list only) | `--sensitive-paths` | `sensitive-paths` |
@@ -2246,7 +2490,7 @@ Each setting takes its value from the first of these that has one:
 | `sarif_file` | absolute path | empty (none) | `--sarif-file` | `sarif-file` |
 | `debug_transcript_dir` | absolute path | empty (none) | `--debug-transcript-dir` | `debug-transcript-dir` |
 
-`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `bot_login`,
+`config_source`, `config_path`, `provider`, `anthropic_base_url`, `github_host`, `marker_key`, `trusted_bots`,
 `context_paths`, `context_paths_on_forks`, `allow_credentials_in_checkout`, `findings_file`, `sarif_file` and
 `debug_transcript_dir` are read only from flags and the environment, never from a settings file. `path_instructions` is read only from the settings file.
 `marker_key` is a secret: the run removes it from its environment once it has read it, and never logs or records it.
@@ -2288,8 +2532,7 @@ fail_on_new_findings = true       # false = the review passes after posting
 observe = false                   # true = report what would fail, never fail on findings
 on_error = "fail"                 # "warn" = pass when credentials or GitHub fail
 fail_on_incomplete = false        # true = fail a review that did not read everything
-resolvers = "any"                 # "has-reply" = a resolved thread needs a reply
-answer_authors = "any"            # "humans" or "write-access"
+resolvers = "can-answer"          # "has-reply" = a resolved thread also needs an answer
 allowed_link_domains = []         # more hosts links in posted text may point to
 sensitive_paths = []              # globs added to the built-in sensitive paths
 sensitive_paths_policy = "flag"   # "off" = no warning for sensitive files
@@ -2385,8 +2628,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 | `tamper-check` | empty (`warn`) | `fail` fails `mode: replies` when someone else edited Answerable's reviews or comments, or one of its reviews holds fewer inline comments or overflow findings than it was posted with. A deleted reply on a thread is not noticed. See [Tampering](#tampering) |
 | `full-review` | empty (`false`) | `true` always reviews afresh. Otherwise a review can [carry a verdict forward](#carrying-a-verdict-forward) |
 | `review-check-name`, `replies-check-name` | empty (`review`, `replies`) | The checks `/answerable review` and `/answerable recheck` re-run. See [Comment commands](#comment-commands) |
-| `fail-on`, `fail-on-new-findings`, `observe`, `on-error`, `fail-on-incomplete`, `resolvers`, `answer-authors` | empty | What fails the check. See [Gate policy](#gate-policy) |
-| `bot-login` | empty | The one bot, such as `my-app[bot]`, whose replies count under `answer-authors: write-access`. Never read from the settings file. See [Gate policy](#gate-policy) |
+| `fail-on`, `fail-on-new-findings`, `observe`, `on-error`, `fail-on-incomplete`, `resolvers` | empty | What fails the check. See [Gate policy](#gate-policy) |
+| `trusted-bots` | empty (none) | Comma-separated [bots whose answers count](#who-can-answer), such as `my-app[bot]`, in every mode. Never read from the settings file |
 | `allow-credentials-in-checkout` | empty (`false`) | `true` runs even when credentials are readable in the working directory. Unsafe; see [Claude sessions](#claude-sessions) |
 | `allowed-link-domains`, `sensitive-paths`, `sensitive-paths-policy` | empty | See [Output safety](#output-safety) |
 | `include-paths`, `exclude-paths`, `gitattributes-filter` | empty | See [Diff scope](#diff-scope) |
@@ -2403,11 +2646,15 @@ fails the step.
 
 The action sets the [outputs](#action-outputs) listed above and writes a [job summary](#job-summary).
 
-The step's exit status is the CLI's exit code, so the job fails exactly when
-the table under [Exit codes](#exit-codes) says it does. Pull requests from
-forks do not receive repository secrets, so the review step cannot run there;
-with `on-error: warn` it passes there with result `error-allowed` instead of
-failing.
+The step's exit status is the CLI's exit code, so it fails exactly when the
+table under [Exit codes](#exit-codes) says it does. The README's quickstart sets
+`continue-on-error` on the review step and reads the [run record](#run-record)
+instead, so that posted findings are held by the `replies` check alone and an
+answer doesn't need another review. Its `review` check still fails when the
+review, or a pass after it, broke. Pull requests from forks do not receive
+repository secrets, so the review step cannot run there; the quickstart skips
+the review job for them, and with `on-error: warn` the step passes there with
+result `error-allowed` instead of failing.
 
 The action runs `actions/setup-python`, which puts the chosen `python-version`
 on the job's `PATH`, so later steps in the same job use that Python too. Run
@@ -2434,58 +2681,96 @@ to a moving tag cannot run with your secret unreviewed.
 
 Before posting, the reviewer filters findings against the PR's current state:
 
-- findings already tracked by an open GitHub issue that may track them are
-  dropped (see [Trust and markers](#trust-and-markers));
-- findings matching one of the reviewer's own review threads (by title, and
-  within 5 lines of a thread that is not outdated; see
-  [Trust and markers](#trust-and-markers)) are skipped — except a bug-severity finding whose thread was resolved without the
-  reviewer's own *Tracked in #N* reply while the problem is still there (an issue link by a person holds no bug): the reviewer replies on it that the
-  defect persists and unresolves the thread, and so does one of its own
-  resolved threads that the
-  [dedupe session](#dedupe-against-existing-feedback) matches a bug to. A
-  finding matching someone else's thread, open or resolved, is posted, and
-  that thread is never reopened (its author can delete its root, and a
-  finding that lived only as a reply there would go with it). So is a bug
-  the dedupe session matches to someone else's thread, unless the
-  reviewer's own *Tracked in #N* reply links it to an issue, and a nit or
-  suggestion that fails the check, unless an issue link tracks it or the
-  thread's author is a person with push access;
+- a finding is dropped when an open GitHub issue tracks it: the issue has
+  the label `ai-review` and the finding's title (the issue's may start with
+  `AI Review:`), names the finding's file, and was opened by the reviewer or
+  by a person with write access who isn't the pull request's author, with
+  nobody else editing it ([Trust and markers](#trust-and-markers) has the
+  rest). The line isn't compared. On a public repository anyone can open an
+  issue, and an issue template can apply `ai-review` by itself, so who
+  opened the issue decides, not its label. Up to 1,000 such issues are read;
+  if they can't be read, the finding is posted;
+- a finding is skipped when one of the reviewer's own open review threads on
+  the same file has the same title and is at most 20 lines away. For an
+  outdated thread that is measured from the line it was posted on, which may
+  have moved since. If either has no line, the title is enough. Each thread
+  holds back one finding per run, the nearest, and threads that aren't
+  outdated go first: a title reported at two places is two findings. The
+  thread holds the finding back only at its place: at most 5 lines away, or,
+  on an outdated thread or one without a line, by its title. So the
+  [hold audit](#the-hold-audit) posts a finding that fails the check and
+  lies 6 to 20 lines from a thread that isn't outdated. A finding matching
+  someone else's thread, open or resolved, is posted, and that thread is
+  never reopened (its author can delete its root, and a finding that lived
+  only as a reply there would go with it). So is a bug the dedupe session
+  matches to someone else's thread, unless the reviewer's own *Tracked in
+  #N* reply links it to an issue, and a nit or suggestion that fails the
+  check, unless a [`tracked in` reply](#issue-links) holds it or the
+  thread's author is a person with write access;
+- a bug-severity finding whose own thread was resolved while the problem is
+  still there reopens it: the reviewer replies on it that the defect
+  persists and unresolves the thread, or, if it can't be unresolved, posts
+  the bug as a new comment. The same happens to one of its own resolved
+  threads that the [dedupe session](#dedupe-against-existing-feedback)
+  matches a bug to. These keep the thread shut instead:
+  - the reviewer's own *Tracked in #N* reply on it;
+  - a `tracked in #N` reply by someone else who [can answer](#who-can-answer),
+    not the pull request's author, that nobody else edited, posted after the
+    reviewer's latest *defect persists* reply on the thread and not taken
+    back by a later `fixed`, `tracked` or `reopened` from someone who can
+    answer (see [Issue links](#issue-links));
+  - a [dispute the reviewer accepted](#disputed-threads), until someone
+    takes it back;
+  - an answer that still stands on the thread, when someone who can't
+    answer resolved it: that resolve changes nothing, so the thread is
+    judged as the open thread it was.
+
+  A bug found again where someone who can answer resolved the thread after
+  *Dispute not accepted* is escalated to an issue instead (below);
 - a bug matching the reviewer's own open thread that is outdated (the code
   under it changed) gets the same reply, without unresolving anything, unless
-  the reviewer's last reply there already says so, or the thread's last
-  reply disputes the finding (it is escalated instead, below, and gets the
-  reply only when the issue can't be filed). The thread then counts as
-  unanswered until someone replies;
+  the reviewer's last reply there already says so, a link holds it as above,
+  or the thread's last reply disputes the finding (it is escalated instead,
+  below, and gets the reply only when the issue can't be filed). The thread
+  then counts as unanswered until someone replies;
 - a finding that fails the check ([`fail-on`](#gate-policy), `pre-existing`)
   and matches the reviewer's own open thread that is not outdated, but that
   the replies check judges non-blocking (its root recorded a lower severity,
   or pre-existing under `pre-existing: non-blocking`), gets the same reply,
-  unless an issue link that holds the finding tracks the thread (for a bug,
-  only the reviewer's own *Tracked in #N* reply) or the reviewer's last reply
-  there already says the defect persists. A reply by anyone else that starts like
-  that one does not count here. The replies check reads the reviewer's reply
-  as a bug, so the thread blocks and counts as unanswered until someone
-  replies, and the review fails as for a newly posted finding;
+  unless a link that holds the finding tracks the thread or the reviewer's
+  last reply there already says the defect persists. A reply by anyone else
+  that starts like that one does not count here. The replies check reads the
+  reviewer's reply as a bug, so the thread blocks and counts as unanswered
+  until someone replies, and the review fails as for a newly posted finding;
 - a nit or suggestion that fails the check and that the dedupe session
   matches to one of the reviewer's own review bodies is posted, unless the
   *Additional findings* lines of the reviewer's own bodies at its place (on
   its line with its title, else on its line, else in its file with its
   title) all fail the check too (a bug matched to a review body is always
   posted);
-- findings on one of the reviewer's own open threads whose last reply is
-  *"Could not prove this defect"* are escalated to a GitHub issue (labels
-  `ai-review` and the severity) instead of being re-posted, and the thread
-  gets a *Tracked in #N* reply, whether the title matcher or the
-  [dedupe session](#dedupe-against-existing-feedback) ties them to the
-  thread. On an outdated thread that is only a bug,
-  the one finding raised again there; a nit or suggestion found again on an
-  outdated thread is skipped. When the issue can't be filed, the finding is
-  sorted by the rules above as if the thread weren't disputed: on an
-  outdated thread a bug gets the *defect persists* reply. `--dry-run`
-  escalates nothing, and counts such a finding as escalated. A last reply that
-  starts like one of the reviewer's own (*defect persists*, *resolved
-  automatically*, *Tracked in #N*) is never a dispute, whoever wrote it: the
-  first two quote the model's words, which may hold the phrase;
+- a finding is escalated to a GitHub issue (labels `ai-review` and the
+  severity) instead of being re-posted when the newest reply on the
+  reviewer's own open thread by someone who [can answer](#who-can-answer)
+  has a line that starts with *"Could not prove this defect"* (or *"bug"*)
+  and a later review finds it again under the same title, whether the title
+  matcher or the [dedupe session](#dedupe-against-existing-feedback) ties it
+  to the thread. Replies by anyone else, and replies someone who can't
+  answer edited, are skipped, and a note of the reviewer's after the dispute
+  ends the search: a reply that starts like one of the reviewer's notes is
+  never the dispute, whoever wrote it, as the notes quote the model's words.
+  The thread must have no link that holds the finding, and the
+  [fix check](#disputed-threads) must have left the dispute standing this
+  run. On an outdated thread only a bug is escalated; a nit or suggestion
+  found again there is skipped. A bug found again on the reviewer's own
+  resolved thread whose *Dispute not accepted* someone who can answer
+  overruled by resolving it is escalated too. The thread gets a *Tracked in
+  #N* reply. When the issue can't be filed, the finding is sorted by the
+  rules above as if the thread weren't disputed: on an outdated thread a bug
+  gets the *defect persists* reply, and an overruled rejection reopens its
+  thread. `--dry-run` escalates nothing, and counts such a finding as
+  escalated. Other replies don't open an issue. After `disputed: <reason>`
+  the finding is skipped as already commented, and the dispute still
+  answers it unless the fix check rejects it;
 - the dedupe session reopens, or escalates on, only a thread in the
   finding's own file: one it ties to a thread in another file is not
   reopened (the *defect persists* reply names no file) nor escalated there
@@ -2501,3 +2786,157 @@ Before posting, the reviewer filters findings against the PR's current state:
 - the reviewer's open threads that no finding matches, and whose defect the
   [fix check](#resolve-fixed-threads) finds gone from the current code, are
   resolved with a reply.
+
+Two titles are the same when their words, and symbols such as `<`, match in
+order, ignoring case, quotes, sentence punctuation and the words *a*, *an*,
+*the*, *is*, *are*, *was*, *detected*, *found*, *potential* and *possible*. So
+"Unused import" and "Unused import detected" are the same, and "Missing error
+handling in load_config" and "Missing error handling in parse_config" are not. A
+thread's title is the bold text on the first line of its root, where the reviewer
+writes a finding's title: bold text further down is the finding's description,
+which the pull request can steer, so it names no finding. A finding worded any
+other way is left to the [dedupe session](#dedupe-against-existing-feedback), and
+is posted if that isn't sure: a repeated comment costs less than a hidden bug.
+
+### Issue links
+
+A reply on a thread links it to an issue when it has a line that opens with
+`Tracked in #12`. The other forms of a [tracked answer](#what-counts-as-answered)
+work too, such as `Tracked: owner/repo#12`, a URL or `Tracked in PROJ-12`. An
+explanation may follow on the same line. Put the line in a paragraph or list item
+of its own, or after a line that ends a sentence. The root of a thread never
+links it: on the reviewer's threads that is the model's words. Nor does a reply
+that starts like one of the reviewer's notes (*defect persists*, *resolved
+automatically*, *Dispute accepted*, *Dispute not accepted*), whoever wrote it.
+
+A `tracked in` reply by someone who can answer [answers the
+finding](#what-counts-as-answered). What else a link does depends on who wrote
+it:
+
+- **The reviewer's own *Tracked in #N* reply**, posted when it
+  [escalates a finding](#de-duplication-rules), holds that finding back at its
+  place, whatever its severity, and keeps the thread shut. It answers nothing
+  by itself: the dispute before it does.
+- **A reply by someone else who [can answer](#who-can-answer)** (a person with
+  write access or a trusted bot), not the pull request's author, that nobody
+  else edited. On the reviewer's own thread at the finding's place it holds
+  the finding back, whatever its severity, and keeps a resolved thread from
+  being reopened, when it was posted after the reviewer's latest *defect
+  persists* reply on the thread and no later `fixed`, `tracked` or `reopened`
+  from someone who can answer took it back. Otherwise a link by such a
+  person (not a bot) on a thread at the finding's place holds only a nit or
+  suggestion back: the issue it names may be about anything. A run reads the
+  access of at most 20 such people.
+- **The pull request's author's link** holds nothing back.
+- **Anyone's link** keeps the [fix check](#resolve-fixed-threads) from
+  resolving the thread, so a person closes it with the issue. Here a mention
+  counts too: `#12` right after *tracked*, *tracking*, *issue*, *see*, *in*
+  or *fixed by*, or the URL of an issue of this repository on this host. A
+  link posted before the reviewer's latest *defect persists* reply doesn't:
+  the reviewer raised the finding again past it, so it resolves the thread
+  once the defect is gone. The reviewer's own *Tracked in #N* reply counts
+  wherever it is.
+
+Nothing else holds a finding back or answers one: not `fixed by #12`, `see #12`
+or `opened #12`, not the words further on in a line ("the other callers are
+tracked in #12"), not a question, a quote or code, and not an issue named in the
+reviewer's own finding.
+
+## Upgrading
+
+### From 0.3.0: fewer things hold a finding back
+
+The reply check reads answers as 0.3.0 does, and a few things that used to hold
+a finding back, or keep a thread shut, no longer do. Pull requests can turn red
+where 0.3.0 passed them:
+
+- **Copies of the reviewer's notes reset a thread.** A reply by anyone that
+  starts like *defect persists*, *resolved automatically*, *Dispute accepted*
+  or *Dispute not accepted* makes the thread need an answer again; 0.3.0
+  skipped copies by people who can't answer. So does a thread whose root starts
+  like one (its first comment was deleted).
+- **An edit can undo an answer.** An answer, acknowledgement, dispute or link
+  that someone who can't answer edited doesn't count. A `reopened` counts by its
+  author, whoever edited it.
+- **At most 50 people's permissions are read per run.** Past that, a reply or
+  resolve that would answer doesn't count, and the reason says so; a `reopened`
+  still counts.
+- **Threads someone else started hold nothing back.** An open thread by a
+  person with write access, or by a bot, no longer keeps a finding from being
+  posted, and the reviewer no longer reopens a resolved thread someone else
+  started: a bug found again there is posted as a new comment. Threads 0.3.0
+  reopened are still audited, and the fix check can still resolve them. A
+  person's thread or comment that the [dedupe
+  session](#dedupe-against-existing-feedback) matches holds a nit or
+  suggestion only.
+- **A finding is held back only at its place**: the reviewer's own thread at
+  most 5 lines away, or by its title on an outdated thread. Findings pair with
+  the reviewer's threads up to 20 lines away, as in 0.3.0, but one 6 to 20
+  lines from a thread that isn't outdated is posted.
+- **The pull request's author's links hold nothing.** A `tracked in` reply by
+  the pull request's author no longer holds a finding back; one by another
+  person with write access, or a trusted bot, still does, as [Issue
+  links](#issue-links) says.
+- **Tracking issues need who opened them.** An `ai-review` issue with the
+  finding's title counts only when the reviewer, or a person with write access
+  who isn't the pull request's author, opened it and nobody else edited it. An
+  issue the reviewer opened must name the finding's file on its *File* line; a
+  file mentioned elsewhere in it no longer counts.
+- **An overruled rejection is tracked by an issue.** When someone who can
+  answer resolves a thread after *Dispute not accepted*, a later review that
+  finds the bug again files an `ai-review` issue for it and replies *Tracked in
+  #N*, and the thread stays shut, as in 0.3.0. If the issue can't be filed, the
+  thread is reopened.
+- **The reviewer knows itself by its token**, not by the login on a finding.
+  A resolve by the bot that posted a finding counts only when that bot is the
+  token's account or is in `trusted-bots`, so run the review and replies jobs
+  under the same token. If the reviewer can't tell who it is, nothing holds a
+  finding back and its own resolves don't count.
+- **A dispute the reviewer accepts on a thread it didn't start** resolves the
+  thread but holds nothing back.
+
+And some things are new or wider:
+
+- Any link, from anyone, keeps a fixed thread from being resolved
+  automatically: `Tracked in #12`, `See #12`, `fixed by #42`, `issue #42` or an
+  issue URL (0.3.0: only a writer's or trusted bot's `tracked in`).
+- When someone who can answer replies *Could not prove this defect* on the
+  reviewer's own outdated thread, a bug found again there is escalated to an
+  issue.
+- `trusted-bots` can also be set with `ANSWERABLE_TRUSTED_BOTS`. It is still
+  never read from a settings file.
+- Under [`resolvers: has-reply`](#gate-policy) no hint offers to resolve the
+  thread alone. Under the defaults the footer and the hints read as in 0.3.0.
+- The review body names files left out for other reasons than size, such as
+  lockfiles, on a line of its own after the *Not fully reviewed* note.
+- Everything else in this reference that 0.3.0 doesn't describe is new, such
+  as [Diff scope](#diff-scope), [Findings and noise](#findings-and-noise),
+  [Trust and markers](#trust-and-markers), the [Gate policy](#gate-policy)
+  settings, [Comment commands](#comment-commands) and the
+  [Merge queue](#merge-queue).
+
+### From 0.2.x or earlier: replies have to state an answer
+
+The reply check used to count any reply, from anyone. It now counts only
+[stated answers from people with write access](#what-counts-as-answered).
+Workflows that use `@v0` get this when the tag moves, and open pull requests can
+turn red. These no longer count:
+
+- replies such as "ok", "will fix" or a question;
+- replies, and resolved threads, from people without write access;
+- replies from bots, unless named in [`trusted-bots`](#who-can-answer);
+- an unresolved thread that is only outdated;
+- `of-` acknowledgements by people or bots who can't answer, or in a quote or
+  code block.
+
+Reviews change too. Only a reply that says `tracked in #12`, or the like, makes
+an [issue link](#issue-links) that holds a finding back; `see #12`, or an issue
+named in the finding, no longer does (a mention still keeps the fix check from
+resolving the thread). Issue links and "Could not prove this defect" replies
+count only from people and bots who can answer, and an open thread someone else
+started no longer keeps a finding from being posted.
+
+To turn the check green, resolve the thread, or add a reply that starts with
+`fixed in <commit>`, `disputed: <reason>` or `tracked in #<issue>`. The log says
+what each finding needs. If a bot answers findings for you, set `trusted-bots`
+on the review step and the `mode: replies` step first. The workflow's permissions don't change.

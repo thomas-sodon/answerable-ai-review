@@ -6,13 +6,15 @@ import asyncio
 import hashlib
 import logging
 import re
+import secrets
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from answerable import carry
-from answerable.answers import AnswerAuthors, is_tracked_reply
+from answerable.answers import MAX_PERMISSION_LOOKUPS as MAX_ANSWER_LOOKUPS
+from answerable.answers import WRITE_PERMISSIONS, CanAnswer, is_tracked_reply
 from answerable.bodies import (
     MAX_BODY_BYTES,
     FittedReview,
@@ -55,6 +57,9 @@ from answerable.markers import (
     _AUTO_RESOLVED_MARKER,
     _DEFECT_PERSISTS_MARKER,
     _DISAGREEMENT_MARKER,
+    _DISPUTE_ACCEPTED_MARKER,
+    _DISPUTE_REJECTED_MARKER,
+    _REVIEWER_NOTE_MARKERS,
     FINDING_MARKER,
     MAX_REVIEW_MARKER_BYTES,
     REVIEW_MARKER,
@@ -80,6 +85,9 @@ from answerable.pinning import (
     refused_commit,
 )
 from answerable.policy import (
+    _INLINE_ANSWER_HINT as _INLINE_ANSWER_HINT,  # the footer's: how to answer a finding with a thread
+)
+from answerable.policy import (
     DEFAULT_FOOTER,
     GatePolicy,
     gate_severity,
@@ -89,6 +97,7 @@ from answerable.policy import (
 from answerable.prompt import (
     dedupe_prompt,
     fix_check_prompt,
+    fix_check_thread,
     review_prompt,
     verify_prompt,
 )
@@ -106,10 +115,16 @@ from answerable.settings import Settings
 from answerable.shard import (
     _TRUNCATED_MARKER,
     ShardPlan,
+    Truncation,
+    Unreviewed,
+    file_name,
     git_name,
+    is_noise_chunk,
     plan_shards,
     shard_header,
+    split_file_chunks,
     truncate_diff,
+    unreviewed_note,
 )
 from answerable.tracking import MAX_PERMISSION_LOOKUPS, IssueTracker, issue_records, links_issue
 from answerable.trust import (
@@ -126,7 +141,33 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("answerable")
 
-# Words too common to be meaningful for matching findings to issues.
+# Label on every issue the reviewer opens, and the one an issue needs before it
+# can hold a finding back (:meth:`PRReviewer._tracks`).  GitHub lets only
+# people with push access label a new issue.
+_ISSUE_LABEL = "ai-review"
+_ISSUE_TITLE_PREFIX = "AI Review:"
+
+# Most open issues with that label read per run (``MAX_ISSUE_PAGES`` pages of
+# 100 in :meth:`~answerable.github.GitHubClient.list_open_issues`).
+_ISSUE_LIMIT = 1_000
+
+# Repository permissions that let someone answer a finding.  GitHub reports the
+# base role, so "maintain" and custom roles built on write read as "write".
+_WRITE_PERMISSIONS = WRITE_PERMISSIONS
+
+# Ends the reviewer's "Tracked in #12" reply on a thread whose finding it opened
+# an issue for (:meth:`PRReviewer._handle_disagreements`).
+_ESCALATION_NOTE = (
+    "this finding was disputed on the thread and raised again on a later review, "
+    "so it is now tracked as an issue."
+)
+
+# Author of a reply the reviewer has just posted in this run, appended to a
+# thread it read: a nameless bot, so that no list of trusted bots can hold it.
+# It is never used to tell who the reviewer is (that is the TrustContext's).
+_REVIEWER_LOGIN = "[bot]"
+
+# Words too common to tie an issue a person opened to a finding (_issue_matches).
 _STOP_WORDS = frozenset({
     "the", "and", "for", "that", "this", "with", "from",
     "not", "but", "are", "was", "has", "have", "can",
@@ -155,6 +196,13 @@ _THREAD_TITLE_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 # omitted (oldest kept first, matching GitHub's chronological order).
 _DEDUPE_ITEM_CHARS = 2_000
 _DEDUPE_TOTAL_CHARS = 60_000
+
+# What the fix-check session may say of a thread; the last two only of one that
+# someone disputes.
+_FIX_VERDICTS = ("fixed", "present", "unsure", "dispute_right", "dispute_wrong")
+
+# Longest reply whose dispute the fix-check session judges: never a part of one.
+_DISPUTE_CHARS = 6_000
 
 # Most characters of the fix-check session's reason quoted in the reply posted
 # when a thread is resolved automatically.
@@ -197,6 +245,36 @@ def _normalize_title(title: str) -> frozenset[str]:
     )
 
 
+# Words dropped by :func:`_title_key`.  Short on purpose: "missing", "in" and
+# the rest can tell two defects apart.
+_TITLE_FILLER = frozenset({
+    "a", "an", "the", "is", "are", "was",
+    "detected", "found", "potential", "possible",
+})
+
+# A word, a run of symbols that can carry meaning ("<", "<=", "*", "[]"), or a
+# leading minus ("-1", "--force").  Quotes, dashes and sentence punctuation are
+# left out, so "`foo()`" equals "foo" and "Off-by-one" equals "Off by one".
+_TITLE_TOKEN_RE = re.compile(
+    r"\w+|(?<!\w)-(?=\w)|[^\w\s`'\".,:;()\u2018\u2019\u201c\u201d\u2026\u2013\u2014-]+",
+)
+
+# Two findings with one title further apart than this, in lines, are taken for
+# two defects ("Unused import" at lines 10 and 200).
+_SAME_PLACE_LINES = 20
+
+
+def _title_key(title: str) -> tuple[str, ...]:
+    """Return what *title* says, in order, without filler words or punctuation.
+
+    Two titles with the same key name the same finding.  Unlike
+    :func:`_normalize_title`, whose token set feeds
+    :func:`_legacy_overflow_fingerprint` and so can't change, it keeps the
+    words, the symbols and the order that tell two findings apart.
+    """
+    return tuple(t for t in _TITLE_TOKEN_RE.findall(title.lower()) if t not in _TITLE_FILLER)
+
+
 # Stable delimiter pair wrapping the overflow-findings list in the review body.
 # Overflow findings have no inline thread, so downstream consumers (for example
 # a comment-remediation agent) parse the finding lines out of
@@ -226,9 +304,8 @@ _OVERFLOW_ACK_SENTINEL = "<!-- answerable:overflow-ack -->"
 # (:data:`_ANSWER_PREFIX_RE`) and the fix comes right after it, past at most one
 # bracketed aside and one separator (:data:`_ANSWER_START_RE`).  It must name
 # what fixed it, a commit (with at least one digit) or a #PR, so a bare "fixed"
-# is not one.  Only fixes: a decline in plain words ("won't fix", "not a bug")
-# reads too much like the prose around it, so it still takes one of the tool's
-# phrases ("Could not prove this defect", "Declined with ...").
+# is not one.  Only fixes: a dispute or an issue takes the words it takes on a
+# thread (:data:`_DISPUTED_RE`, :data:`_TRACKED_RE`).
 _PLAIN_VERDICT_RE = re.compile(
     # Words may be split by emphasis ("**Fixed** in"), and the reference may be
     # code or a link ("`8c7464d`", "[8c7464d](https://...)", "[#42](...)").
@@ -302,13 +379,14 @@ _PLAN_LATER_RE = re.compile(
 # merged", "fixed by #42 in the next release", "fixed by #42 — needs review",
 # "fixed in 1a2b3c4 (todo: push)".  Any negation counts
 # (*not*, a word ending in *n't*, *never*, *cannot*): listing negated verbs one
-# by one always leaves one out.  (The other plan words above are read in the
+# by one always leaves one out.  Only "not just" and "not only" don't, as they
+# add to the fix.  (The other plan words above are read in the
 # fix's own clause only: an explanation often holds "once" or "later" without
 # putting the fix off.)  An explanation that happens to hold one of these reads
 # as no answer, and the gate's note says which kind of word to change: the safe
 # side for a gate.
 _TAKEN_BACK_RE = re.compile(
-    r"\b\w+n['\u2019]t\b|\b(?:not|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
+    r"\b\w+n['\u2019]t\b|\b(?:not(?!\s+(?:just|only)\b)|never|cannot|revert(?:s|ed|ing)?|undone|unmerged|unpushed"
     r"|(?:did|does|do|is|was|are|were|wo|ca|could|would|should|had|has|have)nt"
     r"|still\s+(?:broken|open|failing|fails)|incomplete|partial(?:ly)?|pending|wip|tbd"
     r"|(?:yet\s+)?to\s+be\s+(?:merged|landed|released|deployed|pushed|reviewed|approved)"
@@ -330,14 +408,19 @@ _REGRESSED_RE = re.compile(
 
 # A plan (or a blame) that starts the clause after the fix's own clause: "fixed
 # by #50 — once it merges", "fixed in 1a2b3c4 - will land with the release",
-# "fixed by #50 — (once it merges)", "fixed in 1a2b3c4 — broke this path".  Only
+# "fixed by #50 — (once it merges)", "fixed in 1a2b3c4 — broke this path",
+# "fixed: not yet", "fixed in 1a2b3c4 - reverted in 9f8e7d6".  Only
 # its first words are read, past markup, brackets and quotes, as an explanation
 # may hold "once" later on.  (A question mark anywhere in it counts too, checked
 # apart: a catch-all branch here would rescan the clause for every character of
 # leading padding it gives back.)
 _PLAN_START_RE = re.compile(
     r"[\s*_`(\[\"'\u201c\u2018]*(?:(?:once|yet|later|until|soon|eventually|will|awaiting|waiting"
-    r"|broke|caused|introduced|regressed)\b"
+    r"|broke|caused|introduced|regressed|not(?!\s+(?:just|only)\b)|reverted|rolled\s+back|backed\s+out"
+    r"|todo|to-do|pending|wip|tbd|tomorrow|untested|unmerged|unpushed|hopefully|maybe|partial(?:ly)?|incomplete"
+    r"|(?:(?:but|and|it|this|that|is|it['\u2019]s)\s+){0,3}still\s+(?:broken|open|failing|fails|failed|happens|happening"
+    r"|reproduces|reproducible|crashes|crashing|there|present|wrong|an?\s+(?:bug|issue|problem))"
+    r"|(?:(?:but|and|it|this|that)\s+){0,2}(?:does(?:n['\u2019]?t|\s+not)|did(?:n['\u2019]?t|\s+not))\s+(?:work|help|fix))\b"
     r"|(?:after|when|if|as\s+soon\s+as)\s+(?:it|this|that|they|the\s+(?:pr|fix|change|branch)|#\d+"
     r"|ci|tests?|reviews?|merg\w*|approv\w*|deploy\w*|releas\w*|land\w*)\b)",
     re.IGNORECASE,
@@ -353,10 +436,9 @@ _CLAUSE_END_RE = re.compile(r"[:;]|\s[\u2014\u2013-]\s|\.(?:\s|$)")
 _REFERENCE_TAIL_RE = re.compile(r"[`*_]*(?:\](?:\([^)\s]*\))?)?[`*_]*")
 
 
-def _plain_fix_after(line: str) -> str | None:
-    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
-    starts the answer to *line*'s first handle, past the fix's reference; None
-    when the line holds no such fix.  Plain words on a quoted line or on a
+def _answer_after_handle(line: str) -> str | None:
+    """The text where the answer to *line*'s first handle starts; None when the
+    line doesn't open with a handle.  Plain words on a quoted line or on a
     pasted finding line are the finding being discussed, not an answer."""
     text = line.strip()
     if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
@@ -366,12 +448,24 @@ def _plain_fix_after(line: str) -> str | None:
         return None
     rest = text[handle.end():]
     start = _ANSWER_START_RE.match(rest)
-    verdict = _PLAIN_VERDICT_RE.match(rest, start.end() if start else 0)
-    if verdict is None:
-        return None
-    after = rest[verdict.end():]
+    return rest[start.end():] if start else rest
+
+
+def _past_reference(after: str) -> str:
+    """Return *after* without the rest of the reference it starts in."""
     tail = _REFERENCE_TAIL_RE.match(after)
     return after[tail.end():] if tail else after
+
+
+def _plain_fix_after(line: str) -> str | None:
+    """The text after a fix in plain words (:data:`_PLAIN_VERDICT_RE`) that
+    starts the answer to *line*'s first handle, past the fix's reference; None
+    when the line holds no such fix."""
+    answer = _answer_after_handle(line)
+    verdict = _PLAIN_VERDICT_RE.match(answer) if answer is not None else None
+    if answer is None or verdict is None:
+        return None
+    return _past_reference(answer[verdict.end():])
 
 
 def _fix_has_landed(after: str) -> bool:
@@ -398,14 +492,389 @@ def _fix_has_landed(after: str) -> bool:
     return True
 
 
+# A remediation tool's phrase (:data:`_ALL_COMMENT_TERMINAL_MARKERS`).  "Tracked
+# in #" needs its number, and "not Tracked in #12" says the opposite.
+_TOOL_PHRASE_RE = re.compile(
+    r"(?<![Nn]ot )(?:"
+    + "|".join(re.escape(m) + (r"\d" if m.endswith("#") else "") for m in _ALL_COMMENT_TERMINAL_MARKERS)
+    + ")",
+)
+
+# An unticked checkbox: a to-do, not an answer.
+_UNTICKED_RE = re.compile(r"\s*(?:[-*+\u2022]|\d+[.)])\s+\[\s?\]")
+
+
+def _asks(text: str) -> bool:
+    """Whether the first sentence of *text* holds a question mark outside code
+    and URLs."""
+    sentence = re.split(r"\.(?:\s|$)", text, maxsplit=1)[0]
+    return "?" in re.sub(r"`[^`]*`|https?://\S*[^\s?]", "", sentence)
+
+
 def _has_verdict(line: str) -> bool:
-    """Whether *line* answers a finding: a remediation tool's verdict phrase, or
-    a fix in plain words that starts the answer to the line's first handle
-    (:func:`_plain_fix_after`) and has landed (:func:`_fix_has_landed`)."""
-    if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
+    """Whether *line* answers a finding: a remediation tool's verdict phrase
+    anywhere on it, or plain words that start the answer to the line's first
+    handle.  Those are a fix (:func:`_plain_fix_after`) that has landed
+    (:func:`_fix_has_landed`), or a dispute or an issue in the same words as on
+    a thread (:func:`_disputes`, :func:`_tracks`)."""
+    phrase = _TOOL_PHRASE_RE.search(line)
+    if phrase is not None and not _UNTICKED_RE.match(line) and not _asks(line[phrase.start():]):
         return True
     after = _plain_fix_after(line)
-    return after is not None and _fix_has_landed(after)
+    if after is not None:
+        return _fix_has_landed(after)
+    answer = _answer_after_handle(line)
+    return answer is not None and (_disputes(answer) or _tracks(answer))
+
+
+# ----------------------------------------------------------------------
+# Answers on a review thread
+# ----------------------------------------------------------------------
+
+# How a reply on a thread states an answer.  A small fixed grammar, listed in
+# docs/REFERENCE.md, not a reading of the prose: an answer starts a line, after
+# an optional heading or list marker, ticked checkbox, check mark and emphasis,
+# so "not fixed", "I'll get this fixed in the next push" and "is this tracked in
+# #12?" hold none.
+# Anyone can post a long reply, so each run of markup is possessive ("*+"): two
+# parts that could share a run would be tried at every split of it.
+_REPLY_START = (
+    r"(?:#{1,6}\s+)?(?:(?:[-*+\u2022]|\d{1,9}[.)])\s+)?(?:\[[xX]\]\s+)?[*_]*+"
+    r"(?:(?:[\u2705\u2714\u2611]\ufe0f?|:(?:white|heavy)_check_mark:)\s*)?[*_]*+"
+)
+_REPLY_START_RE = re.compile(_REPLY_START)
+_LIST_ITEM_RE = re.compile(r"(?:[-*+\u2022]|\d{1,9}[.)])\s")
+
+# "fixed in 1a2b3c4", "Fixed locally in `1a2b3c4`", "Confirmed, and fixed by
+# #42", "fixed in the latest push"; or a *bare* "fixed", by itself or before
+# punctuation.
+# A commit holds at least one digit, so that no English word is one.
+_REPLY_FIXED_RE = re.compile(
+    _REPLY_START
+    + r"(?:(?:confirmed|valid|verified|agreed|right)(?:\s*[,.:;]\s*|\s+)(?:and\s+)?)?"
+    r"(?:(?:fixed|addressed|applied|resolved)(?:\s+(?:automatically|locally))?[*_]*\s+[*_]*(?:in|by|with)\s+"
+    r"(?:(?:(?:commit|pr|pull\s+request)\s+)?[`\[*_]*"
+    r"(?:(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b|#[0-9]+\b|https?://\S*[^\s?])"
+    r"|the\s+latest\s+(?:push|commit)\b)"
+    r"|(?P<bare>fixed)[*_]*(?=\s*(?:[.,:;!\u2014\u2013]|--?\s|$)))",
+    re.IGNORECASE,
+)
+
+# "disputed: the caller holds the lock", "Not a bug - callers pass a list".
+# What follows is the reason.
+_DISPUTED_RE = re.compile(
+    _REPLY_START
+    + r"(?:disputed|not\s+a\s+(?:bug|defect)|false\s+positive)[*_]*\s*(?::|\u2014|\u2013|--?(?=\s))[*_]*\s*",
+    re.IGNORECASE,
+)
+# Where a later sentence of a line starts.  With its capital letter, so that
+# "e.g. fixed in 1a2b3c4" starts none.
+_SENTENCE_START_RE = re.compile(r"[.!]\s+(?=[*_]*[A-Z])")
+
+# A placeholder or HTML tag, such as the help text's "<reason>"; not a link.
+_TAG_RE = re.compile(r"<(?!https?:)[^<>]*>")
+
+# Shortest reason that needs no second word ("intentional"), counted in letters.
+_LONG_REASON = 8
+# Scripts written without spaces between words (Thai, Lao, Burmese, Khmer,
+# Japanese, Chinese), where two letters say about as much as a short word.
+_UNSPACED_RE = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]",
+)
+
+# "tracked in #12", "Tracked: owner/repo#12", "tracked in issue PROJ-12", a URL,
+# "(tracked as [the cache issue](<URL>))".  Only where a line opens: further on, the
+# sentence may be about something else ("the other callers are tracked in #12") or
+# deny it ("not tracked in #12").
+_TRACKED_RE = re.compile(
+    _REPLY_START
+    + r"[*_(]*+tracked[*_]*+(?:\s+(?:in|by|as|at))?[*_]*+(?:\s*:)?[*_]*+\s+(?:(?:github\s+)?issue\s+)?[*_]*+"
+    r"(?:\[(?P<label>(?:[^\[\]]|\[[^\[\]]{0,100}\]){0,300})\]\(<?https?://(?:[^\s>)?]|\?(?=[^\s>)?]))++"
+    r"|[`\[<*_]*+(?:https?://(?:[^\s>)\]`?]|\?(?=[^\s>)\]`?]))++"
+    r"|(?:(?:[\w.-]+/[\w.-]+)?#\d++|(?-i:[A-Z][A-Z0-9]+-\d++))(?![^\W_])))",
+    re.IGNORECASE,
+)
+# What follows makes it a question: "Tracked in #12, right?"; not a new sentence,
+# clause or aside that asks something else ("Tracked in #12 - OK to resolve?").
+_TRACKED_ASKS_RE = re.compile(r"\S{0,200}(?<![.!])(?:\s[^.!?(\u2014\u2013-]{0,200})?\?(?![^\W_])")
+# An issue named in a link's text, next to which a question mark is the writer's
+# ("[#12, right?](<URL>)") and not part of the issue's title.
+_NAMED_ISSUE_RE = re.compile(r"#\d|\b[A-Z][A-Z0-9]+-\d")
+# A heading or a rule: the line below starts a paragraph.
+_BLOCK_LINE_RE = re.compile(r"#{1,6}\s|([-*_])(?:\s*\1){2,}+\s*$")
+
+# Takes an earlier answer back: "Reopened", "Reopened this: still broken",
+# "reopened because ..."; not "Reopened the connection after the timeout".
+_REOPENED_RE = re.compile(
+    _REPLY_START
+    + r"reopened(?:\s+(?:this|it|the\s+(?:thread|finding)))?[*_]*+"
+    r"(?=\s*(?:[.,:;!\u2014\u2013]|--?\s|$)|\s+(?:because|since|as)\b)",
+    re.IGNORECASE,
+)
+
+# A line that starts like an answer without being one, so that the gate can say
+# what is missing.
+_ALMOST_FIXED_RE = re.compile(
+    _REPLY_START
+    + r"(?:(?:confirmed|valid|verified|agreed|right)(?:\s*[,.:;]\s*|\s+)(?:and\s+)?)?"
+    r"(?:fixed|addressed|applied|resolved)\b",
+    re.IGNORECASE,
+)
+_ALMOST_DISPUTED_RE = re.compile(
+    _REPLY_START + r"(?:disputed|not\s+a\s+(?:bug|defect)|false\s+positive)\b", re.IGNORECASE,
+)
+_ALMOST_TRACKED_RE = re.compile(_REPLY_START + r"tracked\b", re.IGNORECASE)
+_ALMOST_ANSWER_RE = re.compile(
+    "|".join(p.pattern for p in (_ALMOST_FIXED_RE, _ALMOST_DISPUTED_RE, _ALMOST_TRACKED_RE)), re.IGNORECASE,
+)
+
+# A line that opens a code fence, at any depth or right after a list marker.
+# Backticks later on the line make it inline code.
+_FENCE_RE = re.compile(r"\s*((?:[-*+]|\d{1,9}[.)])\s+)?(?:(`{3,})[^`]*|(~{3,}).*)$")
+
+# What a reply says, as :func:`_read_reply` returns it.
+REPLY_ANSWERS = "answers"
+REPLY_REOPENS = "reopens"
+REPLY_UNFINISHED = "unfinished"  # a fix that a later word makes read as a plan or a question
+REPLY_NO_COMMIT = "no-commit"  # starts like a fix, but names nothing that fixed it
+REPLY_NO_REASON = "no-reason"  # disputed without a reason, or as a question
+REPLY_NO_ISSUE = "no-issue"  # tracked, but no issue named
+REPLY_NO_ANSWER = "no-answer"
+
+
+def _drop_comments(line: str, inside: bool, closes_later: bool) -> tuple[str, bool]:
+    """Return *line* without its HTML comments, which GitHub doesn't show, and
+    whether one is still open at its end.
+
+    *inside* says that the line starts in one.  A comment that is never closed
+    (*closes_later* is for the lines below) hides the rest of the text if it
+    starts its line, and is plain text otherwise, as GitHub has it.
+    """
+    text = ""
+    while line:
+        if inside:
+            _, close, line = line.partition("-->")
+            inside = not close
+            continue
+        before, start, after = line.partition("<!--")
+        if start and not closes_later and "-->" not in after and (text + before).strip():
+            return text + line, False
+        text += before
+        line = after
+        inside = bool(start)
+    return text, inside
+
+
+def _prose(body: str) -> list[tuple[str, str]]:
+    """Return *body*'s non-blank lines, stripped, without quotes, HTML comments
+    and code blocks, fenced or indented.
+
+    Each comes after the line above it in the same paragraph, or ``""``.
+    """
+    raw = body.splitlines()
+    last_close = max((i for i, line in enumerate(raw) if "-->" in line), default=-1)
+    lines: list[tuple[str, str]] = []
+    previous = fence = ""
+    in_comment = False
+    after_blank = True  # an indented line is code after a blank one, else part of the paragraph
+    in_list = False  # indented text belongs to the item
+    fence_indent = 0  # of a fence right after a list marker: text left of it ends the item
+    for i, line in enumerate(raw):
+        if fence and line.strip() and len(line) - len(line.lstrip()) < fence_indent:
+            fence = ""
+        if not fence:
+            line, in_comment = _drop_comments(line, in_comment, i < last_close)
+        match = _FENCE_RE.match(line)
+        marker = (match.group(2) or match.group(3)) if match else ""
+        text = line.strip()
+        if fence:
+            if text.startswith(fence) and not text.strip(fence[0]):
+                fence = ""
+                after_blank = True
+        elif marker:
+            fence, previous = marker, ""
+            fence_indent = match.start(2 if match.group(2) else 3) if match and match.group(1) else 0
+            in_list = in_list or _LIST_ITEM_RE.match(text) is not None
+            after_blank = False
+        elif not text:
+            previous = ""
+            after_blank = True
+        else:
+            indented = line.expandtabs(4).startswith("    ")
+            if indented and after_blank and not in_list:
+                continue
+            if not indented:
+                in_list = _LIST_ITEM_RE.match(text) is not None or (in_list and not after_blank)
+            after_blank = False
+            if not text.startswith(">"):
+                lines.append((previous, text))
+            previous = "" if _BLOCK_LINE_RE.match(text) else text
+    return lines
+
+
+def _prose_lines(body: str) -> list[str]:
+    """:func:`_prose` without the lines above."""
+    return [line for _, line in _prose(body)]
+
+
+def _tool_phrase(line: str) -> str | None:
+    """The remediation tool's phrase that *line* starts with, other than in a
+    question or, if it says "fixed", when the line takes that back."""
+    start = _REPLY_START_RE.match(line)
+    phrase = _TOOL_PHRASE_RE.match(line, start.end() if start else 0)
+    if phrase is None or _asks(line[phrase.start():]):
+        return None
+    if phrase.group().startswith("Fixed"):
+        fixes = _fixes(line)
+        # A phrase that ends a sentence ends its clause too.
+        end = phrase.end() - phrase.group().endswith(".")
+        if not (_fix_stands(line[end:]) if fixes is None else fixes):
+            return None
+    return phrase.group()
+
+
+def _fix_stands(after: str) -> bool:
+    """Whether what comes *after* a fix neither plans it, asks about it nor takes
+    it back (:func:`_fixes`)."""
+    clause, *others = _CLAUSE_END_RE.split(after, maxsplit=1)
+    return not (
+        _NOT_YET_RE.search(clause) or _REGRESSED_RE.search(clause) or _TAKEN_BACK_RE.search(clause)
+        or _asks(after) or (others and _PLAN_START_RE.match(others[0]))
+    )
+
+
+def _fixes(text: str, pos: int = 0) -> bool | None:
+    """Whether the fix that starts at *pos* in *text* stands: neither planned,
+    asked about nor taken back.  ``None`` if there is none.
+
+    Read for that are the clause that holds the fix, up to its first
+    :data:`_CLAUSE_END_RE`, and the first words after it
+    (:data:`_PLAN_START_RE`).  Unlike :func:`_fix_has_landed`, which reads a
+    roll-up line to its end: on a thread most fixes are followed by an
+    explanation, which often holds a "not" or a "never".
+
+    After the start of a line only a fix that names what fixed it counts.
+    """
+    match = _REPLY_FIXED_RE.match(text, pos)
+    if match is None or (pos and match.group("bare")):
+        return None
+    return _fix_stands(_past_reference(text[match.end():]))
+
+
+def _line_fixes(line: str) -> bool | None:
+    """:func:`_fixes` for *line*, or for a later sentence of it ("Good catch!
+    Fixed in 1a2b3c4.") outside inline code."""
+    stands = _fixes(line)
+    end = ticks = 0
+    for sentence in _SENTENCE_START_RE.finditer(line):
+        if stands is not None:
+            break
+        ticks += line.count("`", end, sentence.end())
+        end = sentence.end()
+        if ticks % 2 == 0:
+            stands = _fixes(line, end)
+    return stands
+
+
+def _disputes(text: str, following: str = "") -> bool:
+    """Whether *text* starts with a dispute and its reason, other than in a
+    question.  A reason is two words or a long one.
+
+    It may stand on the *following* line if *text* ends at the separator, unless
+    that line is an answer itself or the next item of the same list.
+    """
+    match = _DISPUTED_RE.match(text)
+    if match is None:
+        return False
+    reason = text[match.end():]
+    if not reason.strip("*_ ") and not (
+        _ALMOST_ANSWER_RE.match(following)
+        or (_LIST_ITEM_RE.match(text) and _LIST_ITEM_RE.match(following))
+    ):
+        reason = following
+    if _asks(reason):
+        return False
+    words = re.findall(r"\w+", _TAG_RE.sub(" ", reason))
+    letters = "".join(words)
+    return len(words) > 1 or len(letters) + len(_UNSPACED_RE.findall(letters)) >= _LONG_REASON
+
+
+def _tracked(text: str) -> re.Match[str] | None:
+    """Match :data:`_TRACKED_RE`, unless the link it names asks something."""
+    match = _TRACKED_RE.match(text)
+    label = (match["label"] or "") if match else ""
+    return None if "?" in label and _NAMED_ISSUE_RE.search(label) else match
+
+
+def _tracks(text: str) -> bool:
+    """Whether *text* starts by naming the issue that tracks the finding, other
+    than in a question."""
+    match = _tracked(text)
+    return match is not None and not _asks(text[match.end():])
+
+
+def _names_issue(body: str) -> bool:
+    """Whether *body* says that an issue tracks the finding it is about.
+
+    Any other mention of an issue or PR ("Fixed by #42", "the same shape as
+    #12") is only that.  The line (:data:`_TRACKED_RE`) has to start a paragraph
+    or list item or follow a finished one, so that a sentence wrapped before
+    "tracked" isn't cut in two.
+    """
+    return any(
+        (match := _tracked(line)) is not None
+        and not _TRACKED_ASKS_RE.match(line, match.end())
+        and (not previous or previous.endswith((".", "!")) or _LIST_ITEM_RE.match(line) is not None)
+        for previous, line in _prose(body)
+    )
+
+
+def _read_reply(body: str) -> str:
+    """Return what a thread reply says, as one of the ``REPLY_*`` values.
+
+    Any line may hold the answer.  "Reopened" wins over an answer in the same
+    reply, and the first near miss is the one reported.
+    """
+    lines = _prose_lines(body)
+    if any(_REOPENED_RE.match(line) for line in lines):
+        return REPLY_REOPENS
+    near_miss = REPLY_NO_ANSWER
+    for line, following in zip(lines, [*lines[1:], ""], strict=False):
+        fixes = _line_fixes(line)
+        if fixes or _tool_phrase(line) or _disputes(line, following) or _tracks(line):
+            return REPLY_ANSWERS
+        if near_miss == REPLY_NO_ANSWER:
+            if fixes is not None:
+                near_miss = REPLY_UNFINISHED
+            elif _ALMOST_FIXED_RE.match(line):
+                near_miss = REPLY_NO_COMMIT
+            elif _ALMOST_DISPUTED_RE.match(line):
+                near_miss = REPLY_NO_REASON
+            elif _ALMOST_TRACKED_RE.match(line):
+                near_miss = REPLY_NO_ISSUE
+    return near_miss
+
+
+def _states_dispute(body: str) -> bool:
+    """Whether *body*, which holds an answer, only disputes the finding: no line
+    says that it is fixed or tracked too."""
+    lines = _prose_lines(body)
+    disputes = [
+        _disputes(line, following) or (_tool_phrase(line) or "").startswith("Could not prove")
+        for line, following in zip(lines, [*lines[1:], ""], strict=False)
+    ]
+    return any(disputes) and not any(
+        _line_fixes(line) or _tracks(line) or (_tool_phrase(line) and not disputed)
+        for line, disputed in zip(lines, disputes, strict=True)
+    )
+
+
+def _states_change(body: str) -> bool:
+    """Whether a line of *body* says that the finding is fixed or tracked."""
+    return any(
+        _line_fixes(line) or _tracks(line) or (_tool_phrase(line) or "").startswith(("Fixed", "Tracked"))
+        for line in _prose_lines(body)
+    )
 
 
 # Printed under the overflow list.  These findings have no thread to reply on,
@@ -415,10 +884,11 @@ def _has_verdict(line: str) -> bool:
 # then be read as a roll-up, and a quoted finding whose own text holds a verdict
 # phrase ("... says it is Tracked in #12 ...") would count as answered.
 _OVERFLOW_ANSWER_HINT = (
-    "*These findings have no thread to reply on. To answer one, add a PR "
-    "comment that lists its `of-…` handle with a verdict phrase, in the form "
+    "*These findings have no thread to reply on. To answer one, someone with "
+    "write access adds a PR comment that lists its `of-…` handle with `fixed in <commit>`, "
+    "`disputed: <reason>` or `tracked in #<issue>`, in the form "
     "[the reference describes](https://github.com/thomas-sodon/answerable-ai-review"
-    "/blob/main/docs/REFERENCE.md#exit-codes). A failing reply-coverage check "
+    "/blob/main/docs/REFERENCE.md#what-counts-as-answered). A failing reply-coverage check "
     "prints the same instructions.*"
 )
 
@@ -432,7 +902,7 @@ ACK_IN_REVIEW = "in-review"  # written in a review body; only PR comments are re
 ACK_WITHOUT_MARKER = "without-marker"  # a verdict line in a comment with no roll-up marker
 ACK_PASTED_FINDING = "pasted-finding"  # on a line that reads as the finding itself, copied from the review
 ACK_FIX_HELD_BACK = "fix-held-back"  # a plain fix that a later word makes read as unfinished
-ACK_AUTHOR = "author"  # written by someone the answer_authors setting does not count
+ACK_NO_WRITE = "no-write"  # a valid acknowledgement by someone who can't answer, or edited by someone who can't
 ACK_SHOWN_HANDLE = "shown-handle"  # the handle the line shows does not answer it
 
 
@@ -798,6 +1268,22 @@ def _parse_overflow_findings(body: str, *, legacy: bool = True) -> list[Overflow
     return findings
 
 
+def _ack_lines(body: str) -> list[str]:
+    """Return the lines of *body* that may acknowledge a finding, none if it is
+    no roll-up.
+
+    The marker has to stand on a line of the comment's own, and so does an
+    acknowledgement (:func:`_prose_lines`): someone who quotes a roll-up to turn
+    it down doesn't repeat it.
+    """
+    # The marker is an HTML comment itself, so swap it for a character before
+    # those are dropped.  One already in the comment must not pass for it.
+    lines = _prose_lines(body.replace("\0", " ").replace(_OVERFLOW_ACK_SENTINEL, "\0"))
+    if not any("\0" in line for line in lines):
+        return []
+    return [line.replace("\0", " ").strip() for line in lines]
+
+
 def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     """Return the ``of-<hash>`` handles marked terminal on the roll-up comment.
 
@@ -812,9 +1298,7 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     """
     acked: set[str] = set()
     for body in comment_bodies:
-        if _OVERFLOW_ACK_SENTINEL not in body:
-            continue
-        for line in body.splitlines():
+        for line in _ack_lines(body):
             if not _has_verdict(line):
                 continue
             # Collect only the FIRST handle on the line — the one the roll-up keyed
@@ -826,12 +1310,36 @@ def _parse_overflow_ack(comment_bodies: list[str]) -> set[str]:
     return acked
 
 
+def _drop_acked(findings: list[OverflowFinding], acked: set[str]) -> list[OverflowFinding]:
+    """Return the *findings* that no handle in *acked* answers.
+
+    A finding's own site handle always counts.  Its other handles
+    (:func:`_acking_handles`) count only if no other finding has them: anyone
+    can submit a review, so a block could list an open finding under a handle
+    that was acknowledged for something else.  For the same reason what is
+    returned carries the site handle, the one that will count.
+    """
+    owners: dict[str, set[str]] = {}
+    for finding in findings:
+        key = _overflow_merge_key(finding)
+        for handle in (key, finding.fingerprint):
+            owners.setdefault(handle, set()).add(key)
+
+    def is_acked(finding: OverflowFinding) -> bool:
+        key = _overflow_merge_key(finding)
+        return key in acked or any(
+            owners.get(handle, {key}) == {key} for handle in _acking_handles(finding) & acked
+        )
+
+    return [replace(f, fingerprint=_overflow_merge_key(f)) for f in findings if not is_acked(f)]
+
+
 def _parse_overflow_ack_listed(bodies: list[str]) -> set[str]:
     """Return every ``of-<hash>`` handle a roll-up body keys a line to.
 
     The first handle on each line of a body carrying
-    :data:`_OVERFLOW_ACK_SENTINEL`, whether or not the line has a verdict.  Used
-    only to explain a failing reply-coverage gate: a handle listed here that
+    :data:`_OVERFLOW_ACK_SENTINEL`, whether or not the line has a verdict
+    or is quoted or code.  Used only to explain a failing reply-coverage gate: a handle listed here that
     :func:`_parse_overflow_ack` did not collect was acknowledged in a way the
     gate does not count, and the person who wrote it needs to be told why.
     """
@@ -857,9 +1365,7 @@ def _parse_overflow_ack_pasted(comment_bodies: list[str]) -> set[str]:
     pasted: set[str] = set()
     elsewhere: set[str] = set()
     for body in comment_bodies:
-        if _OVERFLOW_ACK_SENTINEL not in body:
-            continue
-        for line in body.splitlines():
+        for line in _ack_lines(body):
             first = _OVERFLOW_ACK_LINE_RE.findall(line)[:1]
             if _OVERFLOW_LINE_RE.match(line.strip()):
                 pasted.update(first)
@@ -880,13 +1386,9 @@ def _parse_overflow_ack_held_back(comment_bodies: list[str]) -> set[str]:
     """
     held_back: set[str] = set()
     for body in comment_bodies:
-        if _OVERFLOW_ACK_SENTINEL not in body:
-            continue
-        for line in body.splitlines():
-            if any(marker in line for marker in _ALL_COMMENT_TERMINAL_MARKERS):
-                continue
+        for line in _ack_lines(body):
             after = _plain_fix_after(line)
-            if after is not None and not _fix_has_landed(after):
+            if after is not None and not _has_verdict(line):
                 held_back.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
     return held_back
 
@@ -902,9 +1404,7 @@ def _parse_overflow_ack_trailing(comment_bodies: list[str]) -> set[str]:
     """
     trailing: set[str] = set()
     for body in comment_bodies:
-        if _OVERFLOW_ACK_SENTINEL not in body:
-            continue
-        for line in body.splitlines():
+        for line in _ack_lines(body):
             if _has_verdict(line):
                 trailing.update(_OVERFLOW_ACK_LINE_RE.findall(line)[1:])
     return trailing
@@ -925,14 +1425,11 @@ def _parse_overflow_ack_unmarked(comment_bodies: list[str]) -> set[str]:
     """
     unmarked: set[str] = set()
     for body in comment_bodies:
-        if _OVERFLOW_ACK_SENTINEL in body:
+        if _ack_lines(body):
             continue
-        for line in body.splitlines():
-            text = line.strip()
-            if text.startswith(">") or _OVERFLOW_LINE_RE.match(text):
-                continue
-            if _has_verdict(text):
-                unmarked.update(_OVERFLOW_ACK_LINE_RE.findall(text)[:1])
+        for line in _prose_lines(body):
+            if not _OVERFLOW_LINE_RE.match(line) and _has_verdict(line):
+                unmarked.update(_OVERFLOW_ACK_LINE_RE.findall(line)[:1])
     return unmarked
 
 
@@ -1051,8 +1548,14 @@ _ESCALATION_FILE_RE = re.compile(r"^- \*\*File:\*\* (.*?)[ \t\r]*$", re.MULTILIN
 _POSTED_MARKERS = (_OVERFLOW_SENTINEL_OPEN, _OVERFLOW_SENTINEL_CLOSE)
 # Checkouts the fix check may judge threads against ("unchecked": none given).
 _FIX_CHECK_CHECKOUTS = frozenset({"head", "merge", "unchecked"})
-# The reviewer's own replies that reopen a finding rather than answer it.
+# The reviewer's own replies that reopen a finding rather than answer it.  Its
+# dispute notes are not among them: the fix check and the gate facts read this
+# pair as they always have.
 _REVIEWER_REPLY_MARKERS = (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)
+# Notes after which a finding thread needs an answer again, whoever posted them:
+# every note of the reviewer's (0.3.0's ``_REVIEWER_NOTE_MARKERS``).  A copy
+# by someone else resets the thread too, so pasting one never answers it.
+_COPY_RESET_MARKERS = _REVIEWER_NOTE_MARKERS
 # Most other open pull requests at one head commit the replies check reads.
 MAX_SAME_HEAD_PRS = 10
 # The footer under the default settings; :meth:`GatePolicy.footer` builds each run's.
@@ -1166,6 +1669,32 @@ def _capped_note(capped: int, limit: int) -> str:
         f"\n\n**Not posted:** {what}, past the limit of {limit} new findings per review "
         "(max-findings). Bugs are always posted; the lowest severities were left out."
     )
+
+
+# The reasons 0.3.0's note on files not fully reviewed covers (unreviewed_note).
+_SIZE_REASONS = frozenset({"size", "max-files"})
+
+
+def _unreviewed_body_note(coverage: object, unreviewed: object) -> str:
+    """The review body's notes on the files not fully reviewed, or ``""``.
+
+    0.3.0's note (:func:`~answerable.shard.unreviewed_note`) names the files
+    *unreviewed* holds, those the size limits left out or cut short; the
+    "Not reviewed" note (:func:`_coverage_note`) then names only the files
+    *coverage* left out for another reason (an exclusion, no patch, the
+    API's limit).  Without the first, the second names everything.
+    """
+    note = unreviewed_note(unreviewed) if isinstance(unreviewed, Unreviewed) else ""
+    if not note:
+        return _coverage_note(coverage)
+    rest = ""
+    if isinstance(coverage, Coverage):
+        rest = _coverage_note(replace(
+            coverage,
+            omitted=[(path, why) for path, why in coverage.omitted if why not in _SIZE_REASONS],
+            truncated=[],
+        ))
+    return "\n\n" + note + rest
 
 
 def _placed_inline(finding: ReviewFinding, valid_lines: Mapping[str, set[int]]) -> bool:
@@ -1372,14 +1901,17 @@ class PersistingFinding:
 
 @dataclass
 class FixedThread:
-    """An open review thread the fix-check session found fixed in current code.
+    """An open review thread the fix-check session settled against current code.
 
-    Not resolved yet: :meth:`PRReviewer.post_review` re-checks it against the
-    threads as they are at posting time, resolves it, and replies why.
+    Its defect is fixed or, with *disputed*, the answer disputing it is right.
+    In :attr:`ReviewResult.rejected` that answer is wrong instead.  Nothing is
+    posted yet: :meth:`PRReviewer.post_review` re-checks it against the threads
+    as they are at posting time, resolves it unless rejected, and replies why.
     """
 
     thread: ReviewThread
     reason: str
+    disputed: bool = False
 
 
 @dataclass
@@ -1402,14 +1934,17 @@ class ReviewResult:
     ``disputed_matches`` holds findings it matched to one of the reviewer's
     own open finding threads whose last reply disputes the finding
     (:meth:`PRReviewer._escalates`), which posting escalates to an issue;
-    ``fixed`` holds open threads the fix-check session found fixed, which
-    posting resolves; ``unusable`` names the passes after the review whose
-    answer was unusable twice, which fail the run once the findings are posted;
-    ``incomplete`` names the passes after the review that stopped at a session
-    cap (:mod:`answerable.caps`), whose findings or threads were kept as they
-    were.  ``suppressed`` holds the verified findings the noise settings keep
-    from being posted (:class:`~answerable.noise.NoisePolicy`); they still keep
-    the threads they match open.
+    ``fixed`` holds open threads the fix-check session found fixed or
+    rightly disputed, which posting resolves; ``rejected`` those whose
+    dispute the code contradicts, which posting replies on; ``unusable``
+    names the passes after the review whose answer was unusable twice,
+    which fail the run once the findings are posted; ``incomplete`` names
+    the passes after the review that stopped at a session cap
+    (:mod:`answerable.caps`), whose findings or threads were kept as they
+    were; ``unreviewed`` names the files the size limits left out or cut
+    short.  ``suppressed`` holds the verified findings the noise settings
+    keep from being posted (:class:`~answerable.noise.NoisePolicy`); they
+    still keep the threads they match open.
     """
 
     findings: list[ReviewFinding] = field(default_factory=list)
@@ -1425,8 +1960,12 @@ class ReviewResult:
     reposted: list[DuplicateFinding] = field(default_factory=list)
     disputed_matches: list[DuplicateFinding] = field(default_factory=list)
     fixed: list[FixedThread] = field(default_factory=list)
+    rejected: list[FixedThread] = field(default_factory=list)
     unusable: list[str] = field(default_factory=list)
     incomplete: list[str] = field(default_factory=list)
+    # The files the size limits left out or cut short, by name, in diff order
+    # (:meth:`PRReviewer._fit_diff`; noise not named).
+    unreviewed: Unreviewed = field(default_factory=Unreviewed)
     # The head commit the diff was read at (None: the host could not say).
     head_sha: str | None = None
     # What the working directory held (:func:`answerable.pinning.checkout_state`),
@@ -1470,15 +2009,15 @@ class ReviewThread:
     comment_id: int      # REST numeric ID for in_reply_to
     path: str            # File path
     body: str            # Root comment body text
-    all_bodies: str      # Concatenated text of all comments in the thread
     reply_bodies: list[str] = field(default_factory=list)  # Individual reply bodies (excludes root)
+    reply_authors: list[str] = field(default_factory=list)  # Login per reply; a bot's ends in "[bot]", "" if unknown
     is_resolved: bool = False
     is_outdated: bool = False  # True when the commented code has changed
     line: int | None = None  # Root comment's line (current, else original)
     author: str = ""         # Root comment author's login ("" when unknown)
     root_by: Authorship = UNKNOWN_AUTHORSHIP
     reply_by: list[Authorship] = field(default_factory=list)
-    resolved_by: str = ""    # Login that resolved it ("" when open or unknown)
+    resolved_by: str = ""    # Login of whoever resolved it; a bot's ends in "[bot]" ("" when open or unknown)
     resolver: Actor | None = None  # Who resolved it, when GitHub said and it can be told
     reply_at: list[str] = field(default_factory=list)
 
@@ -1487,6 +2026,23 @@ class ReviewThread:
         if 0 <= index < len(self.reply_by) and index < len(self.reply_bodies or []):
             return self.reply_by[index]
         return UNKNOWN_AUTHORSHIP
+
+    def reply_login(self, index: int) -> str:
+        """The login of whoever wrote ``reply_bodies[index]`` (``reply_authors``,
+        else :meth:`reply_authorship`); ``""`` when unknown."""
+        if 0 <= index < len(self.reply_authors) and index < len(self.reply_bodies or []):
+            login = self.reply_authors[index]
+            if isinstance(login, str) and login:
+                return login
+        author = self.reply_authorship(index).author
+        return author.login if author is not None else ""
+
+    def root_login(self) -> str:
+        """The login of whoever wrote the root comment (``author``, else ``root_by``)."""
+        if isinstance(self.author, str) and self.author:
+            return self.author
+        author = self.root_by.author if isinstance(self.root_by, Authorship) else None
+        return author.login if author is not None else ""
 
     def reply_time(self, index: int) -> str:
         """When ``reply_bodies[index]`` was written; ``""`` when not recorded."""
@@ -1502,14 +2058,55 @@ class ReviewThread:
             for i, body in enumerate(self.reply_bodies or [])
         ]
 
-    def add_reply(self, body: str, by: Authorship = UNKNOWN_AUTHORSHIP) -> None:
-        """Record a reply posted on the thread during this run."""
-        self.reply_by = [self.reply_authorship(i) for i in range(len(self.reply_bodies))]
-        self.reply_at = [self.reply_time(i) for i in range(len(self.reply_bodies))]
+    def reply_logins(self) -> list[tuple[str, str]]:
+        """Each reply body with the login of whoever wrote it (:meth:`reply_login`), oldest first."""
+        return [
+            (body if isinstance(body, str) else "", self.reply_login(i))
+            for i, body in enumerate(self.reply_bodies or [])
+        ]
+
+    def add_reply(self, body: str, by: Authorship = UNKNOWN_AUTHORSHIP, login: str | None = None) -> None:
+        """Record a reply posted on the thread during this run.
+
+        *login* is what ``reply_authors`` records for it; by default the
+        login of *by*'s author, or :data:`_REVIEWER_LOGIN` when that is
+        unknown (the reviewer's own reply, whose login it may not know).
+        """
+        count = len(self.reply_bodies)
+        self.reply_by = [self.reply_authorship(i) for i in range(count)]
+        self.reply_at = [self.reply_time(i) for i in range(count)]
+        self.reply_authors = [self.reply_login(i) for i in range(count)]
+        if login is None:
+            author = by.author if isinstance(by, Authorship) else None
+            login = author.login if author is not None else _REVIEWER_LOGIN
         self.reply_bodies.append(body)
         self.reply_by.append(by)
         self.reply_at.append("")
-        self.all_bodies = f"{self.all_bodies}\n{body}" if self.all_bodies else body
+        self.reply_authors.append(login)
+
+
+def _replies_with_logins(thread: ReviewThread) -> list[tuple[str, Authorship, str]]:
+    """Each reply on *thread* as ``(body, by, login)``, oldest first
+    (:meth:`ReviewThread.replies`, :meth:`ReviewThread.reply_logins`)."""
+    return [
+        (body, by, login)
+        for (body, by), (_, login) in zip(thread.replies(), thread.reply_logins(), strict=True)
+    ]
+
+
+def _is_bot_item(by: Authorship, login: str) -> bool:
+    """Whether a bot wrote an item written *by*, under *login*: GitHub types its
+    author as one, or the login ends in ``[bot]``."""
+    return (by.author is not None and by.author.is_bot) or login.endswith("[bot]")
+
+
+def _budget_reason(login: str) -> str:
+    """What the replies check says when *login*'s permission was not read
+    because the run had read as many as it reads."""
+    return (
+        f"@{login}'s permission was not read: Answerable reads at most "
+        f"{MAX_ANSWER_LOOKUPS} people's permissions per run."
+    )
 
 
 @dataclass
@@ -1521,7 +2118,8 @@ class PostReviewResult:
     filtered: list[ReviewFinding]   # Findings skipped (tracked by issues)
     skipped: list[ReviewFinding]    # Findings skipped (existing unresolved threads)
     disputed: list[ReviewFinding] = field(default_factory=list)  # Findings escalated to issues after a disputing reply
-    resolved: list[ReviewThread] = field(default_factory=list)  # Fixed threads resolved with a reply
+    resolved: list[ReviewThread] = field(default_factory=list)  # Fixed or rightly disputed threads resolved with a reply
+    rejected: list[ReviewThread] = field(default_factory=list)  # Threads whose dispute got a reply contradicting it
     unresolvable: list[ReviewThread] = field(default_factory=list)  # Fixed threads GitHub refused to resolve
     capped: list[ReviewFinding] = field(default_factory=list)  # New findings left out past max_findings
     # Findings a step held back that the hold audit posted (PRReviewer._audit_holds);
@@ -1531,16 +2129,18 @@ class PostReviewResult:
 
 @dataclass
 class UnrepliedComments:
-    """The reviewer's own findings still lacking a reply.
+    """The reviewer's own findings still lacking an answer.
 
     Produced by :meth:`PRReviewer.find_unreplied_comments`.  ``inline`` holds
     unanswered AI review threads (:meth:`PRReviewer._thread_unanswered`) that
-    block; ``overflow`` holds blocking overflow findings whose ``of-<hash>``
-    fingerprint is absent from the acknowledgement roll-up.  Both lists empty
-    means every blocking finding has been answered.  ``overflow_notes`` explains,
-    for the overflow findings someone did try to acknowledge, why the attempt
-    did not count, and for a line whose shown handle does not answer it, that
-    it does not; it never changes which findings are reported.
+    block, and ``inline_notes`` says why, by thread ID
+    (:meth:`PRReviewer._unanswered_reason`); ``overflow`` holds blocking
+    overflow findings whose ``of-<hash>`` fingerprint is absent from the
+    acknowledgement roll-up.  Both lists empty means every blocking finding
+    has been answered.  ``overflow_notes`` explains, for the overflow
+    findings someone did try to acknowledge, why the attempt did not count,
+    and for a line whose shown handle does not answer it, that it does not;
+    it never changes which findings are reported.
     """
 
     inline: list[ReviewThread] = field(default_factory=list)
@@ -1550,6 +2150,9 @@ class UnrepliedComments:
     # not counted, or that the handle its line shows does not answer it (one
     # of the ``ACK_*`` reasons).  Absent otherwise.
     overflow_notes: dict[str, str] = field(default_factory=dict)
+    # Why each thread in ``inline`` (and ``non_blocking_inline``) is
+    # unanswered, by thread ID (:meth:`PRReviewer._unanswered_reason`).
+    inline_notes: dict[str, str] = field(default_factory=dict)
     # What someone else did to the reviewer's own reviews and comments
     # (:func:`answerable.trust.find_tampering`); ``None`` when it could not
     # be checked (the reviewer's identity is unknown).
@@ -1654,6 +2257,22 @@ def _pr_numbers(value: object) -> list[int]:
     return value
 
 
+def _author_login(author: Any) -> str:
+    """Return the login of a GraphQL *author*, or ``""`` for a deleted account.
+
+    A bot's gets the ``[bot]`` suffix that GraphQL leaves out, since a person
+    may have the same login without it.  Only for messages and the login
+    lists 0.3.0's code reads; who someone is, is told by
+    :func:`~answerable.identity.authorship_of`.
+    """
+    if not isinstance(author, dict):
+        return ""
+    login = str(author.get("login") or "")
+    if login and author.get("__typename") == "Bot" and not login.endswith("[bot]"):
+        login += "[bot]"
+    return login
+
+
 def _safe_int(value: object, default: int = 0) -> int:
     """Convert *value* to ``int``, returning *default* on failure."""
     try:
@@ -1692,6 +2311,7 @@ class PRReviewer:
         gitattributes: GitAttributes | None = None,
         context: ReviewContext | None = None,
         transcripts: TranscriptLog | None = None,
+        trusted_bots: str | None = None,
     ) -> None:
         """Set up a reviewer for *github_repo*.
 
@@ -1717,6 +2337,7 @@ class PRReviewer:
                 ("verify_findings", verify_findings),
                 ("dedupe_findings", dedupe_findings),
                 ("resolve_fixed_threads", resolve_fixed),
+                ("trusted_bots", trusted_bots),
             ) if value is not None
         }
         base = settings if settings is not None else Settings()
@@ -1738,6 +2359,12 @@ class PRReviewer:
             github_repo, timeout=self.settings.get_int("gh_timeout"),
             host=self.settings.get_str("github_host") or None,
         )
+        # Who can answer a finding (answerable.answers): one permission
+        # lookup per login a run, shared by every check that asks.
+        self._answerers = CanAnswer(
+            lambda login: self._host.get_permission(login),
+            trusted_bots=self.settings.get_str("trusted_bots"),
+        )
         self._checkout = checkout
         self.gitattributes = gitattributes
         self.scope = DiffScope.from_settings(self.settings, gitattributes)
@@ -1754,10 +2381,15 @@ class PRReviewer:
         # One nonce for every prompt of the run (rule S4).
         self.fence = Fence()
         self._trust: dict[int, TrustContext] = {}
-        self._authors: AnswerAuthors | None = None
-        # Push access of the people whose replies name an issue, or whose
-        # feedback a blocking finding repeats (_person_with_push), read at
-        # most MAX_PERMISSION_LOOKUPS times a run.
+        # The reviewer alone, for callers that name no pull request (_ctx_or_any).
+        self._viewer_ctx: TrustContext | None = None
+        # The threads whose dispute this run's fix check judged: their
+        # dispute is settled, so it escalates nothing (_escalates).
+        self._judged_threads: frozenset[str] = frozenset()
+        # Whether the people whose replies name an issue, or whose feedback a
+        # blocking finding repeats, can answer (_person_with_push): asked
+        # about at most MAX_PERMISSION_LOOKUPS (20) people a run, through
+        # the shared CanAnswer cache.
         self._push_people: dict[str, bool] = {}
         self._said_push_cap = False
         # The issue this run found tracking a finding, or filed for it, by
@@ -1963,17 +2595,64 @@ class PRReviewer:
         return _same_title(finding.title, _ESCALATION_TITLE_RE.sub("", issue.title))
 
     @staticmethod
+    def _issue_names(finding: ReviewFinding, issue: object) -> bool:
+        """Whether *issue* carries :data:`_ISSUE_LABEL` (in any case), has
+        *finding*'s title (:func:`_title_key`, less the "AI Review:" that
+        :meth:`_create_issue_for_disputed_finding` adds) and names its file
+        (0.3.0's matcher), in its text or on the File line the reviewer
+        writes.  Matching only: who may have opened the issue is
+        :class:`~answerable.tracking.IssueTracker`'s question.
+        """
+        file_lower = finding.file.lower()
+        key = _title_key(finding.title)
+        if not file_lower or not key:
+            return False
+        title: object
+        body: object
+        if isinstance(issue, IssueRecord):
+            raw_labels: object = issue.labels
+            title, body = issue.title, issue.body
+        elif isinstance(issue, dict):
+            raw_labels = issue.get("labels")
+            title, body = issue.get("title"), issue.get("body")
+        else:
+            return False
+        labels = {
+            str(label.get("name") if isinstance(label, dict) else label).lower()
+            for label in (raw_labels if isinstance(raw_labels, (list, tuple)) else ())
+        }
+        title = (title if isinstance(title, str) else "").strip()
+        body = body if isinstance(body, str) else ""
+        own_title = title
+        if title.lower().startswith(_ISSUE_TITLE_PREFIX.lower()):
+            own_title = title[len(_ISSUE_TITLE_PREFIX):]
+        # "a.py" must not match "data.py", "my-a.py", "a.pylib" or "a.py.bak".
+        names_file = re.compile(
+            r"(?<![a-z0-9_/\\.-])" + re.escape(file_lower) + r"(?![a-z0-9_/\\-]|\.[a-z0-9])",
+        )
+        if _ISSUE_LABEL not in labels or _title_key(own_title) != key:
+            return False
+        if names_file.search(f"{title} {body}".lower()) is not None:
+            return True
+        # The File line the reviewer writes (_create_issue_for_disputed_finding)
+        # shows the path through code_span, which defuses a "<!--" in it.
+        file_line = _ESCALATION_FILE_RE.search(body)
+        return file_line is not None and file_line.group(1) in (code_span(finding.file), f"`{finding.file}`")
+
+    @staticmethod
     def _find_matching_issue(
         finding: ReviewFinding,
         issues: list[Any],
     ) -> Any | None:
-        """Return the first open issue whose text matches *finding*, or ``None``.
+        """Return the first open issue that names *finding*
+        (:meth:`_issue_names`), or ``None``.
 
         Matching only: whether the issue may track a finding at all is
-        :class:`~answerable.tracking.IssueTracker`'s question.
+        :class:`~answerable.tracking.IssueTracker`'s question, and holding
+        a finding goes through :meth:`_tracking_issue`.
         """
         for issue in issues or []:
-            if PRReviewer._issue_matches(finding, issue):
+            if PRReviewer._issue_names(finding, issue):
                 return issue
         return None
 
@@ -1986,9 +2665,11 @@ class PRReviewer:
         return PRReviewer._find_matching_issue(finding, issues) is not None
 
     def _has_push(self, login: str) -> bool:
-        """Whether *login* has push access; ``False`` when that cannot be read."""
+        """Whether *login* can answer (:class:`~answerable.answers.CanAnswer`):
+        write or admin access.  ``False`` when that cannot be read, so their
+        issues do not count as tracking findings."""
         try:
-            return self._host.get_push_permission(login) is True
+            return self._answerers(login, strict=False)
         except Exception:
             logger.warning(
                 "Could not read an issue author's access to the repository; their "
@@ -2008,7 +2689,7 @@ class PRReviewer:
         if ctx.reviewer is None or ctx.pr_author is None:
             return None
         try:
-            issues = issue_records(self._host.list_open_issues())
+            issues = issue_records(self._host.list_open_issues(labels=(_ISSUE_LABEL,)))
         except Exception:
             logger.warning(
                 "Could not read the open issues; no finding counts as tracked",
@@ -2020,18 +2701,28 @@ class PRReviewer:
     def _tracking_issue(
         self, finding: ReviewFinding, tracker: IssueTracker | None,
     ) -> IssueRecord | None:
-        """The open issue that tracks *finding*, or ``None``.
-
-        An issue the reviewer opened, an escalation, tracks only the finding
-        it was filed for (:meth:`_escalation_matches`); one a person opened is
-        matched by keywords (:meth:`_issue_matches`).
-        """
+        """The open issue that tracks *finding* (:meth:`_tracks`), or ``None``."""
         if tracker is None:
             return None
-        return tracker.find(lambda issue: (
-            self._escalation_matches(finding, issue) if tracker.opened_by_reviewer(issue)
-            else self._issue_matches(finding, issue)
-        ))
+        return tracker.find(lambda issue: self._tracks(finding, issue, tracker))
+
+    def _tracks(self, finding: ReviewFinding, issue: IssueRecord, tracker: IssueTracker) -> bool:
+        """``tracks(issue, finding)``: whether *issue* may hold *finding* back,
+        and be reused when escalating it, as far as its text goes.
+
+        It carries the label and the finding's title and names its file
+        (:meth:`_issue_names`, 0.3.0's matcher).  Then an issue the reviewer
+        opened, an escalation, tracks only the finding it was filed for
+        (:meth:`_escalation_matches`), and one a person opened has to name
+        the file and two keywords of the title (:meth:`_issue_matches`).
+        Who opened and edited it is *tracker*'s check
+        (:meth:`~answerable.tracking.IssueTracker.may_track`).
+        """
+        if not self._issue_names(finding, issue):
+            return False
+        if tracker.opened_by_reviewer(issue):
+            return self._escalation_matches(finding, issue)
+        return self._issue_matches(finding, issue)
 
     def _filter_tracked_findings(
         self,
@@ -2042,8 +2733,9 @@ class PRReviewer:
 
         Applies to every severity — once a finding has an `ai-review` issue
         the comment-remediation workflow stops needing the inline reminder.
-        Only issues :class:`~answerable.tracking.IssueTracker` accepts count;
-        without *pr_number* none do.
+        Only issues :class:`~answerable.tracking.IssueTracker` accepts count
+        (:meth:`_tracks`); without *pr_number* none do.  Fails open: if the
+        issues can't be read, every finding is kept.
         """
         if not findings:
             return findings
@@ -2087,29 +2779,29 @@ class PRReviewer:
             if not comments:
                 continue
             root = comments[0]
-            all_bodies = "\n".join(c.get("body") or "" for c in comments)
             reply_bodies = [c.get("body") or "" for c in comments[1:]]
+            reply_authors = [_author_login(c.get("author")) for c in comments[1:]]
             raw_line = root.get("line")
             if raw_line is None:
                 raw_line = root.get("originalLine")
-            author = root.get("author")
             resolved_by = node.get("resolvedBy")
             threads.append(ReviewThread(
                 thread_id=node.get("id", ""),
                 comment_id=_safe_int(root.get("databaseId")),
                 path=root.get("path") or "",
                 body=root.get("body") or "",
-                all_bodies=all_bodies,
                 reply_bodies=reply_bodies,
+                reply_authors=reply_authors,
                 is_resolved=bool(node.get("isResolved", False)),
                 is_outdated=bool(node.get("isOutdated", False)),
                 line=_safe_int(raw_line) if raw_line is not None else None,
-                author=str(author.get("login") or "") if isinstance(author, dict) else "",
+                # Logins as 0.3.0's code and messages read them (a bot's ends
+                # in "[bot]"); who someone is, is told by the Authorship and
+                # Actor fields.
+                author=_author_login(root.get("author")),
+                resolved_by=_author_login(resolved_by),
                 root_by=authorship_of(root),
                 reply_by=[authorship_of(c) for c in comments[1:]],
-                resolved_by=(
-                    str(resolved_by.get("login") or "") if isinstance(resolved_by, dict) else ""
-                ),
                 resolver=user_actor_of(resolved_by),
                 reply_at=[
                     c["createdAt"] if isinstance(c.get("createdAt"), str) else ""
@@ -2125,7 +2817,12 @@ class PRReviewer:
         *,
         guard: bool = True,
     ) -> ReviewThread | None:
-        """Return the thread that matches *finding*, or ``None``.
+        """Return the thread that matches *finding* by title, or ``None``.
+
+        Only where a loose match is the strict side: keeping a thread from
+        being resolved (*guard* off).  Which thread a finding is paired with
+        is :meth:`_match_findings_to_threads`'s question, and whether a
+        thread is at its place, :meth:`_at_place`'s.
 
         Two passes per same-path thread:
 
@@ -2145,8 +2842,7 @@ class PRReviewer:
         same finding.  An outdated thread's line no longer says where its
         code is, so it is not compared.
 
-        With *guard* off (only to keep threads from being resolved, which
-        is the strict side) the first pass finds ``**title**`` anywhere in
+        With *guard* off the first pass finds ``**title**`` anywhere in
         the root, the second has no size limit, and lines are not compared.
         """
         title_lower = finding.title.lower()
@@ -2192,6 +2888,110 @@ class PRReviewer:
             return True
         return abs(line - finding.line) <= _THREAD_LINE_WINDOW
 
+    @staticmethod
+    def _has_title_of(thread: ReviewThread, title: str) -> bool:
+        """Return ``True`` if *thread* carries *title*, filler words aside.
+
+        Either ``**title**`` appears on its root comment's first line, where
+        the reviewer writes a finding's title, or that comment's first bold
+        block has the same :func:`_title_key`.  Bold text further down is
+        the model's description, which the pull request can steer, so it
+        names no finding.
+        """
+        if not title:
+            return False
+        body = thread.body or ""
+        head = body.lstrip().split("\n", 1)[0]
+        if f"**{title.lower()}**" in head.lower():
+            return True
+        key = _title_key(title)
+        return bool(key) and key == _title_key(_extract_thread_title(body) or "")
+
+    @classmethod
+    def _match_rank(
+        cls, finding: ReviewFinding, thread: ReviewThread,
+    ) -> tuple[bool, float, bool] | None:
+        """Rank how closely *thread* raises *finding* (lowest is best), or ``None``.
+
+        A match pairs the finding with the thread, so it is strict: the same
+        path, the same title (:meth:`_has_title_of`), and, where both lines
+        are known, no more than :data:`_SAME_PLACE_LINES` apart.  A reworded
+        finding is left to the dedupe session; a duplicate comment costs less
+        than a hidden bug.  Being paired holds nothing back by itself: the
+        hold audit asks for the finding's place (:meth:`_at_place`, 5 lines).
+
+        An outdated thread's line is the one it was posted on, which may have
+        moved since, so such a thread ranks after the others.  At one distance
+        an open thread ranks before a resolved one.
+        """
+        if thread.path != finding.file or not cls._has_title_of(thread, finding.title):
+            return None
+        distance = float("inf")
+        if (thread.line or 0) > 0 and finding.line > 0:
+            distance = abs((thread.line or 0) - finding.line)
+            if distance > _SAME_PLACE_LINES:
+                return None
+        return thread.is_outdated, distance, thread.is_resolved
+
+    def _holds_back(self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether *thread*, which raises *finding*, may be paired with it.
+
+        Only one of the reviewer's own threads (:meth:`_is_own_thread`, part
+        (a) of :mod:`answerable.holds`): anyone else's thread is never the
+        finding's home, open or resolved, as its author can delete its root
+        (:meth:`_should_reopen`).  A person's record holds a nit or
+        suggestion through the dedupe session, never through pairing.
+        """
+        return self._is_own_thread(thread, ctx)
+
+    def _match_findings_to_threads(
+        self,
+        findings: list[ReviewFinding],
+        threads: list[ReviewThread],
+        ctx: TrustContext | None = None,
+    ) -> dict[int, ReviewThread]:
+        """Map ``id(finding)`` to the thread that already raises it.
+
+        Closest pairs first (:meth:`_match_rank`); with *ctx*, only threads
+        that may be paired with the finding (:meth:`_holds_back`: the
+        reviewer's own).  Without it every thread is matched, which is the
+        strict side only where a match keeps a thread from being resolved
+        (:meth:`_claimed_thread_ids`).  A thread matches one finding at
+        most: a run that reports one title twice found two places, and one
+        comment can't stand for both.  Pass every finding of the run, not a
+        part of them: with one left out, its thread would match another.
+        """
+        pairs = sorted(
+            (rank, f_idx, t_idx)
+            for f_idx, finding in enumerate(findings)
+            for t_idx, thread in enumerate(threads)
+            if (rank := self._match_rank(finding, thread)) is not None
+            and (ctx is None or self._holds_back(finding, thread, ctx))
+        )
+        matches: dict[int, ReviewThread] = {}
+        taken: set[int] = set()
+        for _, f_idx, t_idx in pairs:
+            key = id(findings[f_idx])
+            if key not in matches and t_idx not in taken:
+                matches[key] = threads[t_idx]
+                taken.add(t_idx)
+        return matches
+
+    @classmethod
+    def _may_be_same_finding(cls, finding: ReviewFinding, thread: ReviewThread) -> bool:
+        """Return ``True`` if *thread* might raise *finding*, however loosely.
+
+        Wider than :meth:`_match_rank`: similar words are enough
+        and the line is ignored.  Only for keeping a thread open, where a wrong
+        match costs nothing much and a missed one could hide a real defect.
+        """
+        if thread.path != finding.file:
+            return False
+        return cls._has_title_of(thread, finding.title) or _fuzzy_title_match(
+            _normalize_title(finding.title),
+            _normalize_title(_extract_thread_title(thread.body or "") or ""),
+        )
+
     def _own_threads(self, pr_number: int, threads: list[ReviewThread]) -> list[ReviewThread]:
         """The threads whose root the reviewer wrote and that may suppress a finding.
 
@@ -2209,32 +3009,52 @@ class PRReviewer:
         The reviewer wrote its root, nobody else edited it, and the pull
         request's author is known and someone else
         (:meth:`~answerable.trust.TrustContext.reviewer_may_suppress`).  A
-        root that starts like one of the reviewer's replies ("defect
-        persists", "resolved automatically") does not count: it is a reply
-        left behind when someone deleted the thread's root, and the replies
-        check reads it as a finding still to answer
-        (:meth:`_thread_unanswered`), so it must not hold one back.
+        root that starts like one of the reviewer's notes
+        (:data:`_COPY_RESET_MARKERS`) does not count: it is a reply left
+        behind when someone deleted the thread's root, and the replies check
+        reads it as a finding still to answer (:meth:`_thread_unanswered`),
+        so it must not hold one back.
         """
         return ctx.reviewer_may_suppress(thread.root_by) and not (
             thread.body or ""
-        ).startswith(_REVIEWER_REPLY_MARKERS)
+        ).startswith(_COPY_RESET_MARKERS)
 
     def _thread_has_issue_link(
-        self, thread: ReviewThread, ctx: TrustContext | None = None,
+        self, thread: ReviewThread, ctx: TrustContext | None = None, *, unread: bool = False,
     ) -> bool:
-        """Return ``True`` if a reply on *thread* names an issue explicitly.
+        """Return ``True`` if a comment on *thread* says an issue tracks it
+        (:func:`_names_issue`: a stated "tracked in <ref>", not a mention).
 
-        Only replies count, never the model-written root, and only an
-        explicit reference (:func:`~answerable.tracking.links_issue`).  With
-        *ctx*, only replies that may link the thread count
-        (:meth:`_reply_may_link`).
+        With *ctx* (the hold side), only replies count, never the
+        model-written root nor a body that starts like one of the reviewer's
+        notes (:data:`_COPY_RESET_MARKERS`), and only those that may link the
+        thread (:meth:`_reply_may_link`): the reviewer's own "Tracked in #N"
+        reply, or a person who can answer and is not the pull request's
+        author.  Whether such a link holds a finding is :meth:`_link_holds`'s
+        question.
+
+        Without it, 0.3.0's reading, for the threads the fix check leaves
+        alone: any comment but the reviewer's finding and its notes, by
+        someone who may answer (:class:`~answerable.answers.CanAnswer`,
+        *unread* when their permission is unread), or a bot's reply that it
+        opened the issue (:data:`_ESCALATION_NOTE`).
         """
-        for body, by in thread.replies():
-            if not self._links_issue(body):
-                continue
-            if ctx is None or self._reply_may_link(body, by, ctx):
-                return True
-        return False
+        if ctx is not None:
+            return any(
+                _names_issue(body)
+                and not body.startswith(_COPY_RESET_MARKERS)
+                and self._reply_may_link(body, by, ctx)
+                for body, by in thread.replies()
+            )
+        return any(
+            _names_issue(body) and (
+                (author.endswith("[bot]") and _ESCALATION_NOTE in body)
+                or self._answerers(author, strict=unread)
+            )
+            for body, author in [(thread.body or "", thread.root_login()), *thread.reply_logins()]
+            if not _AI_FINDING_RE.match(body)
+            and not body.startswith(_COPY_RESET_MARKERS)
+        )
 
     def _reply_may_link(self, body: str, by: Authorship, ctx: TrustContext) -> bool:
         """Whether a reply written *by* may link its thread to an issue (rule S3).
@@ -2242,15 +3062,15 @@ class PRReviewer:
         It must be one that may suppress a finding
         (:meth:`~answerable.trust.TrustContext.can_suppress`): not the pull
         request's author's, nor one edited by someone else.  A reply that
-        starts like the reviewer's "defect persists" or "resolved
-        automatically" reply never links, whoever wrote it.  Of the
-        reviewer's own replies only its Python-written "Tracked in #N"
-        escalation reply (:func:`~answerable.answers.is_tracked_reply`) links:
-        the others hold the model's words, which may name any number.
-        Anyone else's links only when :meth:`_person_with_push`: the same
-        people who may open an issue that tracks a finding.
+        starts like one of the reviewer's notes (:data:`_COPY_RESET_MARKERS`)
+        never links, whoever wrote it.  Of the reviewer's own replies only
+        its Python-written "Tracked in #N" escalation reply
+        (:func:`~answerable.answers.is_tracked_reply`) links: the others
+        hold the model's words, which may name any number.  Anyone else's
+        links only when :meth:`_person_with_push`: the same people who may
+        open an issue that tracks a finding.
         """
-        if body.startswith(_REVIEWER_REPLY_MARKERS) or not ctx.can_suppress(by):
+        if body.startswith(_COPY_RESET_MARKERS) or not ctx.can_suppress(by):
             return False
         if ctx.is_reviewer(by.author):
             return is_tracked_reply(body)
@@ -2258,15 +3078,16 @@ class PRReviewer:
 
     def _person_with_push(self, actor: Actor | None) -> bool:
         """Whether *actor*, who is not the reviewer, is a person, not a bot,
-        with push access to the repository.
+        who can answer (write or admin access,
+        :class:`~answerable.answers.CanAnswer`; an unread permission is no).
 
         Only such a person's reply links a thread to an issue
         (:meth:`_reply_may_link`), and only such a person's feedback holds
         back a nit or suggestion the gate blocks as its duplicate
         (:meth:`_holds_finding`).  At most
-        :data:`~answerable.tracking.MAX_PERMISSION_LOOKUPS` people's access is
-        read in a run; anyone past that, or whose access cannot be read,
-        counts as without it.
+        :data:`~answerable.tracking.MAX_PERMISSION_LOOKUPS` people are asked
+        about in a run, through the run's shared cache; anyone past that, or
+        whose access cannot be read, counts as without it.
         """
         if actor is None or actor.is_bot:
             return False
@@ -2283,35 +3104,205 @@ class PRReviewer:
                     MAX_PERMISSION_LOOKUPS,
                 )
             return False
+        failed = False
         try:
-            allowed = self._host.get_push_permission(actor.login) is True
+            allowed = self._answerers(actor, strict=False)
+            failed = self._answerers.unread(actor) == "error"
         except Exception:
+            logger.debug("Reading a permission raised", exc_info=True)
+            allowed, failed = False, True
+        if failed:
             logger.warning(
                 "Could not read someone's access to the repository; they count as "
                 "without push access: their replies do not link a thread to an "
                 "issue, and their feedback holds back no blocking finding",
-                exc_info=True,
             )
-            allowed = False
         self._push_people[actor.login] = allowed
         return allowed
 
     def _last_reviewer_marker(
         self, thread: ReviewThread, ctx: TrustContext,
     ) -> str | None:
-        """Return the marker opening the reviewer's latest reply on *thread*.
+        """Return the marker opening the reviewer's latest note on *thread*.
 
-        Only the reviewer's own "defect persists" and "resolved automatically"
-        replies count: written by the reviewer identity and edited by nobody
-        else.  ``None`` when *thread* carries neither.
+        Only the reviewer's own notes (:data:`_REVIEWER_NOTE_MARKERS`) count:
+        written by the reviewer identity and edited by nobody else.  "Dispute
+        not accepted" is passed over: it leaves the thread as the note before
+        it did.  ``None`` when *thread* carries none, or the reviewer is
+        unknown.
         """
         for body, by in reversed(thread.replies()):
-            if not ctx.is_reviewer_item(by):
+            if not ctx.is_reviewer_item(by) or body.startswith(_DISPUTE_REJECTED_MARKER):
                 continue
-            for marker in (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER):
+            for marker in _REVIEWER_NOTE_MARKERS:
                 if body.startswith(marker):
                     return marker
         return None
+
+    def _resolver_answers(
+        self, thread: ReviewThread, ctx: TrustContext, *, strict: bool, raises: bool = False,
+    ) -> bool:
+        """``ResolverCounts(T, s)``: whether resolved *thread* was resolved by
+        the reviewer, or by someone who can answer
+        (:class:`~answerable.answers.CanAnswer`; *strict* when their
+        permission is unread, and with *raises* a failed lookup raises
+        :class:`~answerable.github.GitHubError`).  GitHub not saying who
+        resolved it is no."""
+        if not thread.is_resolved:
+            return False
+        if thread.resolved_by == _REVIEWER_LOGIN or ctx.is_reviewer(thread.resolver):
+            return True
+        who: Actor | str = thread.resolver if thread.resolver is not None else thread.resolved_by
+        return self._answerers(who, strict=strict, raises=raises)
+
+    def _effectively_open(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether resolved *thread* was answered before someone who can't
+        answer resolved it (0.3.0's ``_answer_stands``).
+
+        Their resolving it counts for nothing, so the thread is judged as the
+        open one it was (part (a) of :mod:`answerable.holds`): reopening it
+        would undo the answer.  A resolver whose permission is unread counts
+        (the thread reopens), and so does an answer that cannot be read.
+        """
+        if not thread.is_resolved or self._resolver_answers(thread, ctx, strict=True):
+            return False
+        try:
+            return self._is_audited(thread) and self._unanswered_reason(thread, ctx) is None
+        except GitHubError:
+            return False
+
+    def _dispute_before(self, replies: list[tuple[str, Authorship]], ctx: TrustContext) -> bool:
+        """Whether the newest of *replies* that says something is a dispute by
+        someone whose answer counts (:meth:`_dispute_in`, 0.3.0's): a note
+        of the reviewer's, or one by a bot or someone who can answer, comes
+        after any older dispute, so there is none; a reply by someone who can
+        answer (or whose permission is unread) that answers or reopens
+        decides.
+        """
+        logins = [(body, by, by.author.login if by.author is not None else "") for body, by in replies]
+        return self._dispute_in(logins, ctx) is not None
+
+    def _settled_dispute(self, thread: ReviewThread, ctx: TrustContext) -> str | None:
+        """The reviewer's dispute note that settles resolved *thread*, or ``None``.
+
+        0.3.0's ``_dispute_settled``, on the reviewer's own notes only.
+        Newest first, the reviewer's latest note decides:
+        :data:`_DISPUTE_ACCEPTED_MARKER` when the thread was resolved by the
+        reviewer or someone who can answer (:meth:`_resolver_answers`), or
+        :data:`_DISPUTE_REJECTED_MARKER` when someone who can answer resolved
+        it since (an overruled rejection); either only after a dispute whose
+        author counts (:meth:`_dispute_before`).  Before it, a "fixed",
+        "tracked" or "reopened" by someone who can answer (or whose
+        permission is unread), or a copy of a note by them, ends it: a bug
+        found again is news then.  Anyone else's copy is passed over.
+        """
+        if not thread.is_resolved:
+            return None
+        replies = thread.replies()
+        for index in range(len(replies) - 1, -1, -1):
+            body, by = replies[index]
+            if body.startswith(_COPY_RESET_MARKERS):
+                if not ctx.is_reviewer_item(by):
+                    if self._answerers.takes(by):
+                        return None
+                    continue
+                if body.startswith(_DISPUTE_ACCEPTED_MARKER):
+                    settled = self._resolver_answers(thread, ctx, strict=False)
+                    marker = _DISPUTE_ACCEPTED_MARKER
+                elif body.startswith(_DISPUTE_REJECTED_MARKER):
+                    resolver: Actor | str = (
+                        thread.resolver if thread.resolver is not None else thread.resolved_by
+                    )
+                    settled = self._answerers(resolver, strict=False)
+                    marker = _DISPUTE_REJECTED_MARKER
+                else:
+                    return None
+                return marker if settled and self._dispute_before(replies[:index], ctx) else None
+            if (_read_reply(body) == REPLY_REOPENS or _states_change(body)) and self._answerers.takes(by):
+                return None
+        return None
+
+    def _dispute_accepted(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Part (a') of :mod:`answerable.holds`: the reviewer's own resolved
+        *thread* at *finding*'s place is settled by its "Dispute accepted"
+        note (:meth:`_settled_dispute`), so the finding found again there
+        is held back, whatever its severity."""
+        return (
+            thread.is_resolved
+            and self._is_own_finding_thread(thread, ctx)
+            and self._at_place(finding, thread, ctx)
+            and self._settled_dispute(thread, ctx) == _DISPUTE_ACCEPTED_MARKER
+        )
+
+    def _overruled_rejection(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Whether bug *finding*, found again on the reviewer's own resolved
+        *thread* at its place, meets a rejection someone who can answer
+        overruled by resolving the thread (:meth:`_settled_dispute`).
+
+        Such a finding is escalated to an issue (:meth:`_escalates`), so that
+        part (c) of :mod:`answerable.holds` holds it on a record the
+        reviewer wrote; if that fails, the thread is reopened.  Not once the
+        reviewer's own "Tracked in #N" reply links the thread
+        (:meth:`_link_holds`): it is escalated already.
+        """
+        return (
+            gate_severity(finding) == "bug"
+            and thread.is_resolved
+            and self._is_own_finding_thread(thread, ctx)
+            and self._at_place(finding, thread, ctx)
+            and self._settled_dispute(thread, ctx) == _DISPUTE_REJECTED_MARKER
+            and not self._link_holds(finding, thread, ctx)
+        )
+
+    def _tracked_by_writer(
+        self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
+    ) -> bool:
+        """Part (b') of :mod:`answerable.holds`: a "tracked in" reply on the
+        reviewer's own *thread* at *finding*'s place holds it, whatever its
+        severity, and keeps the resolved thread from being reopened.
+
+        The reply states it (:func:`_names_issue`, not a mention such as
+        "see #12"); its author can answer (a person with write access or a
+        trusted bot; an unread permission is no) and is neither the reviewer
+        nor the pull request's author, and nobody else edited it
+        (:meth:`~answerable.trust.TrustContext.can_suppress`).  It comes after
+        the reviewer's own latest "defect persists" reply, and no later reply
+        takes it back: a "fixed", "tracked" or "reopened" by someone else who
+        can answer (or whose permission is unread), a copy of a note by
+        them, or a note of the reviewer's.
+        """
+        if not self._is_own_finding_thread(thread, ctx) or not self._at_place(finding, thread, ctx):
+            return False
+        replies = thread.replies()
+        start = 0
+        for index, (body, by) in enumerate(replies):
+            if ctx.is_reviewer_item(by) and body.startswith(_DEFECT_PERSISTS_MARKER):
+                start = index + 1
+        for body, by in reversed(replies[start:]):
+            if ctx.is_reviewer_item(by):
+                if body.startswith(_COPY_RESET_MARKERS):
+                    return False
+                continue
+            if body.startswith(_COPY_RESET_MARKERS):
+                if self._answerers.takes(by):
+                    return False
+                continue
+            if _read_reply(body) == REPLY_REOPENS and self._answerers.takes(by):
+                return False
+            if (
+                _names_issue(body)
+                and ctx.can_suppress(by)
+                and not ctx.is_reviewer(by.author)
+                and self._answerers(by.author, strict=False)
+            ):
+                return True
+            if _states_change(body) and self._answerers.takes(by):
+                return False
+        return False
 
     def _should_reopen(
         self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
@@ -2319,12 +3310,16 @@ class PRReviewer:
         """Return ``True`` when *finding* re-raises *thread* and should reopen it.
 
         The thread must be one of the reviewer's own (:meth:`_is_own_thread`)
-        and resolved with no link that holds the finding (:meth:`_link_holds`:
-        for a bug, only the reviewer's own "Tracked in #N" reply; a person's
-        link holds none, so the bug reopens this thread rather than being
-        posted beside it), and the finding must be a ``bug`` by the severity
-        the gate judges it by (:func:`~answerable.policy.gate_severity`) —
-        nits and suggestions on a resolved thread are left alone.
+        and resolved, and the finding a ``bug`` by the severity the gate
+        judges it by (:func:`~answerable.policy.gate_severity`) — nits and
+        suggestions on a resolved thread are left alone.  It is not reopened
+        when a link holds the finding (:meth:`_link_holds`: the reviewer's
+        own "Tracked in #N" reply, or a "tracked in" reply by someone else
+        who can answer, :meth:`_tracked_by_writer`), when an answer still
+        stands on it (:meth:`_effectively_open`), or when the reviewer
+        accepted its dispute (:meth:`_dispute_accepted`).  An overruled
+        rejection is escalated first (:meth:`_overruled_rejection`); it is
+        reopened only when that fails.
 
         Anyone else's thread is never reopened: a finding that lived only as
         a reply there would be gone once that thread's author deleted its
@@ -2333,8 +3328,10 @@ class PRReviewer:
         return (
             self._is_own_thread(thread, ctx)
             and thread.is_resolved
-            and not self._link_holds(finding, thread, ctx)
             and gate_severity(finding) == "bug"
+            and not self._link_holds(finding, thread, ctx)
+            and not self._effectively_open(thread, ctx)
+            and not self._dispute_accepted(finding, thread, ctx)
         )
 
     def _should_raise_again(
@@ -2346,15 +3343,13 @@ class PRReviewer:
         acts on it.  A ``bug`` (by :func:`~answerable.policy.gate_severity`)
         found again there gets the "defect persists" reply, as on a resolved
         thread — unless a link that holds it tracks the thread
-        (:meth:`_link_holds`: the reviewer's own "Tracked in #N" reply), or
-        the reviewer's last reply already says so.
+        (:meth:`_link_holds`), or the reviewer's last note already says so.
 
-        A thread whose last reply disputes the finding
-        (:meth:`_dispute_counts`) escalates it to an issue first
-        (:meth:`_escalates`); this is what the finding gets when that issue
-        cannot be filed.  A dispute of the code as it was does not answer
-        the bug in the code as it is, and with no issue to track it,
-        nothing else would.
+        A thread whose last reply disputes the finding escalates it to an
+        issue first (:meth:`_escalates`); this is what the finding gets when
+        that issue cannot be filed.  A dispute of the code as it was does
+        not answer the bug in the code as it is, and with no issue to track
+        it, nothing else would.
         """
         return (
             not thread.is_resolved
@@ -2388,7 +3383,7 @@ class PRReviewer:
         check reads as a bug.  Not on an outdated thread
         (:meth:`_should_raise_again` covers those), nor when a link that
         holds the finding tracks the thread (:meth:`_link_holds`), nor when
-        the reviewer's own last reply there
+        the reviewer's own last note there
         already says the defect persists (:meth:`_last_reviewer_marker`).
 
         Only those trusted facts make the thread block already.  A reply by
@@ -2414,8 +3409,12 @@ class PRReviewer:
         pr_number: int,
         finding: ReviewFinding,
         thread: ReviewThread,
-    ) -> None:
-        """Reply on *thread* that *finding*'s defect persists, then unresolve it if resolved."""
+    ) -> bool:
+        """Reply on *thread* that *finding*'s defect persists, then unresolve it if resolved.
+
+        Returns ``False`` if GitHub refused either: the replies check would
+        then take the thread for answered, so the caller posts the finding.
+        """
         logger.info(
             "Replying to thread for '%s' in %s — defect persists%s",
             finding.title, finding.file, "; unresolving" if thread.is_resolved else "",
@@ -2425,23 +3424,27 @@ class PRReviewer:
             finding, max_bytes=MAX_BODY_BYTES - utf8_len(prefix),
         )
         _check_postable(reply_body)
-        self._host.reply_to_review_comment(
+        replied = self._host.reply_to_review_comment(
             pr_number, thread.comment_id, reply_body,
-        )
-        ctx = self._trust_context(pr_number)
-        thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
+        ) is not False
+        if replied:
+            ctx = self._trust_context(pr_number)
+            thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
         if thread.is_resolved and not self._host.unresolve_review_thread(thread.thread_id):
             logger.warning(
                 "Replied on resolved thread for '%s' in %s but could not "
-                "unresolve it",
+                "unresolve it; posting the finding as a new comment",
                 finding.title, finding.file,
             )
+            return False
+        return replied
 
     def _categorize_by_thread_state(
         self,
         pr_number: int,
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
+        matches: dict[int, ReviewThread] | None = None,
         *,
         escalation_tried: bool = False,
     ) -> tuple[
@@ -2451,15 +3454,17 @@ class PRReviewer:
     ]:
         """Split *findings* into ``(new, skip, reopen)`` based on thread state.
 
-        * **new** — no matching thread of the reviewer's own
-          (:meth:`_own_threads`); post as new inline comment.
-        * **skip** — the matching thread is the reviewer's own and is open,
-          or resolved with a link that holds the finding (:meth:`_link_holds`),
-          or the finding is not a bug.
-        * **reopen** — the finding is a bug and the reviewer's own matching
-          thread is resolved without such a link, or is open and outdated
-          (:meth:`_should_raise_again`); or the finding blocks where the
-          reviewer's own open thread does not (:meth:`_now_blocks`);
+        * **new** — no thread of the reviewer's own is paired with it
+          (:meth:`_match_findings_to_threads`); post as new inline comment.
+        * **skip** — the paired thread is open, or resolved and not to be
+          reopened: a link holds the finding (:meth:`_link_holds`), an
+          answer still stands on it (:meth:`_effectively_open`), the
+          reviewer accepted its dispute (:meth:`_dispute_accepted`), or the
+          finding is not a bug.
+        * **reopen** — the finding is a bug and the paired thread is
+          resolved without any of those (:meth:`_should_reopen`), or is open
+          and outdated (:meth:`_should_raise_again`); or the finding blocks
+          where the reviewer's own open thread does not (:meth:`_now_blocks`);
           posting replies on it that the defect persists, and unresolves it
           if resolved.
 
@@ -2467,17 +3472,20 @@ class PRReviewer:
         reopened; a finding matching anyone else's thread, open or resolved,
         is posted (:meth:`_should_reopen`).
 
-        A finding whose thread escalates it to an issue (:meth:`_escalates`)
-        is skipped, unless *escalation_tried*: posting escalates such a
-        finding first (:meth:`_handle_disagreements`), and a dry run, which
+        A finding whose thread escalates it to an issue (:meth:`_escalates`,
+        which takes in an overruled rejection on a resolved thread) is
+        skipped, unless *escalation_tried*: posting escalates such a finding
+        first (:meth:`_handle_disagreements`), and a dry run, which
         escalates nothing, counts it as escalated.  With *escalation_tried*
         (posting, after that step) one still here is a finding whose issue
         could not be filed, and it is sorted as it would be without the
-        dispute.
+        dispute: an overruled rejection reopens its thread.
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
-        avoid a duplicate GraphQL round-trip.
+        avoid a duplicate GraphQL round-trip.  *matches* is needed when
+        *findings* is only part of the run's
+        (:meth:`_match_findings_to_threads`).
         """
         if threads is None:
             raw = self._host.get_pr_review_threads(pr_number)
@@ -2487,13 +3495,18 @@ class PRReviewer:
         elif not threads:
             return (findings, [], [])
         ctx = self._trust_context(pr_number)
-        own = self._own_threads(pr_number, threads)
         new: list[ReviewFinding] = []
         skip: list[ReviewFinding] = []
         reopen: list[tuple[ReviewFinding, ReviewThread]] = []
+        if matches is None:
+            matches = self._match_findings_to_threads(findings, threads, ctx)
 
         for finding in findings:
-            thread = self._match_finding_to_thread(finding, own)
+            thread = matches.get(id(finding))
+            if thread is not None and not self._holds_back(finding, thread, ctx):
+                # Only the reviewer's own threads are paired (D6), whoever
+                # computed *matches*.
+                thread = None
             if thread is None:
                 # Anyone else's thread, open or resolved, is never the
                 # finding's home: its author can delete its root (_should_reopen).
@@ -2523,13 +3536,13 @@ class PRReviewer:
             elif self._should_reopen(finding, thread, ctx):
                 reopen.append((finding, thread))
             else:
-                # Resolved with a link that holds the finding, or a
-                # nit/suggestion: only bug-severity findings reopen a
-                # resolved thread.
+                # Resolved with a link that holds the finding, a standing
+                # answer or an accepted dispute, or a nit/suggestion: only
+                # bug-severity findings reopen a resolved thread.
                 logger.info(
                     "Skipping %s '%s' in %s — resolved thread (%s)",
                     finding.severity, finding.title, finding.file,
-                    "issue link" if self._link_holds(finding, thread, ctx) else "not a bug",
+                    "issue link, answer or accepted dispute" if gate_severity(finding) == "bug" else "not a bug",
                 )
                 skip.append(finding)
 
@@ -2539,16 +3552,39 @@ class PRReviewer:
     # Diff processing
     # ------------------------------------------------------------------
 
-    def _truncate_diff(self, diff: str) -> str:
-        """Truncate a diff to stay within token budget.
+    def _fit_diff(self, diff: str) -> tuple[str, Unreviewed]:
+        """Cut *diff* to the token budget; return it and the files that lost text.
 
         Splits on ``diff --git`` boundaries, removes noise files, and drops
         the largest chunks until under *max_diff_chars*
         (:func:`~answerable.shard.truncate_diff`).
         """
-        return truncate_diff(
+        truncation, unreviewed = self._fit(diff)
+        return truncation.text, unreviewed
+
+    def _fit(self, diff: str, *, skip_noise: bool = True) -> tuple[Truncation, Unreviewed]:
+        """:func:`~answerable.shard.truncate_diff` with this run's limits, and the
+        files it left out or cut short by name (:func:`~answerable.shard.file_name`),
+        in diff order, noise not named."""
+        truncation = truncate_diff(
             diff, max_diff_chars=self._max_diff_chars, max_files=self._max_files,
-        ).text
+            skip_noise=skip_noise,
+        )
+        chunks = split_file_chunks(diff) if diff else []
+
+        def names(indices: tuple[int, ...]) -> tuple[str, ...]:
+            return tuple(
+                file_name(chunks[i]) for i in indices
+                if 0 <= i < len(chunks) and not is_noise_chunk(chunks[i])
+            )
+
+        return truncation, Unreviewed(
+            omitted=names(truncation.omitted_chunks), cut=names(truncation.cut_chunks),
+        )
+
+    def _truncate_diff(self, diff: str) -> str:
+        """Return *diff* cut to the token budget (see :meth:`_fit_diff`)."""
+        return self._fit_diff(diff)[0]
 
     @staticmethod
     def _parse_diff_lines(diff: str) -> dict[str, set[int]]:
@@ -2800,10 +3836,7 @@ class PRReviewer:
                 sharded.linked_issues, sharded.linked_issues_elsewhere = len(issues), elsewhere
                 return sharded
 
-        truncation = truncate_diff(
-            scoped, max_diff_chars=self._max_diff_chars, max_files=self._max_files,
-            skip_noise=False,
-        )
+        truncation, unreviewed = self._fit(scoped, skip_noise=False)
         coverage.add_truncation(truncation)
         truncated_diff = truncation.text
 
@@ -2817,6 +3850,7 @@ class PRReviewer:
             diff=diff, coverage=coverage,
             whole_diff=coverage.complete and _covers_whole_diff([truncated_diff]),
             linked_issues=len(issues), linked_issues_elsewhere=elsewhere,
+            unreviewed=unreviewed,
         )
         data = await self._ask(prompt, "findings", result)
         result.findings, result.summary = self._parse_review_data(data, policy=self.output_policy)
@@ -2952,6 +3986,7 @@ class PRReviewer:
             whole_diff=(
                 plan.omitted == 0 and coverage.complete and _covers_whole_diff(list(plan.shards))
             ),
+            unreviewed=Unreviewed(omitted=plan.omitted_files, cut=plan.cut_files),
         )
         linked = issues or []
         answers = await asyncio.gather(*(
@@ -3317,12 +4352,14 @@ class PRReviewer:
         """Whether *thread* is at *finding*'s place, so it may hold the finding back.
 
         The same path, and lines at most :data:`_THREAD_LINE_WINDOW` apart
-        (the thread's current line, else its original one), or the title
-        matcher's match (:meth:`_match_finding_to_thread`, which compares no
-        line for an outdated thread), or the title of a "defect persists"
+        (the thread's current line, else its original one); or, on an
+        outdated thread or one whose line is unknown, the finding's title:
+        the thread's (:meth:`_has_title_of`), or that of a "defect persists"
         reply of the reviewer's own on it, which raised this finding there
         before.  Read from GitHub's thread data and what the reviewer wrote,
-        never from the dedupe session's choice.
+        never from the dedupe session's choice.  Being paired with a thread
+        (:meth:`_match_findings_to_threads`, up to
+        :data:`_SAME_PLACE_LINES` apart) is not enough.
 
         An outdated thread's original line is a line of the commit its
         comment was made on, which GitHub does not map to the head: a
@@ -3334,13 +4371,13 @@ class PRReviewer:
         """
         if not finding.file or thread.path != finding.file:
             return False
-        line = thread.line
-        if (
-            isinstance(line, int) and line > 0 and isinstance(finding.line, int)
-            and finding.line > 0 and abs(line - finding.line) <= _THREAD_LINE_WINDOW
-        ):
+        line = thread.line if isinstance(thread.line, int) else 0
+        known = line > 0 and isinstance(finding.line, int) and finding.line > 0
+        if known and abs(line - finding.line) <= _THREAD_LINE_WINDOW:
             return True
-        if self._match_finding_to_thread(finding, [thread]) is thread:
+        if known and not thread.is_outdated:
+            return False
+        if self._has_title_of(thread, finding.title):
             return True
         for body, by in thread.replies():
             if body.startswith(_DEFECT_PERSISTS_MARKER) and ctx.is_reviewer_item(by):
@@ -3355,16 +4392,21 @@ class PRReviewer:
         """Whether the reviewer's own finding *thread* still gates on *finding*.
 
         Open: its root's trusted facts block (:meth:`_root_gate_facts`), or
-        the reviewer's own last reply on it says the defect persists; an
-        outdated one, which the replies check lets pass, holds only a nit or
-        suggestion (both gated it when it was posted).  Resolved: never a
-        bug (a bug found again reopens it), nor anything once the reviewer
-        itself resolved it as fixed (:meth:`_resolved_by_reviewer`); a nit or
-        suggestion when its root's facts block.
+        the reviewer's own last note on it says the defect persists; an
+        outdated thread holds only a nit or suggestion (both gated it when
+        it was posted), unless that note says so.  Resolved: any finding
+        when the reviewer accepted its dispute (:meth:`_dispute_accepted`,
+        part (a')); otherwise never a bug (a bug found again reopens it),
+        nor anything once the reviewer itself resolved it as fixed
+        (:meth:`_resolved_by_reviewer`); a nit or suggestion when its
+        root's facts block.  A resolved thread that is effectively open
+        (:meth:`_effectively_open`) is judged as the open thread it was.
         """
         severity, pre = self._root_gate_facts(thread, ctx)
         root_blocks = self.gate.blocks(severity, pre_existing=pre)
-        if thread.is_resolved:
+        if thread.is_resolved and not self._effectively_open(thread, ctx):
+            if self._dispute_accepted(finding, thread, ctx):
+                return True
             if gate_severity(finding) == "bug":
                 return False
             replies = [
@@ -3396,8 +4438,9 @@ class PRReviewer:
         threads are), or one a reply that may link it names an issue on
         (:meth:`_thread_has_issue_link`).  At the finding's place
         (:meth:`_at_place`).  And still gating: a reopened thread does, and
-        so does a linked one whose link holds the finding
-        (:meth:`_link_holds`); with *escalating* (a dry run) so does one
+        so does a linked one, or one of the reviewer's own, whose link holds
+        the finding (:meth:`_link_holds`: parts (b), (b') and (c)); with
+        *escalating* (a dry run) so does one
         that would escalate the finding (:meth:`_escalates`); otherwise,
         for one of the reviewer's own finding threads,
         :meth:`_thread_gates`.  A thread only a person's link makes a record
@@ -3410,7 +4453,7 @@ class PRReviewer:
             return "untrusted"
         if not self._at_place(finding, thread, ctx):
             return "elsewhere"
-        if reopened or (linked and self._link_holds(finding, thread, ctx)):
+        if reopened or ((linked or own) and self._link_holds(finding, thread, ctx)):
             return None
         if escalating and self._escalates(finding, thread, ctx):
             return None
@@ -3423,21 +4466,29 @@ class PRReviewer:
     def _link_holds(
         self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
     ) -> bool:
-        """Whether a reply that links *thread* to an issue
-        (:meth:`_reply_may_link`) holds *finding* back.
+        """Whether a reply that says an issue tracks *thread*
+        (:func:`_names_issue`) holds *finding* back.
 
         The reviewer's own "Tracked in #N" escalation reply holds any finding
         at its place (part (c) of :mod:`answerable.holds`).  A person's link
-        reply is a person's record (part (b)): it holds a nit or suggestion
-        only, never a bug, as the issue it names may be about anything.
+        reply that may link the thread (:meth:`_reply_may_link`) is a
+        person's record (part (b)): it holds a nit or suggestion only.  On
+        the reviewer's own thread at the finding's place, a "tracked in"
+        reply by someone else who can answer holds any finding (part (b'),
+        :meth:`_tracked_by_writer`).  A mention such as "see #12" holds
+        nothing.
         """
         bug = gate_severity(finding) == "bug"
         for body, by in thread.replies():
-            if not self._links_issue(body) or not self._reply_may_link(body, by, ctx):
+            if (
+                body.startswith(_COPY_RESET_MARKERS)
+                or not _names_issue(body)
+                or not self._reply_may_link(body, by, ctx)
+            ):
                 continue
             if not bug or ctx.is_reviewer(by.author):
                 return True
-        return False
+        return self._tracked_by_writer(finding, thread, ctx)
 
     def _cited_hold(
         self,
@@ -3663,11 +4714,12 @@ class PRReviewer:
         the findings that repeat an existing item.  Those move from
         ``result.findings`` to ``result.duplicates``.
 
-        Findings the deterministic title matcher already ties to one of the
-        reviewer's own threads (:meth:`_match_finding_to_thread`,
-        :meth:`_own_threads`) are not sent: posting routes those through the
-        skip / defect-persists / dispute-escalation paths in
-        :meth:`post_review`, which must keep seeing them.
+        Findings the deterministic title matcher already pairs with one of
+        the reviewer's own threads (:meth:`_match_findings_to_threads`) are
+        not sent: posting routes those through the skip / defect-persists /
+        dispute-escalation paths in :meth:`post_review`, which must keep
+        seeing them.  A merely similar title is not enough for that matcher,
+        so a reworded finding is this session's to judge.
 
         Only items that may suppress a finding can be cited as the item a
         finding repeats (:meth:`_existing_feedback`); the pull request's
@@ -3717,16 +4769,16 @@ class PRReviewer:
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
             threads = self._parse_review_threads(raw_threads) if raw_threads else []
-            own = self._own_threads(pr_number, threads)
+            ctx = self._trust_context(pr_number)
+            matches = self._match_findings_to_threads(result.findings, threads, ctx)
             candidates = [
                 (idx, f) for idx, f in enumerate(result.findings)
-                if self._match_finding_to_thread(f, own) is None
+                if id(f) not in matches
             ]
             if not candidates:
                 return
             feedback = self._existing_feedback(pr_number, threads)
             existing, targets, thread_by_item = feedback.items, feedback.targets, feedback.threads
-            ctx = self._trust_context(pr_number)
         except Exception:
             logger.warning(
                 "Failed to fetch existing PR feedback for dedupe; keeping all "
@@ -3895,7 +4947,134 @@ class PRReviewer:
     # Resolve threads whose defect is fixed (fresh session)
     # ------------------------------------------------------------------
 
-    def _is_fix_candidate(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+    def _ctx_or_any(self, ctx: TrustContext | None) -> TrustContext:
+        """*ctx*, or the trust context of the one pull request this run has
+        read, for callers that name none (0.3.0's helpers took the thread
+        alone).
+
+        With none read, or more than one, only the reviewer is read, once
+        (as :meth:`_trust_context` reads it), and the pull request's author
+        is unknown, which takes every check that needs it down the strict
+        path.
+        """
+        if ctx is not None:
+            return ctx
+        if len(self._trust) == 1:
+            return next(iter(self._trust.values()))
+        if self._viewer_ctx is None:
+            self._viewer_ctx = TrustContext(
+                reviewer=self._read_actor(self._host.get_viewer, "who the reviewer is"),
+                pr_author=None, repo=self._repo,
+                marker_key=self.settings.get_str("marker_key"),
+            )
+        return self._viewer_ctx
+
+    def _takes(self, by: Authorship, login: str = "", *, raises: bool = False) -> bool:
+        """Whether a reply written *by* may tighten the gate
+        (:meth:`~answerable.answers.CanAnswer.takes`: its author can answer,
+        or their permission is unread); read by *login* when who wrote it is
+        not known otherwise, which only ever tightens more."""
+        if by.author is None and login:
+            return self._answerers(login, strict=True, raises=raises)
+        return self._answerers.takes(by, raises=raises)
+
+    def _is_reviewer_note(
+        self, body: str, by: Authorship, ctx: TrustContext, *, strict: bool, login: str = "",
+    ) -> bool:
+        """Whether *body* is one of the reviewer's notes
+        (:data:`_REVIEWER_NOTE_MARKERS`) for the dispute checks (0.3.0's
+        ``_is_reviewer_note``).
+
+        Anyone can copy one, so it has to be the reviewer's own
+        (:meth:`~answerable.trust.TrustContext.is_reviewer_item`), or a bot's
+        (:func:`_is_bot_item`), or by someone who can answer
+        (:class:`~answerable.answers.CanAnswer`; *strict* when their
+        permission is unread).  It only ever stops a dispute from being
+        judged or escalated; it never answers a thread
+        (:meth:`_unanswered_reason`).
+        """
+        if not body.startswith(_REVIEWER_NOTE_MARKERS):
+            return False
+        if ctx.is_reviewer_item(by) or _is_bot_item(by, login):
+            return True
+        return self._answerers(by.author if by.author is not None else login, strict=strict)
+
+    def _has_marker_note(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether *thread* carries a note of the reviewer's other than "Dispute
+        not accepted" (:meth:`_is_reviewer_note`, an unread permission
+        counting): the reviewer took it up, so a dispute on it is judged
+        whoever started it (0.3.0's ``_last_reviewer_marker`` in
+        ``_dispute_to_judge``)."""
+        return any(
+            not body.startswith(_DISPUTE_REJECTED_MARKER)
+            and self._is_reviewer_note(body, by, ctx, strict=True, login=login)
+            for body, by, login in _replies_with_logins(thread)
+        )
+
+    def _standing_dispute(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+        """Return the reply that answers *thread* by disputing it
+        (:func:`_states_dispute`), or ``None``.
+
+        That is the newest reply that says something by someone who may
+        answer, as in :meth:`_unanswered_reason`, so a dispute is judged
+        once: the reviewer's own reply comes after it.  ``None`` too if it
+        can't be read whether that person may answer: an older dispute may
+        not stand any more (:meth:`_dispute_in`).
+        """
+        return self._dispute_in(_replies_with_logins(thread), self._ctx_or_any(ctx))
+
+    def _dispute_in(
+        self, replies: list[tuple[str, Authorship, str]], ctx: TrustContext,
+    ) -> str | None:
+        """:meth:`_standing_dispute` after *replies*, as ``(body, by, login)``.
+
+        Newest first: a note of the reviewer's (:meth:`_is_reviewer_note`,
+        an unread permission counting) comes after any older dispute, so
+        there is none; anyone else's copy of one is passed over.  The first
+        reply that answers or reopens (:func:`_read_reply`), by someone who
+        can answer or whose permission is unread (:meth:`_takes`), decides:
+        it is the dispute when it states one (:func:`_states_dispute`) and
+        it counts (:meth:`~answerable.answers.CanAnswer.counts`: an unread
+        permission does not, nor an edit by someone who can't answer).
+        """
+        for body, by, login in reversed(replies):
+            if body.startswith(_REVIEWER_NOTE_MARKERS):
+                if self._is_reviewer_note(body, by, ctx, strict=True, login=login):
+                    return None
+                continue
+            said = _read_reply(body)
+            if said in (REPLY_ANSWERS, REPLY_REOPENS) and self._takes(by, login):
+                if said == REPLY_ANSWERS and _states_dispute(body) and self._answerers.counts(by):
+                    return body
+                return None
+        return None
+
+    def _dispute_to_judge(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+        """Return the dispute on open *thread* that the fix check is to judge, or ``None``.
+
+        Unlike :meth:`_is_fix_candidate`, on any thread whose root is shaped
+        like a finding (:data:`_AI_FINDING_RE`), whoever wrote it, or that
+        carries a note of the reviewer's (:meth:`_has_marker_note`), and
+        whether the reviewer is known or not; also on a thread someone
+        unresolved after the reviewer had resolved it: the dispute is newer.
+        Not on one an issue tracks (:meth:`_thread_has_issue_link`, an unread
+        permission counting), whose links are read only once a dispute
+        stands.  One too long to show whole (:data:`_DISPUTE_CHARS`) stands
+        unjudged.
+        """
+        ctx = self._ctx_or_any(ctx)
+        if thread.is_resolved or not thread.thread_id:
+            return None
+        if not (_AI_FINDING_RE.match(thread.body or "") or self._has_marker_note(thread, ctx)):
+            return None
+        dispute = self._standing_dispute(thread, ctx)
+        if not dispute or len(dispute) > _DISPUTE_CHARS:
+            return None
+        if self._thread_has_issue_link(thread, unread=True):
+            return None
+        return dispute
+
+    def _is_fix_candidate(self, thread: ReviewThread, ctx: TrustContext | None = None) -> bool:
         """Return ``True`` if *thread* may be resolved once its defect is fixed.
 
         The thread must be unresolved and carry no issue link (an issue tracks
@@ -3905,34 +5084,38 @@ class PRReviewer:
         * its root is one of the reviewer's findings — written by the reviewer
           identity, edited by nobody else, and shaped like a finding
           (:data:`_AI_FINDING_RE`) — and the reviewer has not already
-          resolved it once: if its latest reviewer reply is the "resolved
-          automatically" one, someone unresolved it since, and that decision
-          stands; or
+          resolved it once: if its latest reviewer note is the "resolved
+          automatically" or "dispute accepted" one, someone unresolved it
+          since, and that decision stands; or
         * its root is someone else's, but the reviewer's latest reply on it is
           the "defect persists" one: the reviewer reopened it, so it may
           resolve it again once the defect is gone.
 
+        "Dispute not accepted" changes neither (:meth:`_last_reviewer_marker`).
         With the reviewer's identity unknown, no thread is.
         """
+        ctx = self._ctx_or_any(ctx)
         if thread.is_resolved or not thread.thread_id or ctx.reviewer is None:
             return False
         if self._link_keeps_open(thread, ctx):
             return False
         last = self._last_reviewer_marker(thread, ctx)
         if ctx.is_reviewer_item(thread.root_by) and _AI_FINDING_RE.match(thread.body or ""):
-            return last != _AUTO_RESOLVED_MARKER
+            return last not in (_AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER)
         return last == _DEFECT_PERSISTS_MARKER
 
     def _link_keeps_open(self, thread: ReviewThread, ctx: TrustContext) -> bool:
-        """Whether an issue link keeps *thread* out of the fix check.
+        """Whether an issue link keeps *thread* out of the fix check (``L_keep``).
 
-        Any reply that names an issue explicitly does, whoever wrote it (the
-        strict side), except one posted before the reviewer's own latest
-        "defect persists" reply: the reviewer raised the finding again on the
-        thread past that link, which does not hold it (:meth:`_link_holds`:
-        a person's link holds no bug), so the thread is the reviewer's to
-        resolve once the defect is gone, as without the link.  The reviewer's own "Tracked in #N" reply keeps it
-        open wherever it is.
+        Any reply that says an issue tracks it (:func:`_names_issue`) or names
+        an issue explicitly (:meth:`_links_issue`) does, whoever wrote it and
+        with no permission read (the strict side), except one posted before
+        the reviewer's own latest "defect persists" reply: the reviewer
+        raised the finding again on the thread past that link, which does
+        not hold it (:meth:`_link_holds` reads only a link made after that
+        reply), so the thread is the reviewer's to resolve once the defect
+        is gone, as without the link.  The reviewer's own "Tracked in #N"
+        reply keeps it open wherever it is.
         """
         replies = thread.replies()
         reopened = 0
@@ -3940,7 +5123,7 @@ class PRReviewer:
             if ctx.is_reviewer_item(by) and body.startswith(_DEFECT_PERSISTS_MARKER):
                 reopened = index + 1
         return any(
-            self._links_issue(body)
+            (_names_issue(body) or self._links_issue(body))
             and (index >= reopened or (ctx.is_reviewer_item(by) and is_tracked_reply(body)))
             for index, (body, by) in enumerate(replies)
         )
@@ -3954,37 +5137,42 @@ class PRReviewer:
     ) -> set[str]:
         """Return the IDs of threads this run's findings say are still broken.
 
-        A thread a current finding matches — by title
-        (:meth:`_match_finding_to_thread`, without its guard, so more threads
-        stay open), or because the dedupe session matched a finding to it —
-        describes a defect the reviewer just found again, so it must not be
-        resolved as fixed.
+        Such a thread may describe a defect the reviewer just found again, so
+        it must not be resolved as fixed.  It is the thread a finding matches
+        (:meth:`_match_findings_to_threads`, one thread per finding) or, for a
+        finding with no match, every one with a similar title
+        (:meth:`_may_be_same_finding`), plus any the dedupe session matched a
+        finding to.
         """
-        ids: set[str] = set()
-        for finding in findings:
-            thread = self._match_finding_to_thread(finding, threads, guard=False)
-            if thread is not None:
-                ids.add(thread.thread_id)
-        for dup in duplicates or []:
-            if dup.thread is not None:
-                ids.add(dup.thread.thread_id)
-            thread = self._match_finding_to_thread(dup.finding, threads, guard=False)
-            if thread is not None:
-                ids.add(thread.thread_id)
+        duplicates = duplicates or []
+        raised = [*findings, *(dup.finding for dup in duplicates)]
+        matches = self._match_findings_to_threads(raised, threads)
+        ids = {t.thread_id for t in matches.values()}
+        unmatched = [f for f in raised if id(f) not in matches]
+        ids.update(
+            t.thread_id for t in threads
+            if any(self._may_be_same_finding(f, t) for f in unmatched)
+        )
+        ids.update(dup.thread.thread_id for dup in duplicates if dup.thread is not None)
         ids.update(p.thread.thread_id for p in persisting or [])
         return ids
 
     def _format_fix_candidates(
-        self, threads: list[ReviewThread],
+        self, threads: list[ReviewThread], disputes: dict[str, str] | None = None, key: str = "",
     ) -> tuple[str, list[ReviewThread]]:
         """Render *threads* for the fix-check prompt; return the text and those shown.
 
+        *disputes* maps thread IDs to the dispute to judge
+        (:meth:`_dispute_to_judge`), shown apart from the other replies under a
+        heading with *key*, which nobody who comments can know (a fresh one
+        when none is given; :func:`~answerable.prompt.fix_check_thread`).
         Thread ``n`` in the text is ``shown[n]``.  Each thread is clipped to
         :data:`_DEDUPE_ITEM_CHARS` and the whole list to
         :data:`_DEDUPE_TOTAL_CHARS`; threads past the budget are left out and
         stay open.  Each thread's heading is Answerable's; its place and text
         are in a fence below it.
         """
+        key = key or secrets.token_hex(4)
         blocks: list[str] = []
         shown: list[ReviewThread] = []
         total = 0
@@ -3992,11 +5180,12 @@ class PRReviewer:
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
             state = " (outdated)" if thread.is_outdated else ""
             parts = [thread.body or ""]
-            parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip())
+            dispute = (disputes or {}).get(thread.thread_id)
+            parts.extend(f"Reply: {r}" for r in thread.reply_bodies if r.strip() and r != dispute)
             text = self._clip("\n\n".join(p for p in parts if p.strip()), _DEDUPE_ITEM_CHARS)
-            n = len(shown)
-            block = f"### Thread {n}{state}\n" + self.fence.wrap(
-                f"review thread {n}", f"On {where}\n\n{text}",
+            block = fix_check_thread(
+                fence=self.fence, n=len(shown), where=where, state=state, text=text,
+                dispute=dispute, dispute_key=key,
             )
             if total + len(block) > _DEDUPE_TOTAL_CHARS and shown:
                 logger.warning(
@@ -4017,8 +5206,9 @@ class PRReviewer:
         """Map thread id → ``(verdict, reason)`` from the fix-check JSON.
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
-        other than ``fixed``/``present``/``unsure`` are skipped; the first
-        verdict for an id wins.  The reason is cleaned.
+        not in :data:`_FIX_VERDICTS` (``fixed``, ``present``, ``unsure``,
+        ``dispute_right``, ``dispute_wrong``) are skipped; the first verdict
+        for an id wins.  The reason is cleaned.
         """
         policy = policy or OutputPolicy()
         if isinstance(data, dict):
@@ -4041,7 +5231,7 @@ class PRReviewer:
             except (TypeError, ValueError):
                 continue
             verdict = str(item.get("verdict") or "").strip().lower()
-            if verdict not in ("fixed", "present", "unsure"):
+            if verdict not in _FIX_VERDICTS:
                 continue
             if idx not in verdicts:
                 verdicts[idx] = (verdict, policy.clean(str(item.get("reason") or "").strip()))
@@ -4062,10 +5252,18 @@ class PRReviewer:
         truncated diff, and every open thread :meth:`_is_fix_candidate`
         accepts, except threads this run's findings match, the ones the noise
         settings hold back included (:meth:`_claimed_thread_ids`): the
-        reviewer just found those defects again.  It reads the current code with the same read-only tools and
-        answers ``fixed``, ``present`` or ``unsure`` per thread.  Threads
+        reviewer just found those defects again.  It reads the current code
+        with the same read-only tools and answers one of
+        :data:`_FIX_VERDICTS` per thread.  Threads
         answered ``fixed`` with a reason go to ``result.fixed``, and
         :meth:`post_review` resolves them.
+
+        A thread answered by a dispute (:meth:`_standing_dispute`) also has that
+        judged, even if this run's findings match it: the review may have found
+        the defect again without knowing the reason.  It can't be called fixed
+        then.  ``dispute_right`` puts it in ``result.fixed`` too and
+        ``dispute_wrong`` in ``result.rejected``; any other verdict lets the
+        dispute stand.
 
         Fails closed, since a wrongly resolved thread hides a real defect: a
         failed fetch or query, an unusable answer, a missing verdict, or
@@ -4097,10 +5295,14 @@ class PRReviewer:
                 result.persisting,
             )
             ctx = self._trust_context(pr_number)
-            candidates = [
-                t for t in threads
-                if self._is_fix_candidate(t, ctx) and t.thread_id not in claimed
-            ]
+            disputes = {
+                t.thread_id: d for t in threads if (d := self._dispute_to_judge(t, ctx)) is not None
+            }
+            fixable = {
+                t.thread_id for t in threads
+                if t.thread_id not in claimed and self._is_fix_candidate(t, ctx)
+            }
+            candidates = [t for t in threads if t.thread_id in fixable or t.thread_id in disputes]
         except Exception:
             logger.warning(
                 "Failed to read who wrote the review threads for the fix check; "
@@ -4110,7 +5312,7 @@ class PRReviewer:
         if not candidates:
             return
         if shards is None:
-            await self._check_fixed_candidates(result, info, truncated_diff, candidates)
+            await self._check_fixed_candidates(result, info, truncated_diff, candidates, disputes, fixable)
             return
 
         lines = [self._parse_diff_lines(shard_diff) for shard_diff, _ in shards]
@@ -4125,12 +5327,13 @@ class PRReviewer:
         parts = [ReviewResult() for _ in shards]
         share = sum(1 for threads in routed if threads)
         await asyncio.gather(*(
-            self._check_fixed_candidates(part, info, shard_diff, threads, share=share)
+            self._check_fixed_candidates(part, info, shard_diff, threads, disputes, fixable, share=share)
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
         ))
         for part in parts:
             result.fixed.extend(part.fixed)
+            result.rejected.extend(part.rejected)
             self._absorb(result, part)
 
     async def _check_fixed_candidates(
@@ -4139,18 +5342,27 @@ class PRReviewer:
         info: dict[str, str],
         truncated_diff: str,
         candidates: list[ReviewThread],
+        disputes: dict[str, str] | None = None,
+        fixable: set[str] | None = None,
         *,
         share: int = 1,
     ) -> None:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
-        See :meth:`_check_fixed`; fixed threads and usage go to *result*.
-        A session cap resolves nothing and marks the result incomplete.
+        See :meth:`_check_fixed`; settled threads and usage go to *result*.
+        Those not in *fixable* (by default every candidate is) are there for
+        their dispute in *disputes* only.  A session cap resolves nothing and
+        marks the result incomplete.
         """
-        thread_text, shown = self._format_fix_candidates(candidates)
+        disputes = disputes or {}
+        if fixable is None:
+            fixable = {t.thread_id for t in candidates}
+        key = secrets.token_hex(4)
+        thread_text, shown = self._format_fix_candidates(candidates, disputes, key)
         # No title or description: the check needs neither (rule S4).
         prompt = fix_check_prompt(
             fence=self.fence, context=self.context, diff=truncated_diff, threads=thread_text,
+            dispute_key=key,
         )
         try:
             verdicts = self._parse_fix_verdicts(
@@ -4176,7 +5388,8 @@ class PRReviewer:
             where = f"{thread.path}:{thread.line}" if thread.line else thread.path
             title = _extract_thread_title(thread.body or "") or "(untitled)"
             verdict, reason = verdicts.get(idx, ("", ""))
-            if verdict != "fixed":
+            disputed = verdict.startswith("dispute_") and thread.thread_id in disputes
+            if not disputed and (verdict != "fixed" or thread.thread_id not in fixable):
                 logger.info(
                     "Fix check left '%s' in %s open (%s)%s",
                     title, where, verdict or "no verdict",
@@ -4185,12 +5398,13 @@ class PRReviewer:
                 continue
             if not reason:
                 logger.warning(
-                    "Fix check marked '%s' in %s fixed without a reason; "
-                    "leaving it open", title, where,
+                    "Fix check marked '%s' in %s %s without a reason; "
+                    "leaving it open", title, where, verdict,
                 )
                 continue
-            logger.info("Fix check found '%s' in %s fixed: %s", title, where, reason)
-            result.fixed.append(FixedThread(thread=thread, reason=reason))
+            logger.info("Fix check found '%s' in %s %s: %s", title, where, verdict, reason)
+            settled = result.rejected if verdict == "dispute_wrong" else result.fixed
+            settled.append(FixedThread(thread=thread, reason=reason, disputed=disputed))
 
     def _resolve_fixed_threads(
         self,
@@ -4205,8 +5419,8 @@ class PRReviewer:
         entry is looked up again by ID in the freshly fetched *threads* and
         skipped if it is gone, no longer :meth:`_is_fix_candidate` (resolved,
         issue-linked, or reopened after an earlier automatic resolve), matched
-        by one of *findings*, or has replies it did not have when it was
-        checked — someone may have said it is not fixed.
+        by one of *findings* (unless its dispute was found right), or has replies
+        it did not have when it was checked — someone may have said it is not fixed.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -4231,8 +5445,10 @@ class PRReviewer:
             if (
                 thread is None
                 or thread.thread_id in resolved_ids
-                or thread.thread_id in claimed
-                or not self._is_fix_candidate(thread, ctx)
+                or not (
+                    self._dispute_to_judge(thread, ctx) if entry.disputed
+                    else thread.thread_id not in claimed and self._is_fix_candidate(thread, ctx)
+                )
                 or thread.reply_bodies != entry.thread.reply_bodies
             ):
                 logger.info(
@@ -4246,12 +5462,26 @@ class PRReviewer:
                 self.output_policy.reclean(entry.reason.strip()), _FIX_REASON_CHARS,
                 self.output_policy.reclean, one_line=False,
             )
-            reply_body = (
-                f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread "
-                f"was resolved.\n\n{reason}"
-            )
+            # A rightly disputed thread is resolved only when the reviewer is
+            # known: with it unknown, its resolving would count for nothing
+            # (rule S3), so the thread is answered with the reply and left open.
+            leave_open = entry.disputed and ctx.reviewer is None
+            if not entry.disputed:
+                reply_body = (
+                    f"{_AUTO_RESOLVED_MARKER} in the current PR, so this thread "
+                    f"was resolved.\n\n{reason}"
+                )
+            elif not leave_open:
+                reply_body = f"{_DISPUTE_ACCEPTED_MARKER}, so this thread was resolved.\n\n{reason}"
+            else:
+                reply_body = (
+                    f"{_DISPUTE_ACCEPTED_MARKER}, but this thread was left open: Answerable "
+                    "could not tell which account it posts as, so its resolving the thread "
+                    f"would count for nothing. {self.gate.inline_answer_help(resolved=False)}"
+                    f"\n\n{reason}"
+                )
             _check_postable(reply_body)
-            if not self._host.resolve_review_thread(thread.thread_id):
+            if not leave_open and not self._host.resolve_review_thread(thread.thread_id):
                 logger.warning(
                     "Could not resolve fixed thread for '%s' in %s; leaving it open",
                     title, thread.path,
@@ -4265,6 +5495,12 @@ class PRReviewer:
             except Exception:
                 logger.debug("Reply on fixed thread raised", exc_info=True)
                 replied = False
+            if not replied and leave_open:
+                logger.warning(
+                    "Could not reply to the dispute of '%s' in %s; it stands until the next run",
+                    title, thread.path,
+                )
+                continue
             if not replied:
                 # Without the marker reply a later run could not tell that the
                 # reviewer resolved this thread, and would resolve it again
@@ -4283,11 +5519,67 @@ class PRReviewer:
                     )
                 continue
             thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
-            thread.is_resolved = True
-            logger.info("Resolved fixed thread for '%s' in %s", title, thread.path)
             resolved_ids.add(thread.thread_id)
+            if leave_open:
+                logger.info("Accepted the dispute of '%s' in %s; left the thread open", title, thread.path)
+                continue
+            thread.is_resolved = True
+            thread.resolved_by = _REVIEWER_LOGIN
+            logger.info("Resolved fixed thread for '%s' in %s", title, thread.path)
             resolved.append(thread)
         return resolved, unresolvable
+
+    def _reject_disputes(
+        self, pr_number: int, rejected: list[FixedThread], threads: list[ReviewThread],
+    ) -> list[ReviewThread]:
+        """Reply on each *rejected* thread why the code contradicts its dispute,
+        after which that no longer counts as an answer (:meth:`_unanswered_reason`).
+
+        Each is looked up again in the freshly fetched *threads*, as in
+        :meth:`_resolve_fixed_threads`.  Returns the threads replied on; after a
+        failed reply the dispute stands until the next run.
+        """
+        if not rejected:
+            return []
+        by_id = {t.thread_id: t for t in threads}
+        ctx = self._trust_context(pr_number)
+        done: list[ReviewThread] = []
+        for entry in rejected:
+            thread = by_id.get(entry.thread.thread_id)
+            title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
+            if (
+                thread is None
+                or not self._dispute_to_judge(thread, ctx)
+                or thread.reply_bodies != entry.thread.reply_bodies
+            ):
+                logger.info(
+                    "Not replying to the dispute of '%s' in %s — the thread changed since",
+                    title, entry.thread.path,
+                )
+                continue
+            # Built and checked first; the policy's text offers no resolve
+            # that would not count (resolvers = "has-reply").
+            reply_body = self.gate.rejected_reply(clip_chars(
+                self.output_policy.reclean(entry.reason.strip()), _FIX_REASON_CHARS,
+                self.output_policy.reclean, one_line=False,
+            ))
+            _check_postable(reply_body)
+            try:
+                replied = self._host.reply_to_review_comment(
+                    pr_number, thread.comment_id, reply_body,
+                ) is not False
+            except Exception:
+                logger.debug("Reply to a dispute raised", exc_info=True)
+                replied = False
+            if not replied:
+                logger.warning(
+                    "Could not reply to the dispute of '%s' in %s; it stands until the next run",
+                    title, thread.path,
+                )
+                continue
+            thread.add_reply(reply_body, Authorship(author=ctx.reviewer, edited=False))
+            done.append(thread)
+        return done
 
     # ------------------------------------------------------------------
     # Adversarial verification (fresh session)
@@ -4859,16 +6151,20 @@ class PRReviewer:
         valid_lines: dict[str, set[int]],
         summary: str,
         filtered: list[ReviewFinding] | None = None,
+        unreviewed: Unreviewed | None = None,
         *,
         head_sha: str | None = None,
         max_bytes: int = MAX_BODY_BYTES,
+        coverage: Coverage | None = None,
     ) -> dict[str, Any]:
         """Build the GitHub PR Review API payload.
 
         Findings on valid diff lines become inline comments.
         Findings on invalid lines are appended to the review body.
         If *filtered* is non-empty, a note listing issue-tracked findings
-        is appended to the review body.  Every body is within *max_bytes*
+        is appended to the review body, and so is a note naming the files
+        not fully reviewed (*unreviewed* and *coverage*,
+        :func:`_unreviewed_body_note`).  Every body is within *max_bytes*
         UTF-8 bytes (:func:`~answerable.bodies.fit_review_bodies`); overflow
         lines the body cannot hold go to continuation reviews, which
         :meth:`post_review` posts after this one.  With *head_sha* the
@@ -4876,6 +6172,7 @@ class PRReviewer:
         """
         payload, _parts, _fitted = self._review_payloads(
             findings, valid_lines, summary, filtered, head_sha=head_sha, max_bytes=max_bytes,
+            coverage=_unreviewed_body_note(coverage, unreviewed),
         )
         return payload
 
@@ -5004,7 +6301,7 @@ class PRReviewer:
     # Disputed finding → issue escalation
     # ------------------------------------------------------------------
 
-    # Markers ``_thread_disputes_finding`` looks for in the last reply of a
+    # Phrases ``_thread_disputes_finding`` looks for in the last reply of a
     # review thread.  The active marker is imported from ``answerable.markers``
     # so the two sites cannot drift; the legacy ``bug`` phrasing covers threads
     # closed under the older wording before the marker was renamed.
@@ -5014,30 +6311,36 @@ class PRReviewer:
     )
 
     @classmethod
-    def _thread_disputes_finding(cls, thread: ReviewThread) -> bool:
-        """Return ``True`` if the thread's last reply is a "Could not prove" verdict.
+    def _is_disagreement(cls, body: str) -> bool:
+        """Whether a line of *body* starts with a "Could not prove" verdict, as
+        an answer has to (:func:`_read_reply`)."""
+        return any(_tool_phrase(line) in cls._DISAGREEMENT_MARKERS for line in _prose_lines(body))
 
-        A reply that starts like one of the reviewer's own replies — "defect
-        persists", "resolved automatically" (:data:`_REVIEWER_REPLY_MARKERS`)
-        or "Tracked in #N" (:func:`~answerable.answers.is_tracked_reply`) —
-        never is, whoever wrote it: the first two hold the model's words,
-        which may quote the phrase.
+    def _thread_disputes_finding(self, thread: ReviewThread, ctx: TrustContext | None = None) -> bool:
+        """Return ``True`` if the thread's newest reply that counts is a "Could
+        not prove" verdict (:meth:`_is_disagreement`).
+
+        Newest first, a note of the reviewer's (:meth:`_is_reviewer_note`,
+        an unread permission counting as none) ends the search: the
+        reviewer has had its say since.  Anyone else's copy of one is never
+        the verdict: the notes hold the model's words, which may quote the
+        phrase.  Otherwise the first reply that counts
+        (:meth:`~answerable.answers.CanAnswer.counts`: its author can answer,
+        and so does anyone else who edited it) decides: the issue opened for
+        it would answer the finding, and anyone can comment.  If that can't
+        be read, the thread isn't disputed.
         """
-        if not thread.reply_bodies:
+        if not any(self._is_disagreement(body) for body, _ in thread.replies()):
             return False
-        last = thread.reply_bodies[-1]
-        if not isinstance(last, str) or last.startswith(_REVIEWER_REPLY_MARKERS) or is_tracked_reply(last):
-            return False
-        return any(marker in last for marker in cls._DISAGREEMENT_MARKERS)
-
-    def _dispute_counts(self, thread: ReviewThread) -> bool:
-        """Whether *thread*'s last reply disputes its finding
-        (:meth:`_thread_disputes_finding`) and its author counts
-        (``answer_authors``, :class:`~answerable.answers.AnswerAuthors`)."""
-        if not self._thread_disputes_finding(thread):
-            return False
-        by = thread.reply_authorship(len(thread.reply_bodies or []) - 1)
-        return self._answer_authors().counts(by)
+        ctx = self._ctx_or_any(ctx)
+        for body, by, login in reversed(_replies_with_logins(thread)):
+            if body.startswith(_REVIEWER_NOTE_MARKERS):
+                if self._is_reviewer_note(body, by, ctx, strict=False, login=login):
+                    return False
+                continue
+            if self._answerers.counts(by):
+                return self._is_disagreement(body)
+        return False
 
     def _escalates(
         self, finding: ReviewFinding, thread: ReviewThread, ctx: TrustContext,
@@ -5047,20 +6350,31 @@ class PRReviewer:
         raised again.
 
         *thread* is one of the reviewer's own (:meth:`_is_own_thread`) and
-        open, its last reply disputes the finding and counts
-        (:meth:`_dispute_counts`), and no link that holds the finding tracks
-        it (:meth:`_link_holds`: for a bug, only the reviewer's own "Tracked
-        in #N" reply, as after an escalation).  On an outdated thread only a
-        ``bug`` (by :func:`~answerable.policy.gate_severity`) is escalated:
+        open, its newest reply that counts disputes the finding
+        (:meth:`_thread_disputes_finding`), and no link that holds the
+        finding tracks it (:meth:`_link_holds`).  On an outdated thread only
+        a ``bug`` (by :func:`~answerable.policy.gate_severity`) is escalated:
         it is the only finding raised again there
-        (:meth:`_should_raise_again`).
+        (:meth:`_should_raise_again`).  Never on a thread whose dispute this
+        run's fix check judged (:attr:`_judged_threads`): the reviewer's
+        verdict on it settles it.
+
+        A bug found again on the reviewer's own resolved thread whose
+        rejection someone who can answer overruled by resolving it
+        (:meth:`_overruled_rejection`) is escalated too, so that the hold
+        rests on the issue and the reviewer's "Tracked in #N" reply; if
+        that fails, the thread is reopened.
         """
+        if thread.thread_id in self._judged_threads:
+            return False
+        if self._overruled_rejection(finding, thread, ctx):
+            return True
         return (
             self._is_own_thread(thread, ctx)
             and not thread.is_resolved
             and not (thread.is_outdated and gate_severity(finding) != "bug")
-            and self._dispute_counts(thread)
             and not self._link_holds(finding, thread, ctx)
+            and self._thread_disputes_finding(thread, ctx)
         )
 
     def _create_issue_for_disputed_finding(
@@ -5076,7 +6390,7 @@ class PRReviewer:
         """
         policy = self.output_policy
         title = clip_chars(
-            "AI Review: " + policy.reclean(finding.title, True),
+            f"{_ISSUE_TITLE_PREFIX} " + policy.reclean(finding.title, True),
             _ISSUE_TITLE_CHARS - 2, policy.reclean, one_line=True,
         )
         head = (
@@ -5111,7 +6425,7 @@ class PRReviewer:
         _check_postable(title)
         _check_postable(body)
         return self._host.create_issue(
-            title, body, labels=["ai-review", finding.severity],
+            title, body, labels=[_ISSUE_LABEL, finding.severity],
         )
 
     def _handle_disagreements(
@@ -5119,16 +6433,19 @@ class PRReviewer:
         pr_number: int,
         findings: list[ReviewFinding],
         threads: list[ReviewThread] | None = None,
+        matches: dict[int, ReviewThread] | None = None,
+        judged: Iterable[str] | None = None,
     ) -> tuple[list[ReviewFinding], list[ReviewFinding]]:
         """Escalate findings a thread reply previously disputed.
 
-        For each finding whose matching thread — one of the reviewer's own
-        (:meth:`_own_threads`), open — ends with a "Could not prove" reply
-        that counts (:meth:`_dispute_counts`, and no issue link from a reply
-        that may suppress a finding), file an ``ai-review`` issue, or reuse
-        an open issue that tracks the finding
-        (:class:`~answerable.tracking.IssueTracker`), and reply ``Tracked in
-        #N``.  On an outdated thread only a ``bug`` (by
+        For each finding paired with one of the reviewer's own threads
+        (:meth:`_match_findings_to_threads`) that escalates it
+        (:meth:`_escalates`: open, its newest reply that counts is a "Could
+        not prove" verdict, and no link that holds the finding tracks it; or
+        resolved after a rejection that someone who can answer overruled),
+        file an ``ai-review`` issue, or reuse an open issue that tracks the
+        finding (:class:`~answerable.tracking.IssueTracker`), and reply
+        ``Tracked in #N``.  On an outdated thread only a ``bug`` (by
         :func:`~answerable.policy.gate_severity`) is escalated: it is the only
         finding raised again there (:meth:`_should_raise_again`), and
         anything else found there is skipped.  Returns ``(remaining,
@@ -5137,7 +6454,11 @@ class PRReviewer:
         issue cannot be filed stays in *remaining*, and posting sorts it as it
         would without the dispute (:meth:`_categorize_by_thread_state` with
         ``escalation_tried``): on an outdated thread a bug gets the "defect
-        persists" reply.
+        persists" reply, and an overruled rejection reopens its thread.
+
+        Not on the *judged* threads, whose dispute the fix check has settled
+        (nor on :attr:`_judged_threads`): if posting that failed, the next
+        run retries it, which an issue would stop.
 
         If *threads* is ``None`` the helper fetches them itself; callers that
         already hold a parsed list (e.g. :meth:`post_review`) pass it in to
@@ -5155,16 +6476,22 @@ class PRReviewer:
             return findings, []
 
         ctx = self._trust_context(pr_number)
-        own = self._own_threads(pr_number, threads)
-        if not own:
+        if not self._own_threads(pr_number, threads):
             return findings, []
         tracker = self._issue_tracker(pr_number)
+        settled = frozenset(judged or ()) | self._judged_threads
         escalated: list[ReviewFinding] = []
         remaining: list[ReviewFinding] = []
+        if matches is None:
+            matches = self._match_findings_to_threads(findings, threads, ctx)
 
         for finding in findings:
-            thread = self._match_finding_to_thread(finding, own)
-            if thread is None or not self._escalates(finding, thread, ctx):
+            thread = matches.get(id(finding))
+            if (
+                thread is None
+                or thread.thread_id in settled
+                or not self._escalates(finding, thread, ctx)
+            ):
                 remaining.append(finding)
             elif self._escalate(pr_number, finding, thread, ctx, tracker):
                 escalated.append(finding)
@@ -5319,6 +6646,8 @@ class PRReviewer:
         suppressed: list[ReviewFinding] | None = None,
         disputed_matches: list[DuplicateFinding] | None = None,
         duplicates: list[DuplicateFinding] | None = None,
+        unreviewed: Unreviewed | None = None,
+        rejected: list[FixedThread] | None = None,
     ) -> PostReviewResult:
         """Post an inline review on the PR.
 
@@ -5349,7 +6678,8 @@ class PRReviewer:
         the thread is gone or holds it back no longer, filtered if an open
         issue tracks it — and otherwise its thread gets a "defect persists"
         reply and is unresolved if resolved, exactly like a ``reopen`` from
-        :meth:`_categorize_by_thread_state`.  One reply per thread.  An
+        :meth:`_categorize_by_thread_state`.  One reply per thread.  A bug
+        whose thread can't be reopened is posted as a new comment.  An
         entry whose thread a reply disputed since the dedupe session saw it
         is escalated to an issue first, as a *disputed_matches* entry is.
 
@@ -5366,10 +6696,14 @@ class PRReviewer:
         thread does not; it is skipped otherwise.
 
         *fixed* (from :attr:`ReviewResult.fixed`) are open threads the fix
-        check found fixed; each still eligible is resolved with a reply saying
-        why (:meth:`_resolve_fixed_threads`).  No thread that one of
-        *findings* or *suppressed* (the findings of
-        :attr:`ReviewResult.suppressed`) matches is resolved.
+        check found fixed or rightly disputed; each still eligible is
+        resolved with a reply saying why (:meth:`_resolve_fixed_threads`).
+        No thread that one of *findings* or *suppressed* (the findings of
+        :attr:`ReviewResult.suppressed`) matches is resolved as fixed.
+        *rejected* (from :attr:`ReviewResult.rejected`) are those whose
+        dispute the code contradicts; each gets a reply
+        (:meth:`_reject_disputes`).  A dispute judged either way escalates
+        nothing in this run (:meth:`_escalates`).
 
         After the thread checks, at most ``max_findings`` new findings are
         posted (:meth:`~answerable.noise.NoisePolicy.cap`); the rest are
@@ -5388,14 +6722,21 @@ class PRReviewer:
         *complete* (:attr:`ReviewResult.complete`) is recorded in it, and
         ``None`` records ``complete=0``.  *coverage* (:attr:`ReviewResult.coverage`)
         adds a "Not reviewed" line naming the files the review did not read.
+        *unreviewed* (from :attr:`ReviewResult.unreviewed`) is named in the
+        review body if a review is posted; it never causes one
+        (:func:`_unreviewed_body_note`).
 
         Returns a :class:`PostReviewResult` describing what was posted,
         flagged as persisting on a resolved thread, filtered (tracked by
         issues), skipped (existing threads), and resolved as fixed.
         """
         self.partly_posted = None
+        judged = frozenset(
+            entry.thread.thread_id for entry in [*(fixed or []), *(rejected or [])] if entry.disputed
+        )
+        self._judged_threads = judged
         if (
-            not findings and not persisting and not fixed and not disputed_matches
+            not findings and not persisting and not fixed and not rejected and not disputed_matches
             and not any(self.gate.blocks_finding(d.finding) for d in duplicates or [])
         ):
             # Nothing to post, so a failed thread read must not fail the run.
@@ -5409,14 +6750,17 @@ class PRReviewer:
         # When no diff was provided at all (None), treat all lines as valid.
         # But if a diff WAS provided (even empty string) and parsed to empty
         # (e.g., binary diff), leave valid_lines empty so findings go to overflow.
-        if diff is None and not valid_lines and findings:
-            for f in findings:
+        if diff is None and not valid_lines:
+            for f in [*findings, *(p.finding for p in persisting or [])]:
                 valid_lines.setdefault(f.file, set()).add(f.line)
 
         # Fetch and parse PR review threads once — both the disagreement
         # handler and the thread-state categorizer consume them.
         raw_threads = self._host.get_pr_review_threads(pr_number)
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
+        # Made once, from every finding, before the steps below take some out;
+        # only the reviewer's own threads are paired (D6).
+        matches = self._match_findings_to_threads(findings, threads, self._trust_context(pr_number))
 
         # A disputed match whose thread no longer ends with its dispute is
         # rechecked as a persisting one.
@@ -5444,6 +6788,7 @@ class PRReviewer:
         resolved, unresolvable = self._resolve_fixed_threads(
             pr_number, fixed or [], threads, [*findings, *(suppressed or [])],
         )
+        contradicted = self._reject_disputes(pr_number, rejected or [], threads)
 
         # Escalate findings a thread reply previously disputed BEFORE filtering
         # by issue tracking.  If a finding's matching thread already has a
@@ -5453,14 +6798,15 @@ class PRReviewer:
         # escalation first lets the reviewer post `Tracked in #N` on the
         # thread (reusing the existing issue) before the filter removes it.
         findings, disputed = self._handle_disagreements(
-            pr_number, findings, threads=threads,
+            pr_number, findings, threads=threads, matches=matches,
+            judged=judged,
         )
         # What has gone out by now, should a later step raise: the issues
         # filed and the "Tracked in #N" replies.  _escalate_matched adds to
         # the same list as it goes.  Cleared again when posting succeeds.
         self.partly_posted = PostReviewResult(
             posted=[], reopened=[], filtered=[], skipped=[], disputed=disputed,
-            resolved=resolved, unresolvable=unresolvable,
+            resolved=resolved, unresolvable=unresolvable, rejected=contradicted,
         )
         # The findings the dedupe session tied to a disputed thread, by then
         # rechecked against the threads as they are now, and the persisting
@@ -5480,7 +6826,7 @@ class PRReviewer:
         # Categorize remaining findings by review thread state
         if findings:
             new_findings, skip, reopen = self._categorize_by_thread_state(
-                pr_number, findings, threads=threads, escalation_tried=True,
+                pr_number, findings, threads=threads, matches=matches, escalation_tried=True,
             )
         else:
             new_findings, skip, reopen = [], [], []
@@ -5534,20 +6880,23 @@ class PRReviewer:
             return PostReviewResult(
                 posted=[], reopened=[], filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable, audited=audited,
+                unresolvable=unresolvable, rejected=contradicted, audited=audited,
             )
 
-        # Reply on, and unresolve, resolved threads where the defect persists.
+        # Reply on, and unresolve, resolved threads where the defect persists;
+        # a finding whose thread GitHub refused to reopen is posted instead.
         reopened_findings: list[ReviewFinding] = []
         try:
             for finding, thread in planned:
-                self._reopen_thread(pr_number, finding, thread)
-                reopened_findings.append(finding)
+                if self._reopen_thread(pr_number, finding, thread):
+                    reopened_findings.append(finding)
+                else:
+                    new_findings.append(finding)
         except Exception:
             self.partly_posted = PostReviewResult(
                 posted=[], reopened=reopened_findings, filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved, unresolvable=unresolvable,
-                audited=audited,
+                rejected=contradicted, audited=audited,
             )
             raise
 
@@ -5558,7 +6907,7 @@ class PRReviewer:
                 posted=[], reopened=reopened_findings,
                 filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved,
-                unresolvable=unresolvable, audited=audited,
+                unresolvable=unresolvable, rejected=contradicted, audited=audited,
             )
 
         new_findings, capped = self.noise.cap(new_findings)
@@ -5578,14 +6927,17 @@ class PRReviewer:
                     pr_number, diff, head_sha, complete=complete is True, tracked=tracked,
                     capped=bool(capped),
                 ),
-                coverage=_coverage_note(coverage) + _capped_note(len(capped), self.noise.max_findings),
+                coverage=(
+                    _unreviewed_body_note(coverage, unreviewed)
+                    + _capped_note(len(capped), self.noise.max_findings)
+                ),
                 sent=sent,
             )
         except Exception as exc:
             self.partly_posted = PostReviewResult(
                 posted=sent, reopened=reopened_findings, filtered=filtered, skipped=skip,
-                disputed=disputed, resolved=resolved, unresolvable=unresolvable, capped=capped,
-                audited=audited,
+                disputed=disputed, resolved=resolved, unresolvable=unresolvable,
+                rejected=contradicted, capped=capped, audited=audited,
             )
             if sent:
                 logger.warning(
@@ -5601,7 +6953,7 @@ class PRReviewer:
             posted=new_findings, reopened=reopened_findings,
             filtered=filtered, skipped=skip,
             disputed=disputed, resolved=resolved,
-            unresolvable=unresolvable, capped=capped, audited=audited,
+            unresolvable=unresolvable, rejected=contradicted, capped=capped, audited=audited,
         )
 
     def _review_stamp(
@@ -5890,44 +7242,171 @@ class PRReviewer:
     # Reply-coverage audit (read-only, makes no model call)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_unreplied_ai_thread(thread: ReviewThread) -> bool:
-        """Return ``True`` if *thread* is an open AI finding awaiting a reply.
+    def _can_answer(self, login: str, *, unread: bool | None = None) -> bool:
+        """Return ``True`` if *login* may answer a finding.
 
-        A resolved thread is exempt.  An open thread counts as unreplied when
-        either:
-
-        * its *last* reply is the reviewer's own "defect persists" reply
-          (:data:`_DEFECT_PERSISTS_MARKER`) — the reviewer reopened it, on its
-          own thread or anyone else's, or raised it again on an outdated
-          thread, and nobody has answered since; or
-        * its *last* reply is the reviewer's own "resolved automatically" reply
-          (:data:`_AUTO_RESOLVED_MARKER`) — the reviewer resolved it as fixed,
-          someone unresolved it again, and nobody has said why; or
-        * it is not outdated (an outdated thread is exempt: a
-          comment-remediation run does not act on it), its root matches
-          :data:`_AI_FINDING_RE` (an icon + bold title the reviewer emits) and
-          it carries no reply.
-
-        The last reply is checked before the outdated exemption, so a defect
-        raised again on an outdated thread must be answered.  The reviewer's
-        own replies must not count as the answer; a reply that only looks
-        like one also leaves the thread unanswered, the strict side.  A root
-        that starts like one of those replies is one left behind when
-        someone deleted the thread's root, and counts as that last reply.
+        0.3.0's ``_can_answer``, now the run's
+        :class:`~answerable.answers.CanAnswer`: write or admin access, as
+        GitHub reports it (the author association on a comment doesn't say),
+        or a bot listed in ``trusted-bots``.  Each person is looked up once
+        per run.  With *unread* ``None`` a failed lookup raises
+        :class:`~answerable.github.GitHubError`, so the gate fails closed;
+        otherwise *unread* is what to assume then, whichever leaves the
+        finding in sight.
         """
+        if unread is None:
+            return self._answerers(login, strict=False, raises=True)
+        return self._answerers(login, strict=unread)
+
+    def _resolver_counts(
+        self, thread: ReviewThread, *, unread: bool | None = None, ctx: TrustContext | None = None,
+    ) -> bool:
+        """Whether resolved *thread* was resolved by someone whose resolving it
+        counts: the reviewer, or someone who may answer
+        (:meth:`_resolver_answers`; *unread* as in :meth:`_can_answer`)."""
+        return self._resolver_answers(
+            thread, self._ctx_or_any(ctx), strict=bool(unread), raises=unread is None,
+        )
+
+    def _is_audited(self, thread: ReviewThread) -> bool:
+        """Whether *thread* is the reviewer's to audit.
+
+        Its root is shaped like a finding (:data:`_AI_FINDING_RE`), whoever
+        wrote it, or its root or any reply, by anyone, starts like one of
+        the reviewer's notes (:data:`_COPY_RESET_MARKERS`): the reviewer
+        reopened it, or someone posted a copy of a note, which needs an
+        answer all the same.  The note may be the first comment left, if
+        whoever started the thread deleted theirs.
+        """
+        return _AI_FINDING_RE.match(thread.body or "") is not None or any(
+            body.startswith(_COPY_RESET_MARKERS)
+            for body in [thread.body or "", *(body for body, _ in thread.replies())]
+        )
+
+    def _resolved_on_own_note(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether the reviewer resolved *thread* right after its own "resolved
+        automatically" or "dispute accepted" note: that note, the reviewer's
+        own and unedited, is the last reply, and GitHub names the reviewer as
+        who resolved it.  Under ``resolvers = "has-reply"`` that resolve
+        answers the thread (:meth:`_unanswered_reason`)."""
+        replies = thread.replies()
+        if not thread.is_resolved or not replies:
+            return False
+        body, by = replies[-1]
+        if not body.startswith((_AUTO_RESOLVED_MARKER, _DISPUTE_ACCEPTED_MARKER)):
+            return False
+        if not ctx.is_reviewer_item(by):
+            return False
+        return thread.resolved_by == _REVIEWER_LOGIN or ctx.is_reviewer(thread.resolver)
+
+    def _resolver_reason(self, thread: ReviewThread) -> str:
+        """Why resolving *thread* did not answer it (:meth:`_unanswered_reason`)."""
+        resolver = thread.resolver
+        login = thread.resolved_by or (resolver.login if resolver is not None else "")
+        if not login:
+            return "It is resolved, but GitHub doesn't say by whom."
+        if login.endswith("[bot]") or (resolver is not None and resolver.is_bot):
+            return f"@{login} resolved it; bots count only if listed in trusted-bots."
+        if self._answerers.unread(resolver if resolver is not None else login) == "budget":
+            return _budget_reason(login)
+        return f"@{login} resolved it but doesn't have write access to this repository."
+
+    def _uncounted_reason(self, by: Authorship, login: str) -> str:
+        """Why a reply by *login* (written *by*) that states an answer does not
+        count (:meth:`_unanswered_reason`)."""
+        who = f"@{login or 'ghost'}"  # GitHub's name for a deleted account
+        author: Actor | str = by.author if by.author is not None else login
+        if not self._answerers(author, strict=False):
+            if _is_bot_item(by, login):
+                return f"{who} stated an answer; bots count only if listed in trusted-bots."
+            if self._answerers.unread(author) == "budget":
+                return _budget_reason(login or "ghost")
+            return f"{who} stated an answer but doesn't have write access to this repository."
+        editor = f"@{by.editor.login}" if by.editor is not None else "someone GitHub doesn't name"
+        return (
+            f"{who} stated an answer, but {editor} edited it; an edit counts only by someone "
+            "with write access to this repository."
+        )
+
+    def _unanswered_reason(self, thread: ReviewThread, ctx: TrustContext | None = None) -> str | None:
+        """Say why *thread*, if it is the reviewer's to audit
+        (:meth:`_is_audited`), is unanswered.
+
+        ``None`` means it is answered, or not the reviewer's.  Being outdated
+        doesn't answer a thread.
+
+        Resolving it does, by the reviewer or someone who can answer
+        (:meth:`_resolver_answers`); under ``resolvers = "has-reply"`` only
+        with an answer among its replies too, or when the reviewer resolved
+        it right after its own "resolved automatically" or "dispute accepted"
+        note (:meth:`_resolved_on_own_note`).  Otherwise the newest reply
+        that decides: one that starts like one of the reviewer's notes
+        (:data:`_COPY_RESET_MARKERS`), whoever posted it, after which the
+        thread needs an answer again; an answer (:func:`_read_reply`) that
+        counts (:meth:`_reply_answers`); or a "reopened" by someone who can
+        answer or whose permission is unread (:meth:`_takes`).  Anything else
+        is skipped, so a "thanks" doesn't undo an answer, nor does a reply by
+        someone who can't answer, nor the reviewer's own "Tracked in #N"
+        reply (the dispute before it may answer).  A root that starts like
+        one of the notes (whoever started the thread deleted their comment)
+        is the oldest entry: with no reply deciding, the thread needs an
+        answer.  A permission lookup that fails raises
+        :class:`~answerable.github.GitHubError`, so the gate fails closed.
+        """
+        if not self._is_audited(thread):
+            return None
+        ctx = self._ctx_or_any(ctx)
+        why = ""
         if thread.is_resolved:
-            return False
-        replies = [r for r in thread.reply_bodies or [] if isinstance(r, str)]
-        if not replies and (thread.body or "").startswith(_REVIEWER_REPLY_MARKERS):
-            return True
-        if replies:
-            return replies[-1].startswith(
-                (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER),
-            )
-        if thread.is_outdated:
-            return False
-        return _AI_FINDING_RE.match(thread.body or "") is not None
+            if self._resolver_answers(thread, ctx, strict=False, raises=True):
+                if self.gate.resolve_answers or self._resolved_on_own_note(thread, ctx):
+                    return None
+                why = "It is resolved, but no reply answers it."
+            else:
+                why = self._resolver_reason(thread)
+
+        vague = ""  # what to say if no reply came close to an answer
+        for body, by, login in reversed(_replies_with_logins(thread)):
+            who = f"@{login or 'ghost'}"  # GitHub's name for a deleted account
+            if body.startswith(_COPY_RESET_MARKERS):
+                if not (ctx.is_reviewer_item(by) or _is_bot_item(by, login)):
+                    return why or vague or f"{who} posted a copy of the reviewer's note; answer again."
+                if body.startswith(_DISPUTE_REJECTED_MARKER):
+                    return why or vague or self.gate.rejected_reason()
+                return why or vague or (
+                    "The reviewer found it again, or resolved it and someone "
+                    "unresolved it, after the last answer."
+                )
+            if ctx.is_reviewer_item(by) and is_tracked_reply(body):
+                continue
+            said = _read_reply(body)
+            if said == REPLY_ANSWERS:
+                if self._reply_answers(body, by, ctx, raises=True):
+                    return None
+                why = why or self._uncounted_reason(by, login)
+            elif said == REPLY_REOPENS:
+                if self._takes(by, login, raises=True):
+                    return why or vague or f"{who} reopened it."
+            elif said == REPLY_NO_ANSWER:
+                vague = vague or f"The latest reply, by {who}, has no line that starts with an answer."
+            elif not why:
+                why = {
+                    REPLY_UNFINISHED: (
+                        f"{who}'s reply says it is fixed, but a question mark or a word after that "
+                        "(such as not, once, will or reverted) makes it read as unfinished. If the "
+                        "fix has landed, move the explanation to a line of its own."
+                    ),
+                    REPLY_NO_COMMIT: (
+                        f"{who}'s reply starts like a fix but names no commit, pull request or "
+                        "URL. Push the fix first, then name its commit."
+                    ),
+                    REPLY_NO_REASON: (
+                        f"{who} disputed it without a colon and a reason of at least two words, "
+                        "or in a question."
+                    ),
+                    REPLY_NO_ISSUE: f"{who} said it is tracked but named no issue.",
+                }[said]
+        return why or vague or "No one has replied."
 
     def _union_overflow_findings(
         self, pr_number: int, review_bodies: list[str] | None = None,
@@ -5983,14 +7462,14 @@ class PRReviewer:
         that do not (:class:`~answerable.policy.GatePolicy`).  Makes no model
         call and posts nothing.
 
-        * **Inline** — AI review threads :meth:`_thread_unanswered` accepts,
-          judged by :meth:`_thread_gate_facts`.
+        * **Inline** — AI review threads with an :meth:`_unanswered_reason`
+          (kept in ``inline_notes``), judged by :meth:`_thread_gate_facts`.
         * **Overflow** — the union of findings across every review body carrying
           an overflow block (:func:`_merge_overflow_blocks`) whose
           ``of-<hash>`` fingerprint — current or legacy, per
           :func:`_acking_handles` — is absent from the acknowledgement roll-up
-          (:func:`_parse_overflow_ack` over the PR comments whose authors count,
-          :class:`~answerable.answers.AnswerAuthors`).
+          (:func:`_parse_overflow_ack` over the PR comments that count,
+          :meth:`~answerable.answers.CanAnswer.counts`).
 
         It also lists tampering with the reviewer's own reviews and comments
         (:meth:`_tampering`), the other open pull requests at the same
@@ -6023,8 +7502,10 @@ class PRReviewer:
         threads = self._parse_review_threads(raw_threads) if raw_threads else []
         audit = UnrepliedComments()
         for thread in threads:
-            if not self._thread_unanswered(thread, ctx, authors):
+            reason = self._unanswered_reason(thread, ctx)
+            if reason is None:
                 continue
+            audit.inline_notes[thread.thread_id] = reason
             severity, pre = self._thread_gate_facts(thread, ctx)
             if self.gate.blocks(severity, pre_existing=pre):
                 audit.inline.append(thread)
@@ -6033,7 +7514,15 @@ class PRReviewer:
 
         reviews = self._gate_reviews(pr_number)
         comments = self._gate_comments(pr_number)
-        counted = [c.body for c in comments if authors.counts(c.by)]
+        counted: list[str] = []
+        uncounted: list[str] = []
+        for comment in comments:
+            # A comment without the marker answers nothing, whoever wrote it,
+            # so only the authors of those with it are looked up.
+            if _OVERFLOW_ACK_SENTINEL not in comment.body or authors.counts(comment.by, raises=True):
+                counted.append(comment.body)
+            else:
+                uncounted.append(comment.body)
         acked = _parse_overflow_ack(counted)
         unanswered: list[tuple[OverflowFinding, bool]] = []
         others_block = False
@@ -6053,8 +7542,7 @@ class PRReviewer:
         if details:
             audit.overflow_notes = self._overflow_ack_notes(
                 pr_number, unanswered, counted,
-                [r.body for r in reviews],
-                uncounted=[c.body for c in comments if not authors.counts(c.by)],
+                [r.body for r in reviews], uncounted=uncounted,
             )
             audit.tampering = self._tampering(pr_number, reviews, raw_threads, comments)
             audit.other_marker_writers = self._other_marker_writers(
@@ -6151,79 +7639,43 @@ class PRReviewer:
         pairs.extend((f, tag) for f, tag in others if _overflow_merge_key(f) not in held)
         return sorted(pairs, key=lambda pair: (pair[0].file, pair[0].line, pair[0].fingerprint, pair[0].title))
 
-    def _answer_authors(self) -> AnswerAuthors:
-        """Whose replies count as answers (setting ``answer_authors``), for the run."""
-        if self._authors is None:
-            self._authors = AnswerAuthors(
-                self.gate.answer_authors, bot=self.gate.bot_login,
-                has_push=self._host.get_push_permission,
-            )
-        return self._authors
+    def _answer_authors(self) -> CanAnswer:
+        """Who can answer a finding, for the run (:class:`~answerable.answers.CanAnswer`)."""
+        return self._answerers
 
-    @staticmethod
     def _reply_answers(
-        body: str, by: Authorship, ctx: TrustContext, authors: AnswerAuthors,
+        self, body: str, by: Authorship, ctx: TrustContext, authors: CanAnswer | None = None,
+        *, raises: bool = False,
     ) -> bool:
-        """Whether a reply on a finding's thread answers it.
+        """Whether a reply on a finding's thread answers it (part A3 of the
+        replies check, :meth:`_unanswered_reason`).
 
-        The reviewer's "defect persists" and "resolved automatically" replies
-        never do, whoever wrote them; its own "Tracked in #N" reply always
-        does; any other counts when its author does (``answer_authors``).
+        It states an answer (:func:`_read_reply`) and counts
+        (:meth:`~answerable.answers.CanAnswer.counts`: its author can answer,
+        and so does anyone else who edited it; an unread permission does
+        not).  A reply that starts like one of the reviewer's notes
+        (:data:`_COPY_RESET_MARKERS`) never answers, whoever wrote it, and
+        neither does the reviewer's own "Tracked in #N" reply: in 0.3.0 the
+        dispute before it answers, not the escalation.  *authors* is the
+        run's :class:`~answerable.answers.CanAnswer`; *raises* makes a failed
+        lookup raise :class:`~answerable.github.GitHubError` (the replies
+        check).
         """
-        if body.startswith(_REVIEWER_REPLY_MARKERS):
+        if body.startswith(_COPY_RESET_MARKERS):
             return False
-        if is_tracked_reply(body) and ctx.is_reviewer_item(by):
-            return True
-        return authors.counts(by)
+        if ctx.is_reviewer_item(by) and is_tracked_reply(body):
+            return False
+        if _read_reply(body) != REPLY_ANSWERS:
+            return False
+        return (authors or self._answerers).counts(by, raises=raises)
 
     def _thread_unanswered(
-        self, thread: ReviewThread, ctx: TrustContext, authors: AnswerAuthors,
+        self, thread: ReviewThread, ctx: TrustContext, authors: CanAnswer | None = None,
     ) -> bool:
-        """Whether *thread* is a finding that still needs an answer.
-
-        An answer is a reply that counts (:meth:`_reply_answers`) after the
-        last reply that starts like the reviewer's "defect persists" or
-        "resolved automatically" reply, whoever wrote it (the strict side),
-        or after the root when there is none; a later reply that does not
-        count does not undo it.  A root that starts like one of those
-        replies is such a reply: one left behind when someone deleted the
-        thread's root, so the thread still needs an answer after it.  With
-        the defaults (``resolvers`` and ``answer_authors`` both ``any``)
-        this is :meth:`_is_unreplied_ai_thread`.
-
-        * A resolved thread is answered, except under ``resolvers =
-          "has-reply"``: then a finding's thread needs an answer, unless its
-          last reply is the reviewer's own "resolved automatically" reply and
-          the reviewer resolved it (or GitHub does not say who did).
-        * An open thread with one of those replies needs an answer, finding
-          or not, outdated or not.
-        * Otherwise an open thread whose root is a finding
-          (:data:`_AI_FINDING_RE`) needs one, unless it is outdated and
-          ``resolvers`` is ``any``.
-        """
-        replies = [
-            (body, thread.reply_authorship(i))
-            for i, body in enumerate(thread.reply_bodies or []) if isinstance(body, str)
-        ]
-        last_marker = -1
-        for index, (body, _by) in enumerate(replies):
-            if body.startswith(_REVIEWER_REPLY_MARKERS):
-                last_marker = index
-        answered = any(
-            self._reply_answers(body, by, ctx, authors) for body, by in replies[last_marker + 1:]
-        )
-        is_finding = _AI_FINDING_RE.match(thread.body or "") is not None
-        marked = last_marker >= 0 or (thread.body or "").startswith(_REVIEWER_REPLY_MARKERS)
-        has_reply = self.gate.resolvers == "has-reply"
-        if thread.is_resolved:
-            if not has_reply or not (is_finding or marked):
-                return False
-            return not (answered or self._resolved_by_reviewer(thread, replies, ctx))
-        if marked:
-            return not answered
-        if answered or not is_finding:
-            return False
-        return has_reply or not thread.is_outdated
+        """Whether *thread* is a finding that still needs an answer: it has an
+        :meth:`_unanswered_reason`.  *authors* is the run's
+        :class:`~answerable.answers.CanAnswer`, which that reads anyway."""
+        return self._unanswered_reason(thread, ctx) is not None
 
     @staticmethod
     def _resolved_by_reviewer(
@@ -6462,13 +7914,17 @@ class PRReviewer:
     ) -> dict[str, str]:
         """Say why acknowledgements written for *unanswered* findings did not count.
 
-        Six mistakes are worth naming, because the roll-up gives no feedback
-        of its own: its plain fix is followed by a word that makes it read as
-        unfinished (:data:`ACK_FIX_HELD_BACK`); the handle sits only on a line
-        copied from the review, which reads as the finding itself
-        (:data:`ACK_PASTED_FINDING`); on a roll-up
-        line that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another handle on a verdict
-        line, where only the first is counted (:data:`ACK_NOT_FIRST`); or the
+        *uncounted* are roll-ups whose authors may not answer (write or admin
+        access, or a trusted bot), or whose permission was not read, or that
+        someone else edited; a valid acknowledgement in one is named first
+        (:data:`ACK_NO_WRITE`).  Six mistakes are worth naming too, because
+        the roll-up gives no feedback of its own: its plain fix is followed by
+        a word that makes it read as unfinished (:data:`ACK_FIX_HELD_BACK`);
+        the handle sits only on a line copied from the review, which reads as
+        the finding itself (:data:`ACK_PASTED_FINDING`); on a roll-up line
+        that has no verdict (:data:`ACK_WITHOUT_VERDICT`); it follows another
+        handle on a verdict line, where only the first is counted
+        (:data:`ACK_NOT_FIRST`); or the
         roll-up was submitted as a review rather than as a PR comment
         (:data:`ACK_IN_REVIEW`) — a review re-runs the gate, so it is a natural
         place to answer, but only comments are read; or a verdict line was
@@ -6477,10 +7933,6 @@ class PRReviewer:
         reason that applies wins.  The reviewer's own review
         bodies, the ones carrying an overflow block, are never taken for an
         acknowledgement.  Reads only, and only when something is unanswered.
-
-        Before all of them: an acknowledgement in one of the *uncounted*
-        comments, whose authors ``answer_authors`` does not count
-        (:data:`ACK_AUTHOR`).
 
         Each of *unanswered* comes with whether its line is in the
         reviewer's own, unedited body, and is judged by the handles that
@@ -6492,7 +7944,7 @@ class PRReviewer:
         """
         if not unanswered:
             return {}
-        by_others = _parse_overflow_ack(uncounted or [])
+        no_write = _parse_overflow_ack(uncounted or [])
         pasted = _parse_overflow_ack_pasted(comment_bodies)
         held_back = _parse_overflow_ack_held_back(comment_bodies)
         without_verdict = _parse_overflow_ack_listed(comment_bodies)
@@ -6508,8 +7960,8 @@ class PRReviewer:
         for finding, own in unanswered:
             handles = _answering_handles(finding, own=own)
             key = finding.answer_handle or finding.fingerprint
-            if handles & by_others:
-                notes[key] = ACK_AUTHOR
+            if handles & no_write:
+                notes[key] = ACK_NO_WRITE
             elif handles & held_back:
                 notes[key] = ACK_FIX_HELD_BACK
             elif handles & pasted:

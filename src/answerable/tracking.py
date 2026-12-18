@@ -3,26 +3,31 @@
 Both keep a finding from being posted, so both follow rule S3
 (:mod:`answerable.trust`).
 
-An open issue may track a finding (:class:`IssueTracker`) only when it was
-opened by the reviewer identity as an escalation (label
-:data:`~answerable.trust.ESCALATION_LABEL`), or by a person with push access
-to the repository who is not the pull request's author.  Nobody else may
-have edited its text, and whoever set its current title must be one of
-those too.  Which finding a person's issue tracks is still decided by
-keywords (:meth:`answerable.review.PRReviewer._issue_matches`); an
-escalation tracks only the finding it was filed for: its file line and its
-title (:meth:`answerable.review.PRReviewer._escalation_matches`).
+An open issue may track a finding only when it carries the label
+:data:`~answerable.trust.ESCALATION_LABEL` (compared without regard to
+case), and it was opened by the reviewer identity as an escalation, or by a
+person who can answer (write or admin access,
+:class:`~answerable.answers.CanAnswer` with an unread permission counting as
+no) who is not the pull request's author (:class:`IssueTracker`).  Nobody
+else may have edited its text, and whoever set its current title must be one
+of those too.  Which finding an issue tracks is decided by the reviewer
+(``answerable.review.PRReviewer._tracks``, which also checks the label):
+the issue's title has to match the finding's (0.3.0's title key), and then
+a person's issue must name the finding's file and keywords
+(``_issue_matches``), while an escalation tracks only the finding it was
+filed for: its file line and its title (``_escalation_matches``).
 
-A review thread is linked to an issue (:func:`links_issue`) by a reply that
-names it explicitly: ``#123`` right after *tracked*, *tracking*, *issue*,
+A review thread is linked to an issue in two ways.  To hold a finding, a
+reply has to state it: a line that starts with "tracked in" and names the
+issue (0.3.0's grammar, ``answerable.review._names_issue``); the hold audit
+(:mod:`answerable.holds`, rules (b), (b') and (c)) says whose links hold
+what.  To keep a thread out of the fix check, any explicit reference does
+(:func:`links_issue`): ``#123`` right after *tracked*, *tracking*, *issue*,
 *see*, *in* or *fixed by*, or the URL of an issue of this repository on
 this host.  A bare ``#123`` elsewhere in a sentence is not a link, and the
-model-written root of a thread never links it.  The reply must be by a
-person with push access who is not the pull request's author, as for an
-issue, or the reviewer's Python-written "Tracked in #N" escalation reply;
-the reviewer's "defect persists" and "resolved automatically" replies hold
-the model's words and never link a thread
-(:meth:`answerable.review.PRReviewer._reply_may_link`).
+model-written root of a thread never links it; the reviewer's own notes
+hold the model's words and never link a thread
+(``answerable.review.PRReviewer._reply_may_link``).
 """
 
 from __future__ import annotations
@@ -42,8 +47,9 @@ _SHORT_REFERENCE_RE = re.compile(
     r"\b(?:tracked|tracking|issue|see|in|fixed[ \t]+by)[ \t]*:?[ \t]*\[?#\d{1,9}\b",
     re.IGNORECASE,
 )
-# Most push-permission lookups one run makes for issue authors; the issues
-# of any further author do not track findings.
+# Most issue authors whose permission one run asks about; the issues of any
+# further author do not track findings.  The answers come from the run's
+# shared permission cache (:class:`~answerable.answers.CanAnswer`).
 MAX_PERMISSION_LOOKUPS = 20
 
 
@@ -71,8 +77,9 @@ def links_issue(text: object, *, repo: str, host: str) -> bool:
 class IssueTracker:
     """The open issues that may track a finding on one pull request.
 
-    *has_push* answers whether a login has push access to the repository;
-    at most :data:`MAX_PERMISSION_LOOKUPS` distinct logins are asked about.
+    *has_push* answers whether a login can answer (write or admin access;
+    ``CanAnswer(login, strict=False)``); at most
+    :data:`MAX_PERMISSION_LOOKUPS` distinct logins are asked about.
     """
 
     ctx: TrustContext
@@ -108,6 +115,9 @@ class IssueTracker:
         return verdict
 
     def _judge(self, issue: IssueRecord) -> bool:
+        """Who opened and edited *issue* (the module docstring).  The label
+        every issue needs is checked with its text (``PRReviewer._tracks``),
+        and the reviewer's own issue needs it here too."""
         if not self.ctx.can_suppress(issue.by):
             return False
         author = issue.by.author
@@ -116,7 +126,7 @@ class IssueTracker:
         if not same_actor(issue.title_by, author) and not self._may_open(issue.title_by):
             return False
         if self.ctx.is_reviewer(author):
-            return ESCALATION_LABEL in issue.labels
+            return has_escalation_label(issue)
         return self._may_open(author)
 
     def opened_by_reviewer(self, issue: IssueRecord) -> bool:
@@ -130,6 +140,12 @@ class IssueTracker:
             if matches(issue) and self.may_track(issue):
                 return issue
         return None
+
+
+def has_escalation_label(issue: IssueRecord) -> bool:
+    """Whether *issue* carries :data:`~answerable.trust.ESCALATION_LABEL`, in any case."""
+    labels = issue.labels if isinstance(issue.labels, (tuple, list)) else ()
+    return any(isinstance(name, str) and name.lower() == ESCALATION_LABEL for name in labels)
 
 
 def issue_records(value: object) -> list[IssueRecord]:

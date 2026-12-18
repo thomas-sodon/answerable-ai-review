@@ -168,9 +168,13 @@ class TestThreadSkip:
         new, skip, _ = _categorize(_host([_node(_root(stuffed))]), _finding("Parser division by zero"))
         assert (len(new), skip) == (1, [])
 
-    def test_a_reworded_title_of_similar_size_still_matches(self) -> None:
-        new, skip, _ = _categorize(_host([_node(_root())]), _finding("Parser division by zero"))
-        assert (new, len(skip)) == ([], 1)
+    @pytest.mark.parametrize("line", [2, 6])
+    def test_a_reworded_title_of_similar_size_is_left_to_the_dedupe(self, line: int) -> None:
+        # main's matcher (D6): titles pair by _title_key only; a reworded
+        # finding is the dedupe session's to tie, and is posted without it.
+        finding = _finding("Parser division by zero", line=line)
+        new, skip, _ = _categorize(_host([_node(_root())]), finding)
+        assert (new, skip) == ([finding], [])
 
     @pytest.mark.parametrize("title", [TITLE, "Parser division by zero"], ids=["exact", "reworded"])
     def test_a_similar_title_far_from_the_threads_line_does_not_match(self, title: str) -> None:
@@ -180,16 +184,18 @@ class TestThreadSkip:
         new, skip, reopen = _categorize(_host([_node(_root(), answered)]), _finding(title, line=80))
         assert (len(new), skip, reopen) == (1, [], [])
 
-    def test_a_similar_title_near_the_threads_line_still_matches(self) -> None:
-        new, skip, _ = _categorize(_host([_node(_root())]), _finding("Parser division by zero", line=6))
+    def test_the_same_title_near_the_threads_line_still_matches(self) -> None:
+        new, skip, _ = _categorize(_host([_node(_root())]), _finding(line=6))
         assert (new, len(skip)) == ([], 1)
 
-    def test_an_outdated_threads_line_is_not_compared(self) -> None:
-        """An outdated thread's line no longer says where the code is."""
-        new, skip, reopen = _categorize(
-            _host([_node(_root(), outdated=True)]), _finding(severity="nit", line=80),
-        )
-        assert (new, len(skip), reopen) == ([], 1, [])
+    @pytest.mark.parametrize(("line", "held"), [(20, True), (80, False)])
+    def test_an_outdated_threads_line_is_compared_within_the_pairing_window(self, line: int, held: bool) -> None:
+        """An outdated thread's line no longer says where the code is, so
+        past the hold's 5 lines its title places the finding; but main's
+        matcher (D6) still pairs no thread more than 20 lines away."""
+        finding = _finding(severity="nit", line=line)
+        new, skip, reopen = _categorize(_host([_node(_root(), outdated=True)]), finding)
+        assert (new, skip, reopen) == (([], [finding], []) if held else ([finding], [], []))
 
     @pytest.mark.asyncio
     async def test_a_finding_far_from_a_similar_threads_line_goes_to_the_dedupe(self) -> None:
@@ -227,19 +233,34 @@ class TestThreadSkip:
 # -- Issue links on threads ----------------------------------------------------------
 
 
+def _looked_up(host: MagicMock) -> list[str]:
+    """The logins whose access *host* was asked about, in order."""
+    return [c.args[0] for c in host.get_push_permission.call_args_list]
+
+
 class TestIssueLinks:
     def _resolved(self, *replies: dict[str, Any]) -> MagicMock:
         return _host([_node(_root(), *replies, resolved=True)])
 
-    def test_a_maintainers_explicit_link_keeps_the_thread_closed_for_a_nit_only(self) -> None:
-        # A person's link holds a nit or suggestion back, never a bug (the hold
-        # audit's part (b)): the bug reopens the thread, as without the link,
-        # rather than being posted again beside it.
+    def test_a_maintainers_explicit_link_keeps_the_thread_closed(self) -> None:
+        # A writer's "Tracked in" on the reviewer's own thread, at the
+        # finding's place, holds a finding of any severity (rule (b'), X2):
+        # the bug does not reopen the thread, and the nit stays held.
         host = self._resolved(comment_node("Tracked in #12", by=MAINTAINER))
         new, skip, reopen = _categorize(host, _finding())
-        assert (new, skip, len(reopen)) == ([], [], 1)
+        assert (new, len(skip), reopen) == ([], 1, [])
         new, skip, reopen = _categorize(host, _finding(severity="nit"))
         assert (new, len(skip), reopen) == ([], 1, [])
+
+    def test_a_maintainers_link_before_the_reviewers_defect_persists_reply_holds_no_bug(self) -> None:
+        # Rule (b') (X2) counts only a link made after the reviewer's latest
+        # "defect persists": the bug reopens the thread, as without the link.
+        persists = comment_node(
+            f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n🐛 **{TITLE}**", by=REVIEWER,
+        )
+        host = self._resolved(comment_node("Tracked in #12", by=MAINTAINER), persists)
+        new, skip, reopen = _categorize(host, _finding())
+        assert (new, skip, len(reopen)) == ([], [], 1)
 
     @pytest.mark.parametrize("reply", [
         pytest.param(comment_node("Tracked in #12", by=PR_AUTHOR), id="by-pr-author"),
@@ -317,13 +338,15 @@ class TestIssueLinks:
         host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
         new, skip, reopen = _categorize(host, _finding())
         assert (new, skip, len(reopen)) == ([], [], 1)
-        host.get_push_permission.assert_called_once_with(OUTSIDER.login)
+        # The link's author, and whoever resolved the thread (D8: a resolve
+        # counts only from someone who can answer); no one else.
+        assert _looked_up(host) == [OUTSIDER.login, MAINTAINER.login]
 
     def test_a_link_by_a_bot_does_not_keep_it_closed(self) -> None:
         host = self._resolved(comment_node("Tracked in #12", by=Actor("other-bot[bot]", True)))
         new, skip, reopen = _categorize(host, _finding())
         assert (new, skip, len(reopen)) == ([], [], 1)
-        host.get_push_permission.assert_not_called()
+        assert _looked_up(host) == [MAINTAINER.login]  # the resolver's only (D8)
 
     def test_a_link_whose_authors_access_cannot_be_read_does_not_keep_it_closed(
         self, caplog: pytest.LogCaptureFixture,
@@ -338,15 +361,22 @@ class TestIssueLinks:
     def test_only_replies_that_name_an_issue_have_their_authors_access_read(self) -> None:
         host = self._resolved(comment_node("Looks fine to me", by=OUTSIDER))
         _categorize(host, _finding())
-        host.get_push_permission.assert_not_called()
+        assert _looked_up(host) == [MAINTAINER.login]  # the resolver's only (D8)
 
     def test_the_access_of_at_most_twenty_reply_authors_is_read(self) -> None:
+        # The links' side asks about at most 20 people (its own counter).  The
+        # newest link is a writer's "Tracked in" after the reviewer's last
+        # word, which holds the bug by rule (b') (X2): that rule reads its
+        # author through the run's CanAnswer cache, with that cache's budget.
         people = [Actor(f"person-{n}", False) for n in range(MAX_PERMISSION_LOOKUPS + 2)]
-        host = self._resolved(*(comment_node("See #12", by=p) for p in people))
+        host = self._resolved(*(comment_node("Tracked in #12", by=p) for p in people))
         host.get_push_permission.side_effect = lambda login: login == people[-1].login
-        new, skip, reopen = _categorize(host, _finding())
-        assert (new, skip, len(reopen)) == ([], [], 1)
-        assert host.get_push_permission.call_count == MAX_PERMISSION_LOOKUPS
+        reviewer = _reviewer(host)
+        threads = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+        new, skip, reopen = reviewer._categorize_by_thread_state(1, [_finding()], threads)
+        assert (new, len(skip), reopen) == ([], 1, [])
+        assert len(reviewer._push_people) == MAX_PERMISSION_LOOKUPS
+        assert people[-2].login not in reviewer._push_people
 
     @pytest.mark.parametrize("marker", [_AUTO_RESOLVED_MARKER, _DEFECT_PERSISTS_MARKER])
     def test_a_reply_that_starts_like_the_reviewers_never_links(self, marker: str) -> None:
@@ -442,18 +472,21 @@ class TestOutdated:
         assert len(reopen) == 1
 
     def test_the_gate_counts_it_unanswered_until_someone_replies(self) -> None:
+        # The answer is a stated one (D1: only stated answers count), by
+        # someone who can answer.
+        reviewer = _reviewer(_host())
         persists = comment_node(f"{_DEFECT_PERSISTS_MARKER} in the current PR", by=REVIEWER)
         (thread,) = PRReviewer._parse_review_threads([_node(_root(), persists, outdated=True)])
-        assert PRReviewer._is_unreplied_ai_thread(thread)
-        answer = comment_node("Still on it, see the new commit", by=PR_AUTHOR)
+        assert reviewer._unanswered_reason(thread, reviewer._trust_context(1)) is not None
+        answer = comment_node("Fixed in 1a2b3c4, see the new commit", by=PR_AUTHOR)
         (thread,) = PRReviewer._parse_review_threads([_node(_root(), persists, answer, outdated=True)])
-        assert not PRReviewer._is_unreplied_ai_thread(thread)
+        assert reviewer._unanswered_reason(thread, reviewer._trust_context(1)) is None
 
 
 # -- Someone else's resolved thread, and the reply left when its root goes ----------
 
 
-_STRICT = {"answer_authors": "write-access", "resolvers": "has-reply", "tamper_check": "fail"}
+_STRICT = {"resolvers": "has-reply", "tamper_check": "fail"}
 
 
 def _decoy(*, resolved: bool = True) -> dict[str, Any]:
@@ -580,7 +613,9 @@ class TestReplyLeftBehind:
 
 class TestTrackedIssues:
     @pytest.mark.parametrize(("issue", "tracked"), [
-        pytest.param(issue_record(7, TITLE, "a.py"), True, id="maintainer"),
+        # main's label rule (D5): a person's issue tracks only with the label.
+        pytest.param(issue_record(7, TITLE, "a.py"), False, id="maintainer-unlabelled"),
+        pytest.param(issue_record(7, TITLE, "a.py", labels=("ai-review",)), True, id="maintainer"),
         pytest.param(issue_record(7, TITLE, "a.py", by=written(PR_AUTHOR)), False, id="pr-author"),
         pytest.param(issue_record(7, TITLE, "a.py", by=written(OUTSIDER)), False, id="no-push"),
         pytest.param(issue_record(7, TITLE, "a.py", by=written(REVIEWER)), False, id="reviewer-unlabelled"),
@@ -649,13 +684,19 @@ class TestTrackedIssues:
         )
         assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
 
-    def test_an_escalation_issue_still_tracks_its_own_finding(self) -> None:
+    @pytest.mark.parametrize(("title", "tracked"), [
+        ("Rename the variable cfg", True),
+        # main's title rule (D5): the same words in the same order, filler
+        # words aside; a reworded title is posted.
+        ("Rename the cfg variable", False),
+    ])
+    def test_an_escalation_issue_still_tracks_its_own_finding(self, title: str, tracked: bool) -> None:
         host = _host(issues=[self._escalation(self.NIT)])
         again = ReviewFinding(
-            file="src/auth/login.py", line=14, severity="nit", title="Rename the cfg variable",
+            file="src/auth/login.py", line=14, severity="nit", title=title,
             description="d", fix_plan="f",
         )
-        assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+        assert (_reviewer(host)._filter_tracked_findings([again], 9) == []) is tracked
 
     def test_a_v020_escalation_issue_tracks_no_finding_by_its_template_words(self) -> None:
         body = (
@@ -674,10 +715,13 @@ class TestTrackedIssues:
         )
         assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
         again = ReviewFinding(
-            file="src/core.py", line=3, severity="nit", title="Unclear cfg variable",
+            file="src/core.py", line=3, severity="nit", title="Rename the variable cfg",
             description="d", fix_plan="f",
         )
         assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+        # A reworded title is not the issue's (main's title rule, D5).
+        reworded = dataclasses.replace(again, title="Unclear cfg variable")
+        assert _reviewer(host)._filter_tracked_findings([reworded], 9) == [reworded]
 
     ESCALATED = ReviewFinding(
         file="src/core.py", line=10, severity="bug", title="Missing null check on user lookup",
@@ -718,15 +762,16 @@ class TestTrackedIssues:
         )
         assert _reviewer(host)._filter_tracked_findings([bug], 9) == [bug]
 
-    @pytest.mark.parametrize("title", [
-        "Missing null check on user lookup",
-        "Missing null check on the user lookup",
-        "No null check on user lookup",
+    @pytest.mark.parametrize(("title", "tracked"), [
+        ("Missing null check on user lookup", True),
+        ("Missing null check on the user lookup", True),
+        # main's title rule (D5): a reworded title is posted.
+        ("No null check on user lookup", False),
     ])
-    def test_an_escalation_issue_tracks_its_own_finding_by_title(self, title: str) -> None:
+    def test_an_escalation_issue_tracks_its_own_finding_by_title(self, title: str, tracked: bool) -> None:
         host = _host(issues=[self._escalation(self.ESCALATED)])
         again = dataclasses.replace(self.ESCALATED, line=12, title=title)
-        assert _reviewer(host)._filter_tracked_findings([again], 9) == []
+        assert (_reviewer(host)._filter_tracked_findings([again], 9) == []) is tracked
 
     @pytest.mark.parametrize("path", ["src/we`ird.py", "src/<!--x-->.py", "docs/a b.md"])
     def test_an_escalation_issue_tracks_its_own_finding_whatever_its_path(self, path: str) -> None:
@@ -744,15 +789,21 @@ class TestTrackedIssues:
         assert _reviewer(host)._filter_tracked_findings([elsewhere], 9) == [elsewhere]
 
     def test_a_maintainers_issue_still_tracks_by_keywords(self) -> None:
-        issue = issue_record(
-            7, "get_user crashes", "In src/core.py an unknown id raises KeyError in get_user.",
-        )
-        host = _host(issues=[issue])
+        # main's label and title rule (D5) comes first: the maintainer's
+        # issue tracks the bug only with the label and the bug's title; its
+        # keywords alone, or the label alone, track nothing.
         bug = ReviewFinding(
             file="src/core.py", line=40, severity="bug", title="Unknown id raises KeyError in get_user",
             description="d", fix_plan="f",
         )
-        assert _reviewer(host)._filter_tracked_findings([bug], 9) == []
+        text = "In src/core.py an unknown id raises KeyError in get_user."
+        for issue, tracked in [
+            (issue_record(7, "get_user crashes", text), False),
+            (issue_record(7, "get_user crashes", text, labels=("ai-review",)), False),
+            (issue_record(7, f"AI Review: {bug.title}", text, labels=("ai-review",)), True),
+        ]:
+            host = _host(issues=[issue])
+            assert (_reviewer(host)._filter_tracked_findings([bug], 9) == []) is tracked
 
     def test_an_escalation_on_one_pull_request_hides_no_other_bug_on_another(self) -> None:
         """End to end: a dispute on PR #5 escalates its bug; PR #9's
@@ -770,7 +821,7 @@ class TestTrackedIssues:
         dispute = comment_node("Could not prove this defect", by=PR_AUTHOR, databaseId=12)
         first = _host([_node(root, dispute)])
         first.create_issue.side_effect = create_issue
-        first.list_open_issues.side_effect = lambda: list(created)
+        first.list_open_issues.side_effect = lambda **_: list(created)
         escalated = _reviewer(first).post_review(5, [self.ESCALATED], "s", diff=None)
         assert escalated.disputed == [self.ESCALATED] and len(created) == 1
 
@@ -873,7 +924,7 @@ class TestDedupe:
         deleted by its author, so a verified bug that repeats one is posted."""
         host = _host([_node(root)])
         host.get_push_permission.side_effect = lambda login: login != OUTSIDER.login
-        settings = Settings().replace(answer_authors="write-access", resolvers="has-reply")
+        settings = Settings().replace(resolvers="has-reply")
         reviewer, result = await self._dedupe_against(host, settings=settings)
         assert [f.title for f in result.findings] == ["Totally new title words"]
         assert result.duplicates == []
@@ -1301,7 +1352,7 @@ class TestForgedOverflowSummary:
             )],
         )
         gate.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
-        settings = Settings().replace(answer_authors="write-access", resolvers="has-reply")
+        settings = Settings().replace(resolvers="has-reply")
         return _reviewer(gate, settings=settings).find_unreplied_comments(1)
 
     def test_a_marked_body_without_sentinels_has_no_overflow_lines(self) -> None:

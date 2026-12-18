@@ -275,11 +275,20 @@ class TestIssueLinkHold:
         assert result.posted == [bug] and _reasons(result) == ["untrusted"]
 
     def test_a_maintainers_link_on_a_thread_in_another_file_holds_nothing(self) -> None:
-        node = _node(by=OUTSIDER, path="app/b.py", replies=(("See #12", MAINTAINER),))
+        node = _node(by=OUTSIDER, path="app/b.py", replies=(("Tracked in #12", MAINTAINER),))
         host = _host([node])
         bug = _bug()
         result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
         assert result.posted == [bug] and _reasons(result) == ["elsewhere"]
+
+    def test_a_maintainers_see_link_on_a_thread_in_another_file_holds_nothing(self) -> None:
+        # Only "tracked in" makes a link that holds (main's rule): a "See #12"
+        # is no record at all, so the outsider's thread is all there is.
+        node = _node(by=OUTSIDER, path="app/b.py", replies=(("See #12", MAINTAINER),))
+        host = _host([node])
+        bug = _bug()
+        result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
 
     def test_a_link_by_someone_without_push_access_holds_nothing(self) -> None:
         node = _node(by=OUTSIDER, replies=(("See #12", OUTSIDER),))
@@ -293,12 +302,24 @@ class TestIssueLinkHold:
         # reply included: the issue it names may be about anything at all.
         node = _node(
             by=OUTSIDER, body="Is this loop bound right?",
-            replies=(("See #12 for the plan on this loop.", MAINTAINER),),
+            replies=(("Tracked in #12 for the plan on this loop.", MAINTAINER),),
         )
         host = _host([node])
         bug = _bug("Off-by-one lets the index run past the buffer", line=5)
         result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
         assert result.posted == [bug] and _reasons(result) == ["not-gating"]
+
+    def test_a_maintainers_see_link_holds_no_bug(self) -> None:
+        # "See #12" is no holding link (main's rule): the bug is posted, and
+        # the outsider's thread is the only record left.
+        node = _node(
+            by=OUTSIDER, body="Is this loop bound right?",
+            replies=(("See #12 for the plan on this loop.", MAINTAINER),),
+        )
+        host = _host([node])
+        bug = _bug("Off-by-one lets the index run past the buffer", line=5)
+        result = _post(host, duplicates=[_dup(bug, by=OUTSIDER, node=node)])
+        assert result.posted == [bug] and _reasons(result) == ["untrusted"]
 
     def test_a_maintainers_link_on_the_reviewers_resolved_thread_holds_no_bug(self) -> None:
         # A resolved thread never holds a bug, and a person's link holds none
@@ -562,6 +583,22 @@ class TestTrackedAndEscalated:
         assert result.posted == [bug] and result.filtered == []
 
     def test_a_restored_finding_an_open_issue_tracks_stays_held(self) -> None:
+        # main's rule (D5): the issue carries the ai-review label and the
+        # finding's title, and a maintainer opened it.
+        host = _host([_node()])
+        host.list_open_issues.side_effect = None
+        host.list_open_issues.return_value = [issue_record(
+            5, "AI Review: Leaked file handle", "app/b.py leaked handle on close",
+            by=written(MAINTAINER), labels=("ai-review",),
+        )]
+        bug = _bug("Leaked file handle", file="app/b.py", line=40)
+        result = _post(host, duplicates=[_dup(bug, node=_node())])
+        assert result.posted == [] and result.audited == []
+
+    def test_a_restored_finding_an_unlabelled_issue_names_is_posted(self) -> None:
+        # Without the ai-review label and the finding's own title, a person's
+        # issue tracks nothing (D5, main's label rule), so the hold has no
+        # record and the bug is posted.
         host = _host([_node()])
         host.list_open_issues.side_effect = None
         host.list_open_issues.return_value = [issue_record(
@@ -569,7 +606,7 @@ class TestTrackedAndEscalated:
         )]
         bug = _bug("Leaked file handle", file="app/b.py", line=40)
         result = _post(host, duplicates=[_dup(bug, node=_node())])
-        assert result.posted == [] and result.audited == []
+        assert result.posted == [bug] and len(result.audited) == 1
 
     def test_a_finding_that_does_not_block_is_not_audited(self) -> None:
         host = _host([])
@@ -669,12 +706,22 @@ class TestHonestCases:
 
     def test_a_maintainers_link_at_the_findings_place_holds_a_nit(self) -> None:
         node = _node(
-            by=OUTSIDER, body="Is this message right?", replies=(("See #12 for the wording.", MAINTAINER),),
+            by=OUTSIDER, body="Is this message right?", replies=(("Tracked in #12 for the wording.", MAINTAINER),),
         )
         host = _host([node])
         nit = _nit(line=5)
         result = _post(host, duplicates=[_dup(nit, by=OUTSIDER, node=node)])
         assert result.posted == [] and result.audited == []
+
+    def test_a_maintainers_see_link_at_the_findings_place_holds_no_nit(self) -> None:
+        # "See #12" is no holding link (main's rule): the nit is posted.
+        node = _node(
+            by=OUTSIDER, body="Is this message right?", replies=(("See #12 for the wording.", MAINTAINER),),
+        )
+        host = _host([node])
+        nit = _nit(line=5)
+        result = _post(host, duplicates=[_dup(nit, by=OUTSIDER, node=node)])
+        assert result.posted == [nit]
 
     def test_the_reviewers_tracked_reply_holds_a_bug_at_its_place(self) -> None:
         # Part (c): the thread the reviewer's own escalation reply links holds
@@ -805,17 +852,33 @@ class TestReporting:
     def test_a_dry_run_posts_a_disputed_match_whose_thread_no_longer_escalates_it(self) -> None:
         # Answered since the dedupe saw it, the far thread holds nothing at
         # the finding's place: a real run reposts the bug, and so does the
-        # dry run's audit.
+        # dry run's audit.  The answer is by someone who can answer (main's
+        # rule: only their newest reply decides a dispute).
+        node = _node(replies=(
+            ("Could not prove this defect: x is never 0.", MAINTAINER), ("It is, see the test.", PR_AUTHOR),
+        ))
+        push = {PR_AUTHOR.login: True}
+        bug = _bug("Leaked file handle", line=40)
+        entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
+        real = _post(_host([node], push=push), disputed=[entry])
+        assert real.posted == [bug] and [a.finding for a in real.audited] == [bug]
+        withheld = [WithheldFinding(bug, "escalated", entry)]
+        audited = cli._dry_run_audit(_reviewer(_host([node], push=push)), 1, ReviewResult(), withheld, set())
+        assert [(a.finding, a.reason) for a in audited] == [(bug, "elsewhere")]
+
+    def test_a_dry_run_holds_a_disputed_match_a_reply_that_does_not_count_left_disputed(self) -> None:
+        # A reply by someone who cannot answer does not end a writer's
+        # dispute (main's rule): a real run escalates the bug, and the dry
+        # run's audit holds it as escalated.
         node = _node(replies=(
             ("Could not prove this defect: x is never 0.", MAINTAINER), ("It is, see the test.", PR_AUTHOR),
         ))
         bug = _bug("Leaked file handle", line=40)
         entry = DuplicateFinding(finding=bug, existing="T0", reason="same", thread=_thread(node))
         real = _post(_host([node]), disputed=[entry])
-        assert real.posted == [bug] and [a.finding for a in real.audited] == [bug]
+        assert real.disputed == [bug] and real.posted == [] and real.audited == []
         withheld = [WithheldFinding(bug, "escalated", entry)]
-        audited = cli._dry_run_audit(_reviewer(_host([node])), 1, ReviewResult(), withheld, set())
-        assert [(a.finding, a.reason) for a in audited] == [(bug, "elsewhere")]
+        assert cli._dry_run_audit(_reviewer(_host([node])), 1, ReviewResult(), withheld, set()) == []
 
     def test_the_run_record_and_summary_say_why(self, caplog: pytest.LogCaptureFixture) -> None:
         host = _host([_node()])

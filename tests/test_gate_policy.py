@@ -34,7 +34,7 @@ from hosts import (
 )
 
 from answerable import cli
-from answerable.answers import MAX_PERMISSION_LOOKUPS, AnswerAuthors, is_tracked_reply
+from answerable.answers import MAX_PERMISSION_LOOKUPS, CanAnswer, is_tracked_reply
 from answerable.caps import SessionCapError
 from answerable.gate import ExitInputs, Result, decide_exit
 from answerable.github import (
@@ -61,12 +61,12 @@ from answerable.markers import (
 )
 from answerable.onerror import allowed_error
 from answerable.pinning import HeadMovedError
-from answerable.policy import DEFAULT_FOOTER, GatePolicy, gate_severity, stricter_severity
+from answerable.policy import _INLINE_ANSWER_HINT, DEFAULT_FOOTER, GatePolicy, gate_severity, stricter_severity
 from answerable.review import (
     _OVERFLOW_ACK_SENTINEL,
     _OVERFLOW_SENTINEL_CLOSE,
     _OVERFLOW_SENTINEL_OPEN,
-    ACK_AUTHOR,
+    ACK_NO_WRITE,
     ACK_SHOWN_HANDLE,
     MAX_SAME_HEAD_PRS,
     AnswerError,
@@ -110,44 +110,49 @@ class TestSettings:
         assert (policy.fail_on, policy.fail_on_new_findings, policy.observe, policy.on_error) == (
             "nit", True, False, "fail",
         )
-        assert (policy.fail_on_incomplete, policy.resolvers, policy.answer_authors) == (
-            False, "any", "any",
+        # 0.3.0's gate (P1): resolving answers only from someone who can
+        # answer, and no bot can until it is named in trusted-bots.
+        assert (policy.fail_on_incomplete, policy.resolvers, policy.trusted_bots) == (
+            False, "can-answer", frozenset(),
         )
-        assert policy.bot_login is None
 
     def test_values(self) -> None:
         settings = Settings().replace(
             fail_on="bug", fail_on_new_findings=False, observe=True, on_error="warn",
-            fail_on_incomplete=True, resolvers="has-reply", answer_authors="write-access",
-            pre_existing="non-blocking", bot_login="Helper[bot]",
+            fail_on_incomplete=True, resolvers="has-reply",
+            pre_existing="non-blocking", trusted_bots="Helper[bot]",
         )
         assert GatePolicy.from_settings(settings) == GatePolicy(
             fail_on="bug", fail_on_new_findings=False, observe=True, on_error="warn",
-            fail_on_incomplete=True, resolvers="has-reply", answer_authors="write-access",
-            pre_existing="non-blocking", bot_login=HELPER_BOT,
+            fail_on_incomplete=True, resolvers="has-reply",
+            pre_existing="non-blocking", trusted_bots=frozenset({"helper"}),
         )
 
     @pytest.mark.parametrize(("name", "value"), [
-        ("fail_on", "critical"), ("on_error", "ignore"), ("resolvers", "nobody"),
-        ("answer_authors", "bots"), ("bot_login", "not a login"),
+        ("fail_on", "critical"), ("on_error", "ignore"), ("resolvers", "nobody"), ("resolvers", "any"),
     ])
     def test_odd_values_are_refused(self, name: str, value: str) -> None:
         with pytest.raises(ValueError):
             Settings().replace(**{name: value})
 
-    def test_bot_login_is_never_read_from_a_settings_file(self) -> None:
+    @pytest.mark.parametrize("name", ["answer_authors", "bot_login"])
+    def test_the_dropped_settings_are_unknown(self, name: str) -> None:
+        with pytest.raises(KeyError):
+            Settings().replace(**{name: "x"})
+
+    def test_trusted_bots_is_never_read_from_a_settings_file(self) -> None:
         ignored: list[str] = []
-        values = values_from_file({"bot_login": "helper[bot]", "fail_on": "bug"}, ignored=ignored)
+        values = values_from_file({"trusted_bots": "helper[bot]", "fail_on": "bug"}, ignored=ignored)
         assert values == {"fail_on": "bug"}
-        assert ignored == ["bot_login (only read from flags and the environment)"]
+        assert ignored == ["trusted_bots (only read from flags and the environment)"]
 
     def test_the_gate_settings_come_from_the_environment(self) -> None:
         env = {
             "ANSWERABLE_FAIL_ON": "suggestion", "ANSWERABLE_OBSERVE": "true",
-            "ANSWERABLE_ON_ERROR": "warn", "ANSWERABLE_BOT_LOGIN": "helper[bot]",
+            "ANSWERABLE_ON_ERROR": "warn", "ANSWERABLE_TRUSTED_BOTS": "helper[bot]",
         }
         assert values_from_env(env) == {
-            "fail_on": "suggestion", "observe": True, "on_error": "warn", "bot_login": "helper[bot]",
+            "fail_on": "suggestion", "observe": True, "on_error": "warn", "trusted_bots": "helper[bot]",
         }
 
     @pytest.mark.parametrize(("value", "ok"), [
@@ -199,9 +204,11 @@ class TestBlocks:
         assert stricter_severity() is None
 
     def test_the_default_footer_is_the_old_text(self) -> None:
-        assert DEFAULT_FOOTER == "\n\n---\n*AI-generated review by Answerable — new findings fail this check*"
+        # 0.3.0's footer, with its answer hint (D12, C2).
+        old = f"\n\n---\n{_INLINE_ANSWER_HINT}\n\n*AI-generated review by Answerable — new findings fail this check*"
+        assert old == DEFAULT_FOOTER
         assert GatePolicy().footer() == DEFAULT_FOOTER
-        assert GatePolicy(fail_on="nit", on_error="warn", answer_authors="humans").footer() == DEFAULT_FOOTER
+        assert GatePolicy(fail_on="nit", on_error="warn", trusted_bots=frozenset({"helper"})).footer() == DEFAULT_FOOTER
 
     @pytest.mark.parametrize(("policy", "tail"), [
         (GatePolicy(fail_on="bug"), "new bugs fail this check"),
@@ -210,7 +217,7 @@ class TestBlocks:
         (GatePolicy(observe=True, fail_on_new_findings=False), "observe mode: findings do not fail this check"),
     ])
     def test_the_footer_says_what_fails(self, policy: GatePolicy, tail: str) -> None:
-        assert policy.footer() == f"\n\n---\n*AI-generated review by Answerable — {tail}*"
+        assert policy.footer() == f"\n\n---\n{_INLINE_ANSWER_HINT}\n\n*AI-generated review by Answerable — {tail}*"
 
 
 # -- decide_exit ------------------------------------------------------------------------------------
@@ -406,70 +413,76 @@ class TestAllowedErrors:
 # -- Whose answers count ----------------------------------------------------------------------------
 
 
-class TestAnswerAuthors:
-    def test_any_counts_everyone(self) -> None:
-        authors = AnswerAuthors("any")
-        for by in (UNKNOWN_AUTHORSHIP, written(HELPER_BOT), written(PR_AUTHOR, edited_by=OUTSIDER)):
-            assert authors.counts(by) is True
+class TestCanAnswer:
+    """0.3.0's one rule (re-homed from the dropped answer-authors setting):
+    write or admin access, or a bot named in trusted-bots."""
 
-    @pytest.mark.parametrize(("by", "counts"), [
-        (written(PR_AUTHOR), True),
-        (written(PR_AUTHOR, edited_by=OUTSIDER), True),
-        (written(PR_AUTHOR, edited_by=PR_AUTHOR), True),
-        (written(HELPER_BOT), False),
-        (written(REVIEWER), False),
-        (written(PR_AUTHOR, edited_by=HELPER_BOT), False),
-        (Authorship(author=PR_AUTHOR, edited=True, editor=None), False),
-        (UNKNOWN_AUTHORSHIP, False),
-        (written(None), False),
-    ])
-    def test_humans(self, by: Authorship, counts: bool) -> None:
-        assert AnswerAuthors("humans").counts(by) is counts
+    @staticmethod
+    def _permission(*writers: str) -> MagicMock:
+        return MagicMock(side_effect=lambda login: "write" if login in writers else "read")
 
     def test_write_access_people(self) -> None:
-        has_push = MagicMock(side_effect=lambda login: login == "maintainer")
-        authors = AnswerAuthors("write-access", has_push=has_push)
+        permission = self._permission("maintainer")
+        authors = CanAnswer(permission)
         assert authors.counts(written(MAINTAINER)) is True
         assert authors.counts(written(PR_AUTHOR)) is False
         assert authors.counts(written(MAINTAINER, edited_by=PR_AUTHOR)) is False
         assert authors.counts(written(PR_AUTHOR, edited_by=MAINTAINER)) is False
         assert authors.counts(UNKNOWN_AUTHORSHIP) is False
         assert authors.counts(written(MAINTAINER)) is True
-        assert sorted(c.args[0] for c in has_push.call_args_list) == ["maintainer", "pr-author"]
+        assert sorted(c.args[0] for c in permission.call_args_list) == ["maintainer", "pr-author"]
 
-    def test_write_access_bots_only_the_bot_login(self) -> None:
-        has_push = MagicMock(return_value=True)
-        assert AnswerAuthors("write-access", bot=HELPER_BOT, has_push=has_push).counts(written(HELPER_BOT))
-        for bot in (None, Actor("other[bot]", True), Actor("helper", False)):
-            authors = AnswerAuthors("write-access", bot=bot, has_push=has_push)
+    @pytest.mark.parametrize(("by", "counts"), [
+        (written(MAINTAINER), True),
+        (written(MAINTAINER, edited_by=OUTSIDER), False),
+        (written(MAINTAINER, edited_by=MAINTAINER), True),
+        (written(HELPER_BOT), False),
+        (written(REVIEWER), False),
+        (written(MAINTAINER, edited_by=HELPER_BOT), False),
+        (Authorship(author=MAINTAINER, edited=True, editor=None), False),
+        (UNKNOWN_AUTHORSHIP, False),
+        (written(None), False),
+    ])
+    def test_an_edit_or_an_unknown_author_does_not_count(self, by: Authorship, counts: bool) -> None:
+        assert CanAnswer(self._permission("maintainer")).counts(by) is counts
+
+    def test_bots_only_those_in_trusted_bots(self) -> None:
+        permission = MagicMock(return_value="write")
+        assert CanAnswer(permission, trusted_bots="helper[bot]").counts(written(HELPER_BOT))
+        for bots in ((), "other[bot]", "my-helper"):
+            authors = CanAnswer(permission, trusted_bots=bots)
             assert authors.counts(written(HELPER_BOT)) is False
             assert authors.counts(written(REVIEWER)) is False
-        has_push.assert_not_called()
+        permission.assert_not_called()
 
-    @pytest.mark.parametrize("answer", [MagicMock(), "true", 1, None, GitHubError("HTTP 502")])
-    def test_anything_but_true_is_no_push_access(self, answer: object) -> None:
-        has_push = MagicMock()
+    @pytest.mark.parametrize("answer", [MagicMock(), "true", 1, None, "read", GitHubError("HTTP 502")])
+    def test_anything_but_write_or_admin_cannot_answer(self, answer: object) -> None:
+        permission = MagicMock()
         if isinstance(answer, BaseException):
-            has_push.side_effect = answer
+            permission.side_effect = answer
         else:
-            has_push.return_value = answer
-        authors = AnswerAuthors("write-access", has_push=has_push)
+            permission.return_value = answer
+        authors = CanAnswer(permission)
         assert authors.counts(written(MAINTAINER)) is False
         assert authors.counts(written(MAINTAINER)) is False
-        has_push.assert_called_once()
+        permission.assert_called_once()
 
     def test_permission_reads_are_capped(self) -> None:
-        has_push = MagicMock(return_value=True)
-        authors = AnswerAuthors("write-access", has_push=has_push)
+        # Past the budget, a login is unread and the site's strict value
+        # decides (P1): an answer does not count, a "reopened" does.
+        permission = MagicMock(return_value="write")
+        authors = CanAnswer(permission)
         people = [Actor(f"person-{n}", False) for n in range(MAX_PERMISSION_LOOKUPS + 3)]
         counted = [authors.counts(written(p)) for p in people]
         assert counted == [True] * MAX_PERMISSION_LOOKUPS + [False] * 3
-        assert has_push.call_count == MAX_PERMISSION_LOOKUPS
+        assert all(authors.takes(written(p)) for p in people[MAX_PERMISSION_LOOKUPS:])
+        assert permission.call_count == MAX_PERMISSION_LOOKUPS
 
-    def test_an_unknown_mode_is_the_strictest(self) -> None:
-        authors = AnswerAuthors("bogus", has_push=lambda login: False)
-        assert authors.mode == "write-access"
-        assert authors.counts(written(PR_AUTHOR)) is False
+    def test_with_no_permission_reader_everyone_is_unread(self) -> None:
+        authors = CanAnswer(None)
+        assert authors.counts(written(MAINTAINER)) is False
+        assert authors.takes(written(MAINTAINER)) is True
+        assert authors.unread(MAINTAINER) == "error"
 
     def test_tracked_reply(self) -> None:
         assert is_tracked_reply("Tracked in #12 — this finding was disputed")
@@ -627,7 +640,7 @@ class TestRepliesSeverity:
         # the reviewer's last word gave the thread.
         spoof = _reply(_AUTO_RESOLVED_MARKER + " (not really)", by=by)
         host = _host([_thread(_root("suggestion"), _reply(_DP, by=REVIEWER), spoof)])
-        audit = _audit(host, fail_on="bug", answer_authors="write-access")
+        audit = _audit(host, fail_on="bug")
         assert _counts(audit) == (1, 0, 0, 0)
 
     def test_a_reviewer_resolved_reply_after_its_defect_persists_counts(self) -> None:
@@ -671,10 +684,28 @@ _REPLY_SHAPES: list[list[tuple[str, Authorship]]] = [
 
 def _thread_object(body: str, replies: list[tuple[str, Authorship]], *, resolved: bool, outdated: bool) -> ReviewThread:
     return ReviewThread(
-        thread_id="PRRT_1", comment_id=100, path="a.py", body=body, all_bodies=body,
+        thread_id="PRRT_1", comment_id=100, path="a.py", body=body,
         reply_bodies=[b for b, _ in replies], reply_by=[by for _, by in replies],
         is_resolved=resolved, is_outdated=outdated, root_by=written(REVIEWER),
     )
+
+
+def _unanswered_in_0_3_0(root: str, replies: list[tuple[str, Authorship]]) -> bool:
+    """0.3.0's gate under the defaults, for the shapes above (P1): only a
+    stated answer by someone who can answer counts; anyone's copy of the
+    reviewer's notes makes the thread need an answer again (D1); any other
+    reply decides nothing.  A thread is audited when its root is a finding,
+    or a note or a copy of one is on it.  Being outdated answers nothing,
+    and nor does a resolve GitHub names no resolver for (D8)."""
+    notes = (_DEFECT_PERSISTS_MARKER, _AUTO_RESOLVED_MARKER)
+    if not root.startswith((ICON["bug"], *notes)) and not any(b.startswith(notes) for b, _ in replies):
+        return False
+    for body, by in reversed(replies):
+        if body.startswith(notes):
+            return True
+        if body.startswith("Fixed in ") and by == written(PR_AUTHOR):  # a writer, through push=True
+            return False
+    return True
 
 
 def test_the_defaults_answer_as_the_gate_always_has() -> None:
@@ -685,13 +716,13 @@ def test_the_defaults_answer_as_the_gate_always_has() -> None:
     roots = [f"{ICON['bug']} **{TITLE}**\n\nwhy", "A question about the design", _DP, _AR]
     for root, replies, resolved, outdated in itertools.product(roots, _REPLY_SHAPES, (False, True), (False, True)):
         thread = _thread_object(root, replies, resolved=resolved, outdated=outdated)
-        assert reviewer._thread_unanswered(thread, ctx, authors) is PRReviewer._is_unreplied_ai_thread(thread), (
+        assert reviewer._thread_unanswered(thread, ctx, authors) is _unanswered_in_0_3_0(root, replies), (
             root, replies, resolved, outdated,
         )
 
 
 @pytest.mark.parametrize("outdated", [False, True])
-@pytest.mark.parametrize("values", [{}, {"fail_on": "bug"}, {"answer_authors": "write-access"}])
+@pytest.mark.parametrize("values", [{}, {"fail_on": "bug"}, {"trusted_bots": "helper[bot]"}])
 def test_a_reply_by_anyone_that_starts_like_defect_persists_needs_an_answer(
     outdated: bool, values: dict[str, Any],
 ) -> None:
@@ -702,7 +733,7 @@ def test_a_reply_by_anyone_that_starts_like_defect_persists_needs_an_answer(
     root = comment_node("Why not use a dict here?", by=MAINTAINER, databaseId=100, path="a.py", line=2)
     asked = [_reply("Answered.", by=PR_AUTHOR), _reply(_DP, by=OUTSIDER)]
     assert _counts(_audit(_host([_thread(root, *asked, outdated=outdated)]), **values)) == (1, 0, 0, 0)
-    answered = [*asked, _reply("Not a finding: a list keeps the order.", by=MAINTAINER)]
+    answered = [*asked, _reply("Fixed in abc1234.", by=MAINTAINER)]  # a writer's stated answer (D1)
     assert _counts(_audit(_host([_thread(root, *answered, outdated=outdated)]), **values)) == (0, 0, 0, 0)
 
 
@@ -723,7 +754,7 @@ class TestResolvers:
         assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
 
     @pytest.mark.parametrize("resolved_by", [
-        REVIEWER, None, _UNSET,
+        REVIEWER,
         # resolvedBy is typed User: GitHub gives the reviewer bot as name[bot] typed User.
         {"__typename": "User", "login": REVIEWER.login},
     ])
@@ -740,6 +771,11 @@ class TestResolvers:
         pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True,
                              resolved_by={"__typename": "User", "login": "helper[bot]"}),
                      id="resolved-by-another-bot-typed-user"),
+        # main's rule (P1, D8): GitHub not naming the reviewer as the resolver
+        # is no, and a maintainer's resolve alone is no answer under has-reply.
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True, resolved_by=None),
+                     id="resolver-github-does-not-name"),
+        pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER), resolved=True), id="resolved-by-a-maintainer"),
         pytest.param(_thread(_root(), _reply(_AR, by=PR_AUTHOR), resolved=True), id="forged-auto-resolved-reply"),
         pytest.param(_thread(_root(), _reply(_AR, by=REVIEWER, edited_by=PR_AUTHOR), resolved=True),
                      id="edited-auto-resolved-reply"),
@@ -748,8 +784,9 @@ class TestResolvers:
         assert _counts(_audit(_host([thread]), resolvers="has-reply")) == (1, 0, 0, 0)
 
     def test_an_outdated_thread_needs_a_reply_under_has_reply(self) -> None:
+        # Outdated is never exempt (D1), so the half that it passes under the
+        # default resolvers is gone.
         host = _host([_thread(_root(), outdated=True)])
-        assert _counts(_audit(host)) == (0, 0, 0, 0)
         assert _counts(_audit(host, resolvers="has-reply")) == (1, 0, 0, 0)
         answered = _host([_thread(_root(), _reply(), outdated=True)])
         assert _counts(_audit(answered, resolvers="has-reply")) == (0, 0, 0, 0)
@@ -758,59 +795,63 @@ class TestResolvers:
         host = _host([_thread(comment_node("A question", by=MAINTAINER), resolved=True)])
         assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
 
-    def test_the_answer_must_count_under_answer_authors(self) -> None:
+    def test_the_answer_must_be_by_someone_who_can_answer(self) -> None:
         host = _host([_thread(_root(), _reply(by=HELPER_BOT), resolved=True, resolved_by=PR_AUTHOR)])
-        assert _counts(_audit(host, resolvers="has-reply")) == (0, 0, 0, 0)
-        assert _counts(_audit(host, resolvers="has-reply", answer_authors="humans")) == (1, 0, 0, 0)
+        assert _counts(_audit(host, resolvers="has-reply")) == (1, 0, 0, 0)
+        assert _counts(_audit(host, resolvers="has-reply", trusted_bots="helper[bot]")) == (0, 0, 0, 0)
 
 
-class TestAnswerAuthorsOnThreads:
-    def test_humans(self) -> None:
+class TestCanAnswerOnThreads:
+    """Who answers a thread (re-homed from the dropped answer-authors
+    setting): 0.3.0's one rule, write access or a trusted bot."""
+
+    def test_a_bots_answer_counts_only_when_it_is_trusted(self) -> None:
         bot = _host([_thread(_root(), _reply(by=HELPER_BOT))])
-        assert _counts(_audit(bot)) == (0, 0, 0, 0)
-        assert _counts(_audit(bot, answer_authors="humans")) == (1, 0, 0, 0)
+        assert _counts(_audit(bot)) == (1, 0, 0, 0)
+        assert _counts(_audit(bot, trusted_bots="helper[bot]")) == (0, 0, 0, 0)
+        assert _counts(_audit(bot, trusted_bots="other[bot]")) == (1, 0, 0, 0)
         person = _host([_thread(_root(), _reply(by=PR_AUTHOR))])
-        assert _counts(_audit(person, answer_authors="humans")) == (0, 0, 0, 0)
+        assert _counts(_audit(person)) == (0, 0, 0, 0)
 
     def test_write_access(self) -> None:
         push = lambda login: login == "maintainer"  # noqa: E731
-        assert _counts(_audit(_host([_thread(_root(), _reply(by=MAINTAINER))], push=push),
-                              answer_authors="write-access")) == (0, 0, 0, 0)
-        assert _counts(_audit(_host([_thread(_root(), _reply(by=PR_AUTHOR))], push=push),
-                              answer_authors="write-access")) == (1, 0, 0, 0)
+        assert _counts(_audit(_host([_thread(_root(), _reply(by=MAINTAINER))], push=push))) == (0, 0, 0, 0)
+        assert _counts(_audit(_host([_thread(_root(), _reply(by=PR_AUTHOR))], push=push))) == (1, 0, 0, 0)
         edited = _host([_thread(_root(), _reply(by=MAINTAINER, edited_by=PR_AUTHOR))], push=push)
-        assert _counts(_audit(edited, answer_authors="write-access")) == (1, 0, 0, 0)
-
-    def test_write_access_counts_only_the_bot_login_bot(self) -> None:
-        host = _host([_thread(_root(), _reply(by=HELPER_BOT))])
-        assert _counts(_audit(host, answer_authors="write-access")) == (1, 0, 0, 0)
-        assert _counts(_audit(host, answer_authors="write-access", bot_login="helper[bot]")) == (0, 0, 0, 0)
-        assert _counts(_audit(host, answer_authors="write-access", bot_login="other[bot]")) == (1, 0, 0, 0)
+        assert _counts(_audit(edited)) == (1, 0, 0, 0)
 
     def test_a_later_reply_that_does_not_count_does_not_undo_an_answer(self) -> None:
         host = _host([_thread(_root(), _reply(by=PR_AUTHOR), _reply("me too", by=HELPER_BOT))])
-        assert _counts(_audit(host, answer_authors="humans")) == (0, 0, 0, 0)
+        assert _counts(_audit(host)) == (0, 0, 0, 0)
 
     def test_an_answer_before_the_reviewers_marker_reply_does_not_count(self) -> None:
         host = _host([_thread(_root(), _reply(by=PR_AUTHOR), _reply(_DP, by=REVIEWER), _reply(by=HELPER_BOT))])
-        assert _counts(_audit(host, answer_authors="humans")) == (1, 0, 0, 0)
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+        assert _counts(_audit(host, trusted_bots="helper[bot]")) == (0, 0, 0, 0)
 
-    @pytest.mark.parametrize("mode", ["any", "humans", "write-access"])
-    def test_the_reviewers_tracked_reply_answers_under_every_mode(self, mode: str) -> None:
+    def test_the_reviewers_tracked_reply_alone_answers_nothing(self) -> None:
+        # 0.3.0 (P1): the reviewer is no one who can answer, so its "Tracked
+        # in #N" is skipped; the dispute before it is what answers.
         host = _host([_thread(_root(), _reply("Tracked in #12 — disputed", by=REVIEWER))], push=False)
-        assert _counts(_audit(host, answer_authors=mode)) == (0, 0, 0, 0)
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+        disputed = _host([_thread(
+            _root(), _reply("disputed: x is never 0 here", by=MAINTAINER),
+            _reply("Tracked in #12 — disputed", by=REVIEWER),
+        )])
+        assert _counts(_audit(disputed)) == (0, 0, 0, 0)
 
     def test_a_forged_tracked_reply_counts_only_as_its_authors_reply(self) -> None:
         host = _host([_thread(_root(), _reply("Tracked in #12", by=PR_AUTHOR))], push=False)
-        assert _counts(_audit(host, answer_authors="write-access")) == (1, 0, 0, 0)
-        assert _counts(_audit(host, answer_authors="humans")) == (0, 0, 0, 0)
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+        writer = _host([_thread(_root(), _reply("Tracked in #12", by=PR_AUTHOR))])
+        assert _counts(_audit(writer)) == (0, 0, 0, 0)
         bot = _host([_thread(_root(), _reply("Tracked in #12", by=HELPER_BOT))])
-        assert _counts(_audit(bot, answer_authors="humans")) == (1, 0, 0, 0)
+        assert _counts(_audit(bot)) == (1, 0, 0, 0)
 
     def test_the_reviewers_marker_replies_never_answer(self) -> None:
         host = _host([_thread(_root(), _reply(_DP, by=PR_AUTHOR))])
-        for mode in ("any", "humans"):
-            assert _counts(_audit(host, answer_authors=mode)) == (1, 0, 0, 0)
+        assert _counts(_audit(host)) == (1, 0, 0, 0)
+        assert _counts(_audit(host, trusted_bots="helper[bot]")) == (1, 0, 0, 0)
 
 
 # -- The replies check: overflow findings ------------------------------------------------------------
@@ -926,7 +967,7 @@ class TestRepliesOverflow:
         assert _counts(_audit(_host(reviews=reviews), fail_on="bug")) == (0, 0, 1, 0)
 
     def test_a_later_untrusted_line_at_the_reviewers_site_does_not_take_its_place(self) -> None:
-        # Under write-access the PR author's own answers do not count. A review
+        # Without write access the PR author's own answers do not count. A review
         # of theirs lists the site of the reviewer's unanswered bug with the
         # handle of another finding a maintainer did answer.
         bug, nit = _handle("bug", 40), _handle("nit", 7)
@@ -939,7 +980,7 @@ class TestRepliesOverflow:
         for reviews in ([reviewer], [reviewer, forged]):
             host = _host(reviews=reviews, comments=[_ack(nit, MAINTAINER)],
                          push=lambda login: login == MAINTAINER.login)
-            audit = _audit(host, answer_authors="write-access")
+            audit = _audit(host)
             assert [(f.fingerprint, f.line) for f in audit.overflow] == [(bug, 40)]
 
     def test_a_forged_file_level_line_does_not_take_the_place_of_the_reviewers(self) -> None:
@@ -979,12 +1020,11 @@ class TestRepliesOverflow:
         handle = _handle("bug", 7)
         reviews = [_review(_review_body(_overflow_line("bug", 7)))]
         host = _host(reviews=reviews, comments=[_ack(handle, PR_AUTHOR)], push=False)
-        assert _counts(_audit(host)) == (0, 0, 0, 0)
-        audit = _audit(host, answer_authors="write-access")
+        audit = _audit(host)
         assert _counts(audit) == (0, 0, 1, 0)
-        assert audit.overflow_notes == {handle: ACK_AUTHOR}
+        assert audit.overflow_notes == {handle: ACK_NO_WRITE}
         maintainer = _host(reviews=reviews, comments=[_ack(handle, MAINTAINER)], push=True)
-        assert _counts(_audit(maintainer, answer_authors="write-access")) == (0, 0, 0, 0)
+        assert _counts(_audit(maintainer)) == (0, 0, 0, 0)
 
 
 class TestOverflowShownHandle:
@@ -1716,12 +1756,21 @@ class TestFoundAgainOnANonBlockingThread:
         assert result.reopened == [] and result.skipped
         host.reply_to_review_comment.assert_not_called()
 
-    def test_a_maintainers_link_does_not_hold_the_bug_back(self) -> None:
-        # A person's link holds no bug (the hold audit's part (b)), so the bug
-        # is raised again on that thread, as without the link, rather than
-        # posted beside it as a second thread.
+    def test_a_maintainers_link_holds_the_bug_back(self) -> None:
+        # A writer's "Tracked in" on the reviewer's own thread, at the
+        # finding's place, holds a finding of any severity (rule (b'), X2).
         root = _root("suggestion")
         link = _reply("Tracked in #12", by=MAINTAINER)
+        host, result = self._post(root, _finding(), link, fail_on="bug")
+        assert result.reopened == [] and result.posted == [] and result.skipped
+        host.reply_to_review_comment.assert_not_called()
+
+    def test_the_pr_authors_link_does_not_hold_the_bug_back(self) -> None:
+        # The PR author's own "Tracked in" never holds by (b') (X2), write
+        # access or not, so the bug is raised again on that thread, as
+        # without the link, rather than posted beside it as a second thread.
+        root = _root("suggestion")
+        link = _reply("Tracked in #12", by=PR_AUTHOR)
         host, result = self._post(root, _finding(), link, fail_on="bug")
         assert result.reopened and result.posted == [] and result.audited == []
         assert _posted_bodies(host) == []
@@ -2029,17 +2078,23 @@ class TestDisputes:
         return host
 
     def test_a_dispute_counts_only_from_an_author_who_counts(self) -> None:
+        # Who can answer (CanAnswer): a bot only when trusted, a person with
+        # write access (push=True in _host).
         finding = _finding(severity="suggestion", title="Unused import detected")
         host = self._host(HELPER_BOT)
-        _, escalated = _reviewer(host, answer_authors="humans")._handle_disagreements(1, [finding])
+        _, escalated = _reviewer(host)._handle_disagreements(1, [finding])
         assert escalated == []
         host.create_issue.assert_not_called()
         host = self._host(PR_AUTHOR)
-        _, escalated = _reviewer(host, answer_authors="humans")._handle_disagreements(1, [finding])
-        assert escalated == [finding]
-        host = self._host(HELPER_BOT)
         _, escalated = _reviewer(host)._handle_disagreements(1, [finding])
         assert escalated == [finding]
+        host = self._host(HELPER_BOT)
+        _, escalated = _reviewer(host, trusted_bots="helper[bot]")._handle_disagreements(1, [finding])
+        assert escalated == [finding]
+        host = self._host(PR_AUTHOR)
+        host.get_push_permission.return_value = False
+        _, escalated = _reviewer(host)._handle_disagreements(1, [finding])
+        assert escalated == []
 
 
 # -- The CLI ----------------------------------------------------------------------------------------
@@ -2273,7 +2328,7 @@ class TestCliOnError:
 
 def _review_thread(title: str = TITLE) -> ReviewThread:
     body = f"{ICON['nit']} **{title}**\n\nwhy"
-    return ReviewThread(thread_id="T", comment_id=1, path="a.py", body=body, all_bodies=body, line=2)
+    return ReviewThread(thread_id="T", comment_id=1, path="a.py", body=body, line=2)
 
 
 class TestCliReplies:

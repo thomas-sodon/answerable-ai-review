@@ -50,6 +50,7 @@ def _thread(
 ) -> dict[str, Any]:
     root: dict[str, Any] = {"databaseId": 1, "path": path, "body": body, "line": line}
     if author is not None:
+        # Without __typename, "github-actions" stands for the reviewer (hosts.with_authors).
         root["author"] = {"login": author}
     return {
         "id": "T", "isResolved": resolved, "isOutdated": outdated,
@@ -68,6 +69,7 @@ def _host(
     host.get_pr_review_threads.return_value = threads or []
     host.get_pr_review_bodies.return_value = reviews or []
     host.get_pr_comment_bodies.return_value = comments or []
+    # Everyone may write (0.3.0's get_permission "write"), through the bridge.
     return trusted(host)
 
 
@@ -352,6 +354,18 @@ async def test_bug_the_verifier_revised_down_survives_a_summary_match() -> None:
         ("Lock is None", "suggestion", "bug"),
     ]
     assert result.duplicates == []
+
+
+@pytest.mark.asyncio
+async def test_finding_with_a_similar_title_is_left_to_the_session() -> None:
+    """Shared words don't settle it: the session sees the finding and decides."""
+    own_thread = _thread("\U0001f41b **Lock never released**\n\nd", line=3)
+    result, mock_query = await _run(
+        _host(threads=[own_thread]), _review(), _result({"duplicates": []}),
+    )
+    prompt = mock_query.await_args_list[1].kwargs["prompt"]
+    assert "Lock never acquired" in prompt.split("## Existing feedback")[0]
+    assert "Lock never acquired" in [f.title for f in result.findings]
 
 
 def test_long_items_are_clipped_and_budget_enforced(

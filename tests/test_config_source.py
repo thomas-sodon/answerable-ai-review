@@ -499,7 +499,7 @@ class TestReportEndToEnd:
 
         out = tmp_path / "out"
         monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-        thread = ReviewThread(thread_id="t", comment_id=1, path="b.py", body="🐛 **Leak**", all_bodies="", line=4)
+        thread = ReviewThread(thread_id="t", comment_id=1, path="b.py", body="🐛 **Leak**", line=4)
         code, _ = _main([*BASE_ARGV, "--mode", "replies"], unreplied=UnrepliedComments(inline=[thread]))
         assert code == 1
         outputs = self._outputs(out)

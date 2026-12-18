@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from hosts import MAINTAINER, OUTSIDER, PR_AUTHOR, REVIEWER, issue_record, trusted, written
 
-from answerable.github import GitHubError
-from answerable.identity import Authorship
+from answerable.github import GitHubClient, GitHubError
+from answerable.identity import Actor, Authorship
 from answerable.markers import _DEFECT_PERSISTS_MARKER
 from answerable.review import PRReviewer, ReviewFinding, ReviewThread
-from answerable.settings import Settings
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
+LABELS = [{"name": "ai-review"}]
+DEV = Actor("dev", False)  # a writer: the bridge reads push access by default
 
 MULTI_FILE_DIFF = """\
 diff --git a/a.py b/a.py
@@ -59,7 +62,7 @@ def _graphql_thread_node(
     reply_bodies: list[str] | None = None,
 ) -> dict[str, object]:
     comments: list[dict[str, object]] = [
-        {"databaseId": comment_id, "path": path, "body": body},
+        {"databaseId": comment_id, "path": path, "body": body, "author": {"login": "github-actions"}},
     ]
     for i, reply in enumerate(reply_bodies or []):
         comments.append({
@@ -92,8 +95,7 @@ class TestFindMatchingIssue:
     def test_returns_matching_issue(self) -> None:
         finding = _make_finding()
         issues = [
-            {"number": 42, "title": "review.py: unused import and dead code",
-             "body": "app/review.py has unused imports"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         result = PRReviewer._find_matching_issue(finding, issues)
         assert result is not None
@@ -112,8 +114,8 @@ class TestFindMatchingIssue:
     def test_returns_first_match(self) -> None:
         finding = _make_finding()
         issues = [
-            {"number": 1, "title": "review.py unused import", "body": "app/review.py detected"},
-            {"number": 2, "title": "review.py unused import again", "body": "app/review.py found"},
+            {"number": 1, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
+            {"number": 2, "title": "Unused import found", "body": "app/review.py", "labels": LABELS},
         ]
         result = PRReviewer._find_matching_issue(finding, issues)
         assert result is not None
@@ -131,8 +133,7 @@ class TestFilterTrackedFindingsAllSeverities:
     def test_filters_suggestion_tracked_by_issue(self) -> None:
         host = MagicMock()
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
@@ -144,8 +145,7 @@ class TestFilterTrackedFindingsAllSeverities:
     def test_filters_nit_tracked_by_issue(self) -> None:
         host = MagicMock()
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="nit")
@@ -174,37 +174,40 @@ class TestThreadDisputesFinding:
     def test_dispute_marker_on_last_reply(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=["Could not prove this defect with a failing test."],
+            reply_authors=["dev"], reply_by=[written(DEV)],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is True
+        assert _reviewer()._thread_disputes_finding(thread) is True
 
     def test_legacy_bug_wording_still_recognized(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=["Could not prove this bug with a failing test."],
+            reply_authors=["dev"], reply_by=[written(DEV)],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is True
+        assert _reviewer()._thread_disputes_finding(thread) is True
 
     def test_no_replies(self) -> None:
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug", reply_bodies=[],
+            body="bug", reply_bodies=[],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is False
+        assert _reviewer()._thread_disputes_finding(thread) is False
 
     def test_dispute_overridden_by_later_reply(self) -> None:
         """Only the last reply counts — a later reply (e.g. claim retry) cancels it."""
         thread = ReviewThread(
             thread_id="T1", comment_id=1, path="f.py",
-            body="bug", all_bodies="bug",
+            body="bug",
             reply_bodies=[
                 "Could not prove this defect",
                 "\u23f3 Working on a fix...",
             ],
+            reply_authors=["dev", "dev"], reply_by=[written(DEV), written(DEV)],
         )
-        assert PRReviewer._thread_disputes_finding(thread) is False
+        assert _reviewer()._thread_disputes_finding(thread) is False
 
 
 # ------------------------------------------------------------------
@@ -247,6 +250,18 @@ class TestHandleDisagreements:
             "Tracked in #99 \u2014 this finding was disputed on the thread and "
             "raised again on a later review, so it is now tracked as an issue."
         )
+
+    def test_similar_title_does_not_escalate(self) -> None:
+        """A new bug that only shares words with a disputed one gets posted."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Could not prove this defect."]),
+        ]
+        host.list_issues.return_value = []
+        finding = _make_finding(title="Unused import in helper")
+
+        assert _reviewer(host)._handle_disagreements(10, [finding]) == ([finding], [])
+        host.create_issue.assert_not_called()
 
     def test_reply_failure_still_escalates_finding(self) -> None:
         """A transient reply failure after the issue is created must not
@@ -306,9 +321,8 @@ class TestHandleDisagreements:
         thread = ReviewThread(
             thread_id="PRRT_1", comment_id=100, path="app/review.py",
             body="\U0001f4a1 **Unused import detected**\nos is unused",
-            all_bodies="\U0001f4a1 **Unused import detected**\nos is unused\n"
-                       "Could not prove this defect.",
-            reply_bodies=["Could not prove this defect."],
+            author="github-actions[bot]",
+            reply_bodies=["Could not prove this defect."], reply_authors=["dev"], reply_by=[written(DEV)],
             is_resolved=False, is_outdated=False,
             root_by=written(REVIEWER),
         )
@@ -320,7 +334,6 @@ class TestHandleDisagreements:
 
         assert escalated == [finding]
         assert remaining == []
-        assert "Tracked in #99" not in thread.all_bodies
         assert all("Tracked in #99" not in b for b in thread.reply_bodies)
 
     def test_escalates_disputed_finding_reuses_existing_issue(self) -> None:
@@ -331,8 +344,7 @@ class TestHandleDisagreements:
             ),
         ]
         host.list_issues.return_value = [
-            {"number": 42, "title": "review.py: unused import",
-             "body": "app/review.py has unused imports detected"},
+            {"number": 42, "title": "Unused import", "body": "app/review.py", "labels": LABELS},
         ]
         reviewer = _reviewer(host)
         finding = _make_finding(severity="suggestion")
@@ -368,8 +380,8 @@ class TestHandleDisagreements:
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
                 reply_bodies=[
-                    "Could not prove this defect.",
                     "Tracked in #42",
+                    "Could not prove this defect.",
                 ],
             ),
         ]
@@ -383,6 +395,19 @@ class TestHandleDisagreements:
         assert escalated == []
         host.create_issue.assert_not_called()
         host.reply_to_review_comment.assert_not_called()
+
+    def test_escalates_disputed_thread_that_only_mentions_an_issue(self) -> None:
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(reply_bodies=["Same shape as #42.", "Could not prove this defect."]),
+        ]
+        host.list_issues.return_value = []
+        host.create_issue.return_value = 99
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = _reviewer(host)._handle_disagreements(10, [finding])
+
+        assert (remaining, escalated) == ([], [finding])
 
     def test_skips_resolved_disputed_thread(self) -> None:
         """Resolved threads must not be escalated even when they end with a
@@ -409,8 +434,8 @@ class TestHandleDisagreements:
         host.reply_to_review_comment.assert_not_called()
 
     def test_skips_outdated_disputed_thread(self) -> None:
-        """Outdated threads (commented code has changed) must not be escalated
-        — escalation would contradict the ``skip outdated`` invariant."""
+        """Outdated threads (commented code has changed) are not escalated:
+        the code the dispute was about is gone."""
         host = MagicMock()
         host.get_pr_review_threads.return_value = [
             _graphql_thread_node(
@@ -532,10 +557,7 @@ class TestHandleDisagreements:
         self,
     ) -> None:
         """A single thread containing two bold-titled blocks must not be
-        escalated twice: after the first escalation the helper mirrors its
-        ``Tracked in #N`` reply into ``thread.reply_bodies`` /
-        ``thread.all_bodies`` so the second finding short-circuits via
-        ``_thread_has_issue_link``."""
+        escalated twice: a thread matches one finding at most."""
         root_body = (
             "\U0001f4a1 **Title A**\n\nDetails for A.\n\n"
             "\U0001f4a1 **Title B**\n\nDetails for B."
@@ -545,9 +567,9 @@ class TestHandleDisagreements:
             "isResolved": False,
             "comments": {"nodes": [
                 {"databaseId": 100, "path": "app/review.py",
-                 "body": root_body},
+                 "body": root_body, "author": {"login": "github-actions"}},
                 {"databaseId": 101, "path": "app/review.py",
-                 "body": "Could not prove this defect with a failing test."},
+                      "body": "Could not prove this defect with a failing test."},
             ]},
         }
         host = MagicMock()
@@ -584,7 +606,7 @@ class TestHandleDisagreements:
         ]
         host.create_issue.return_value = 55
         reviewer = _reviewer(host)
-        host.list_open_issues.side_effect = lambda: [issue_record(
+        host.list_open_issues.side_effect = lambda **_: [issue_record(
             77, "review.py unused import detected", "app/review.py unused imports detected", by=by,
         )]
         host.get_push_permission.side_effect = lambda login: login == MAINTAINER.login
@@ -598,6 +620,46 @@ class TestHandleDisagreements:
         body = host.reply_to_review_comment.call_args[0][2]
         assert "Tracked in #55" in body
         assert "#77" not in body
+
+    def test_matching_issue_without_number_falls_through_to_creation(self) -> None:
+        """If `_find_matching_issue` returns a dict missing 'number', the handler
+        falls through to creating a fresh issue rather than posting 'Tracked in #None'."""
+        host = MagicMock()
+        host.get_pr_review_threads.return_value = [
+            _graphql_thread_node(
+                reply_bodies=["Could not prove this defect."],
+            ),
+        ]
+        # Matching issue present but the 'number' key is absent.  The merged
+        # reviewer reads open issues through list_open_issues, so the node
+        # goes through the client's own parser, as GitHub would send it.
+        client = GitHubClient(repo="owner/repo")
+        node = {
+            "title": "Unused import", "body": "app/review.py", "lastEditedAt": None,
+            "author": {"__typename": "User", "login": "dev"},
+            "labels": {"nodes": [{"name": "ai-review"}]}, "timelineItems": {"nodes": []},
+        }
+        page = MagicMock(stdout=json.dumps({"data": {"repository": {"issues": {
+            "nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None},
+        }}}}))
+        host.create_issue.return_value = 55
+        reviewer = _reviewer(host)
+        host.list_open_issues.side_effect = lambda **kw: _listed(client, page, **kw)
+        finding = _make_finding(severity="suggestion")
+
+        remaining, escalated = reviewer._handle_disagreements(10, [finding])
+
+        assert remaining == []
+        assert escalated == [finding]
+        host.create_issue.assert_called_once()
+        body = host.reply_to_review_comment.call_args[0][2]
+        assert "Tracked in #55" in body
+        assert "#None" not in body
+
+
+def _listed(client: GitHubClient, page: MagicMock, **kw: object) -> list[object]:
+    with patch.object(client, "_run", return_value=page):
+        return list(client.list_open_issues(**kw))
 
 
 # ------------------------------------------------------------------
@@ -871,16 +933,14 @@ class TestDisputedOutdatedThread:
         assert (new, skip, reopen) == ([], [bug], [])
 
     def test_a_dispute_that_does_not_count_does_not_hold_the_bug_back(self) -> None:
-        # Under answer_authors = "humans" a bot's dispute is nobody's answer:
-        # the thread still needs one, so the bug is raised again there.
+        # A bot that is not in trusted-bots cannot answer, so its dispute is
+        # nobody's answer: the thread still needs one, so the bug is raised
+        # again there.
         host = self._host(_DISPUTE)
         host.get_pr_review_threads.return_value[0]["comments"]["nodes"][1]["author"] = {
             "__typename": "Bot", "login": "helper",
         }
-        reviewer = PRReviewer(
-            "owner/repo", code_host=trusted(host),
-            settings=Settings().replace(answer_authors="humans"),
-        )
+        reviewer = PRReviewer("owner/repo", code_host=trusted(host))
         bug = _make_finding(severity="bug")
 
         result = reviewer.post_review(10, [bug], "Summary", diff=None)

@@ -88,7 +88,7 @@ class TestDeclarations:
         "context-paths-on-forks", "full-review", "review-check-name", "replies-check-name",
         "findings-file", "sarif-file", "debug-transcript-dir",
         "fail-on", "fail-on-new-findings", "observe", "on-error", "fail-on-incomplete",
-        "resolvers", "answer-authors", "bot-login",
+        "resolvers", "trusted-bots",
     ])
     def test_inputs_default_to_empty(self, name: str) -> None:
         assert re.search(r'^    default: ""$', _input_block(name), re.MULTILINE)
@@ -202,29 +202,27 @@ class TestMapping:
         code, args, out = _run(
             tmp_path, profile="quiet", min_severity="bug", min_confidence="medium", pre_existing="omit",
             max_findings="7", fail_on="bug", fail_on_new_findings="false", observe="true", on_error="warn",
-            fail_on_incomplete="true", resolvers="has-reply", answer_authors="write-access",
-            bot_login="my-app[bot]",
+            fail_on_incomplete="true", resolvers="has-reply", trusted_bots="my-app[bot]",
         )
         assert code == 0, out
         assert _flags(args)[4:] == [
             "--profile", "quiet", "--min-severity", "bug", "--min-confidence", "medium",
             "--pre-existing", "omit", "--max-findings", "7",
             "--fail-on", "bug", "--no-fail-on-new-findings", "--observe", "--on-error", "warn",
-            "--fail-on-incomplete", "--resolvers", "has-reply", "--answer-authors", "write-access",
-            "--bot-login=my-app[bot]",
+            "--fail-on-incomplete", "--resolvers", "has-reply", "--trusted-bots=my-app[bot]",
         ]
         parsed = _build_parser().parse_args(args)
         assert {
             name: getattr(parsed, name) for name in (
                 "profile", "min_severity", "min_confidence", "pre_existing", "max_findings", "fail_on",
                 "fail_on_new_findings", "observe", "on_error", "fail_on_incomplete", "resolvers",
-                "answer_authors", "bot_login",
+                "trusted_bots",
             )
         } == {
             "profile": "quiet", "min_severity": "bug", "min_confidence": "medium", "pre_existing": "omit",
             "max_findings": 7, "fail_on": "bug", "fail_on_new_findings": False, "observe": True,
             "on_error": "warn", "fail_on_incomplete": True, "resolvers": "has-reply",
-            "answer_authors": "write-access", "bot_login": "my-app[bot]",
+            "trusted_bots": "my-app[bot]",
         }
 
     GATE_BOOLEANS = ("fail-on-new-findings", "observe", "fail-on-incomplete")

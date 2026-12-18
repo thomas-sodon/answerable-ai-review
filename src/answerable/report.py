@@ -176,6 +176,11 @@ class RunReport:
     not_reviewed_items: list[tuple[str, str]] = field(default_factory=list)
     # Whether the review read every file it did not leave out (None: no review).
     coverage_complete: bool | None = None
+    # The files the size limits left out or cut short (answerable.shard.Unreviewed),
+    # and the passes whose answer from Claude was unusable twice (None: no review).
+    files_left_out: int | None = None
+    files_cut_short: int | None = None
+    unusable_passes: list[str] | None = None
     reviewed_sha: str | None = None
     skipped_reason: str | None = None
     # Passes after the review that stopped at a session cap.
@@ -311,6 +316,9 @@ class RunReport:
             "truncated_files": self.truncated_files,
             "not_reviewed": dict(self.not_reviewed),
             "coverage_complete": self.coverage_complete,
+            "files_left_out": self.files_left_out,
+            "files_cut_short": self.files_cut_short,
+            "unusable_passes": list(self.unusable_passes) if self.unusable_passes is not None else None,
             "skipped_reason": self.skipped_reason,
             "config_source": self.config.source if self.config.found and not self.config.parse_error else "none",
             "duration_seconds": round(end - self.started, 1),

@@ -416,7 +416,7 @@ def test_a_body_that_fails_the_last_check_is_never_posted(monkeypatch: pytest.Mo
 def _ai_thread() -> ReviewThread:
     body = PRReviewer._format_finding_body(_finding())
     return ReviewThread(
-        thread_id="T1", comment_id=11, path="a.py", body=body, all_bodies=body, line=2,
+        thread_id="T1", comment_id=11, path="a.py", body=body, line=2,
         root_by=written(REVIEWER),
     )
 
