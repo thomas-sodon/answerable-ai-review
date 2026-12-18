@@ -5723,7 +5723,8 @@ class PRReviewer:
         checked — someone may have said it is not fixed.  A rightly disputed
         one is skipped instead if it is gone or the dispute judged no longer
         stands (:meth:`_judged_dispute_stands`), whether a finding matches it
-        or not.
+        or not; when it stands but for a reading of someone past the run's
+        permission budget, the log says so, as the dry run does.
 
         The thread is resolved first and the reply posted only once that
         succeeds, so a failed resolve leaves the thread exactly as it was for
@@ -5749,6 +5750,18 @@ class PRReviewer:
         for entry in fixed:
             thread = by_id.get(entry.thread.thread_id)
             title = _extract_thread_title(entry.thread.body or "") or "(untitled)"
+            if (
+                entry.disputed and thread is not None and thread.thread_id not in resolved_ids
+                and not self._judged_dispute_stands(entry, thread, ctx)
+                and self._judged_dispute_stands(entry, thread, ctx, stands=True)
+            ):
+                # Only a reading of someone past the budget voids it (X5).
+                logger.info(
+                    "Not accepting the dispute of '%s' in %s: someone's permission was not "
+                    "read (past the %d-person permission budget), so it stands",
+                    title, entry.thread.path, MAX_ANSWER_LOOKUPS,
+                )
+                continue
             if (
                 thread is None
                 or thread.thread_id in resolved_ids

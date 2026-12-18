@@ -1885,6 +1885,27 @@ def test_a_dry_run_does_not_say_it_would_resolve_a_right_dispute_past_the_budget
         assert len(posted.resolved) == accepted
 
 
+def test_a_real_run_says_why_it_does_not_accept_a_right_dispute_past_the_budget(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # lead's right dispute is read past the budget, so a real run does not
+    # accept it, as X5 says; its log used to say the thread "changed since the
+    # fix check or a finding matches it", though neither happened, while the
+    # dry run gave the real reason (B4).
+    node = _node(("lead", DISPUTE))
+    host = _host(node)
+    host.get_permission.side_effect = lambda login: "write" if login in ("dev", "lead") else "read"
+    reviewer, result = _reviewed(host, RIGHT, spent=MAX_PERMISSION_LOOKUPS)
+    assert reviewer._answerers.unread("lead") == "budget"
+    assert [(e.thread.thread_id, e.disputed) for e in result.fixed] == [("T1", True)]
+    with caplog.at_level(logging.INFO, logger="answerable"):
+        posted = reviewer.post_review(1, [], "s", diff=DIFF, fixed=result.fixed, rejected=result.rejected)
+    assert posted.resolved == []
+    assert "Not accepting the dispute of 'Division by zero' in a.py: someone's permission was not read" in caplog.text
+    assert "past the 50-person permission budget" in caplog.text
+    assert "it changed since the fix check" not in caplog.text
+
+
 def test_a_dry_run_says_a_right_dispute_is_left_open_with_the_reviewer_unknown(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

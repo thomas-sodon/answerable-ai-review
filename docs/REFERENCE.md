@@ -1053,7 +1053,7 @@ candidate.
   (*would reply and leave it open* when the reviewer's identity can't be read),
   *Rightly disputed, not accepted* (the dispute, or something after it, is by
   someone [past the 50-person budget](#who-can-answer), so a real run does
-  nothing) and
+  nothing but log that) and
   *Wrongly disputed (would reply)*, each thread once, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
