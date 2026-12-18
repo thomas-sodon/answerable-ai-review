@@ -3316,7 +3316,9 @@ class PRReviewer:
         when a link holds the finding (:meth:`_link_holds`: the reviewer's
         own "Tracked in #N" reply, or a "tracked in" reply by someone else
         who can answer, :meth:`_tracked_by_writer`), when an answer still
-        stands on it (:meth:`_effectively_open`), or when the reviewer
+        stands on it (:meth:`_effectively_open`) and, judged as the open
+        thread it was, it still gates the finding (:meth:`_thread_gates`,
+        part (a) of :mod:`answerable.holds`), or when the reviewer
         accepted its dispute (:meth:`_dispute_accepted`).  An overruled
         rejection is escalated first (:meth:`_overruled_rejection`); it is
         reopened only when that fails.
@@ -3330,7 +3332,7 @@ class PRReviewer:
             and thread.is_resolved
             and gate_severity(finding) == "bug"
             and not self._link_holds(finding, thread, ctx)
-            and not self._effectively_open(thread, ctx)
+            and not (self._effectively_open(thread, ctx) and self._thread_gates(finding, thread, ctx))
             and not self._dispute_accepted(finding, thread, ctx)
         )
 
@@ -3458,9 +3460,10 @@ class PRReviewer:
           (:meth:`_match_findings_to_threads`); post as new inline comment.
         * **skip** — the paired thread is open, or resolved and not to be
           reopened: a link holds the finding (:meth:`_link_holds`), an
-          answer still stands on it (:meth:`_effectively_open`), the
-          reviewer accepted its dispute (:meth:`_dispute_accepted`), or the
-          finding is not a bug.
+          answer still stands on it (:meth:`_effectively_open`) and the
+          thread, judged as the open one it was, still gates the finding
+          (:meth:`_thread_gates`), the reviewer accepted its dispute
+          (:meth:`_dispute_accepted`), or the finding is not a bug.
         * **reopen** — the finding is a bug and the paired thread is
           resolved without any of those (:meth:`_should_reopen`), or is open
           and outdated (:meth:`_should_raise_again`); or the finding blocks

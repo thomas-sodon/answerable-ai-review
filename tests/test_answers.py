@@ -928,6 +928,35 @@ def test_a_resolve_github_names_no_resolver_for_leaves_the_thread_as_it_was(
     assert (result.reopened, result.skipped, result.posted) == (([BUG], [], []) if reopens else ([], [BUG], []))
 
 
+_NIT_ROOT = "\u270f\ufe0f **Cache key ignores tenant**\n\nd"
+
+
+@pytest.mark.parametrize(("root", "resolved_by", "outdated"), [
+    pytest.param(_NIT_ROOT, None, False, id="its-root-does-not-block"),
+    pytest.param(_NIT_ROOT, "stranger", False, id="its-root-does-not-block-resolved-by-a-stranger"),
+    pytest.param(FINDING, None, True, id="outdated"),
+])
+def test_a_bug_an_effectively_open_thread_does_not_gate_reopens_it(
+    root: str, resolved_by: str | None, outdated: bool,
+) -> None:
+    # Regression: the thread is judged as the open one it was (D8 case 1).
+    # Where that open thread would not gate the bug (a nit root under
+    # fail-on: bug, or an outdated thread), no rule holds the bug, so it
+    # reopens the reviewer's own thread (holds.py, section 2.5) instead of
+    # being posted again beside it as a new finding.
+    node = {**_node(("dev", FIX), root=root, resolved=True, resolved_by=resolved_by), "isOutdated": outdated}
+    host = _live_host(node)
+    reviewer = PRReviewer("o/r", code_host=host, settings=Settings().replace(fail_on="bug"))
+    (thread,) = reviewer._parse_review_threads(host.get_pr_review_threads(1))
+    assert reviewer._effectively_open(thread, reviewer._trust_context(1))
+
+    result = reviewer.post_review(1, [BUG], "s")
+
+    assert (result.reopened, result.skipped, result.posted, result.audited) == ([BUG], [], [], [])
+    host.unresolve_review_thread.assert_called_once_with("T1")
+    assert node["comments"]["nodes"][-1]["body"].startswith(_DEFECT_PERSISTS_MARKER)
+
+
 def _edited(node: dict[str, Any], index: int, editor: str) -> dict[str, Any]:
     """*node* with its comment *index* edited by *editor*."""
     node["comments"]["nodes"][index].update(lastEditedAt="2026-01-01T00:00:00Z", editor=_author(editor))
