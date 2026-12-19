@@ -1,5 +1,88 @@
 # Changelog
 
+## [0.4.0](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.3.0...v0.4.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* pull requests 0.3.0 passed can turn red, and some workflows need a change; Upgrading in docs/REFERENCE.md lists each change
+* the action now applies the default branch's answerable.toml, which 0.3.0's action ignored, and every job needs contents: read; a failed read, or a settings file over 64 KB, a symlink or a directory, stops the run with exit 1, and config: off reads none
+* a REVIEW.md (else .github/answerable/REVIEW.md) and .github/answerable/learnings.md on the default branch now steer the review, and one that can't be read stops it with exit 1; instructions-file: off and learnings-file: off read none
+* the review and --dry-run stop with exit 1 when credentials are readable in the working directory, such as the token actions/checkout leaves in .git/config without persist-credentials: false
+* dry-run, verify-findings, dedupe-findings and resolve-fixed-threads take only true, false or nothing; any other value, such as True or yes, stops the run instead of quietly using the default
+* ANSWERABLE_REQUIRE_COMMENT_REPLIES, and require_comment_replies in a settings file, no longer turn a review step into the reply check; use mode: replies
+* a reply by anyone that starts like *defect persists*, *resolved automatically*, *Dispute accepted* or *Dispute not accepted* makes the thread need an answer again, and an answer, dispute or link that someone who can't answer edited no longer counts
+* a run reads at most 50 people's permissions; past that, a reply or resolve that would answer doesn't count, and nothing by someone past the budget keeps a dispute from being checked or a bug from being raised again
+* threads someone else started, open or with a dispute the reviewer accepted, no longer keep a finding from being posted, and a bug found again on a resolved one is posted as a new comment instead of reopening it
+* a finding 6 to 20 lines from the reviewer's own thread that isn't outdated is now posted
+* a bug found again on the reviewer's own outdated thread gets a *defect persists* reply there and fails the review, and an answer given before that reply no longer counts
+* a comment by a bot, the pull request's author or someone without write access no longer holds back a nit or suggestion that fails the check
+* a *tracked in* reply by the pull request's author no longer holds a finding back
+* an ai-review issue holds a finding back only when the reviewer opened it with the finding's file on its File line, or a person with write access who isn't the author opened it naming the file and two words of the title, and nobody else edited it
+* when someone who can answer resolves a thread after *Dispute not accepted* and a later review finds the bug again, it files an issue and replies *Tracked in #N*, and reopens the thread if the issue can't be filed
+* a dispute on a thread that, say, a fork's author resolved is now checked against the code, and a reason the code contradicts unresolves the thread until it is answered again
+* a resolve by the bot that posted a finding counts only when it is the token's account or in trusted-bots, so run the review and replies jobs under the same token
+* a reply by anyone that mentions an issue, such as see #N, fixed by #N or an issue URL, now keeps the fix check from resolving the thread, so a person closes it
+* .lock files other than known lockfiles are now reviewed, and a .min.js, .min.css or generated file is left out only when its content shows it, so more findings can be posted
+* the reply check fails with result withheld while another open pull request at the same commit has an unanswered blocking finding, or while a pull request from a fork and one from this repository share that commit, and stops with exit 1 past 5,000 open pull requests or 10 others at the commit
+* a pull request whose reviews, threads, comments or replies need more than 50 pages of 100 now stops the run with exit 1
+* the review is posted on the commit it read; when a force-push takes that commit out of the pull request during the run, or the head moves during each of three reads of the diff, nothing is posted and the run fails with exit 1
+* when the working directory's HEAD is neither the reviewed commit nor the merge commit actions/checkout makes, fixed threads are no longer resolved and still need an answer
+
+### Features
+
+* add a prompt for AI agents to each finding with agent-prompt ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* add team instructions, noise control, gate policy and exports ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* add the /answerable review, recheck and help comment commands ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* check a dispute on a thread someone who can't answer resolved ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* check true-or-false inputs ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* choose the model, a fallback model and the effort, and cap cost, turns and time per run ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* choose what fails the gate with fail-on, resolvers, observe, on-error and fail-on-incomplete ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* clean what the model writes before posting it, and, with verification on, post a one-click suggestion only when the verifier judged it a correct, minimal fix ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* count a tracking issue only when the reviewer or another writer opened it ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* follow review-instructions, per-path instructions and exclusions, and write in the language you choose ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* follow REVIEW.md and a learnings file from the default branch as the team's instructions ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* give each finding a category, a confidence, a trigger and the team rule it applies, and say when its defect was already there ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* give the model the pull request's text as data, in tags named at random for each run, with hidden characters removed ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* give the review AGENTS.md, CLAUDE.md and copilot-instructions from the default branch, linked issues and other checked-out directories as context ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* hold a finding back only at its place ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* hold back findings by severity, confidence, category, pre-existing code or a per-run cap, or with one profile ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* ignore the pull request author's tracked-in replies when holding findings ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* keep a thread with any issue link out of the fix check ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* know the reviewer by its token ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* leave out lockfiles by name and generated or minified files by their content ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* let a copy of a reviewer's note, or an edit by someone who can't answer, undo an answer ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* let only other writers' comments hold a nit or suggestion back ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* let only the `mode` input pick the reply check in the action ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* let threads someone else started hold nothing back ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* narrow the review with include-paths, exclude-paths and the default branch's .gitattributes, and warn about changes to sensitive paths ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* post the review on the commit it reviewed ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* raise a bug found again on the reviewer's own outdated thread ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* read answerable.toml from the default branch in every mode of the action ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* read at most 50 people's permissions per run ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* read every page of reviews, threads and comments, up to 50 pages ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* review a branch or the working tree before opening a pull request with answerable --local ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* review a pull request GitHub refuses to diff as too large from its list of changed files ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* run on Amazon Bedrock, Google Vertex AI, Microsoft Foundry, an LLM gateway or GitHub Enterprise Server ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* run the fix check only on the reviewed commit's checkout ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* run the reply check for the queued pull request in a merge queue ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* sign review markers with marker-key, pass an unchanged diff on the last signed verdict, and fail on edited reviews with tamper-check ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* skip drafts, labelled pull requests, other base branches and chosen authors ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* stop the review when Claude could read credentials in the checkout ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* track an overruled rejection with an ai-review issue ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* withhold a pass while another open pull request shares the head commit ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+* write a job summary and step outputs, and export findings as JSON or SARIF and session transcripts for debugging ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+
+
+### Bug Fixes
+
+* fit every review body, comment and reply within GitHub's size limit, so a long review no longer fails the run ([5efbcfa](https://github.com/thomas-sodon/answerable-ai-review/commit/5efbcfabae734fbd34d6b4addc74a28766d26b13))
+
+
+### Documentation
+
+* document the new review features, with tests of the command line, action and replies ([#40](https://github.com/thomas-sodon/answerable-ai-review/issues/40)) ([fd14b78](https://github.com/thomas-sodon/answerable-ai-review/commit/fd14b78c734fb1560c546082e4e9fc9f5f96bdbe))
+
 ## [0.3.0](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.2.1...v0.3.0) (2026-12-17)
 
 
