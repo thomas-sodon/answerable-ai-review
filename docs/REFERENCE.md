@@ -31,7 +31,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 
 | Variable | Needed for |
 |---|---|
-| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | the review itself (not needed for `--mode replies`, or for a [skipped review](#skipping-a-review) in the action). With `anthropic_base_url`, `ANTHROPIC_AUTH_TOKEN` also works. With another `provider`, that provider's credentials instead: see [Providers and gateways](#providers-and-gateways) |
+| `ANTHROPIC_API_KEY` | the review itself (not needed for `--mode replies`, or for a [skipped review](#skipping-a-review) in the action). With `anthropic_base_url`, `ANTHROPIC_AUTH_TOKEN` also works. With another `provider`, that provider's credentials instead: see [Providers and gateways](#providers-and-gateways) |
 | `GH_TOKEN` / `GITHUB_TOKEN` (or a `gh auth login` session) | reading the PR, posting reviews, opening escalation issues. On a [GitHub Enterprise Server](#github-enterprise-server), `GH_ENTERPRISE_TOKEN` |
 
 The GitHub token needs `pull-requests: write` to post reviews and reply on threads, `contents: write` to resolve or
@@ -197,7 +197,7 @@ the environment, never from a settings file.
 
 | `provider` | Needs in the environment | Notes |
 |---|---|---|
-| `anthropic` (default) | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | The Anthropic API |
+| `anthropic` (default) | `ANTHROPIC_API_KEY` | The Anthropic API |
 | `bedrock` | `AWS_REGION`, and `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or `AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN` | Amazon Bedrock. `aws-actions/configure-aws-credentials` sets the variables. `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` skips the credential check, for a gateway that signs requests |
 | `vertex` | `CLOUD_ML_REGION` and `ANTHROPIC_VERTEX_PROJECT_ID` | Google Vertex AI, with Application Default Credentials |
 | `foundry` | `ANTHROPIC_FOUNDRY_RESOURCE` or `ANTHROPIC_FOUNDRY_BASE_URL` | Microsoft Foundry, with `ANTHROPIC_FOUNDRY_API_KEY` or Microsoft Entra ID |
@@ -2744,8 +2744,8 @@ The model and effort default to `REVIEW_MODEL` and `REVIEW_EFFORT` in `src/answe
 
 | Input | Default | Meaning |
 |---|---|---|
-| `anthropic-api-key` | — | Anthropic API key |
-| `claude-code-oauth-token` | — | Claude Code OAuth token (alternative to the key) |
+| `anthropic-api-key` | — | Anthropic API key, from the Claude Console ([how](https://platform.claude.com/docs/en/get-api-key)) |
+| `claude-code-oauth-token` | — | Legacy, still accepted for existing setups: a Claude Code OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`) in place of `anthropic-api-key` |
 | `github-token` | `github.token` | Token used by `gh`. Answerable posts as, and trusts only, this token's account: pass the same token to the review and the replies jobs ([Trust and markers](#trust-and-markers)) |
 | `repo` | current repository | `owner/repo` |
 | `pr-number` | triggering PR, or the one commented on | Pull request number. Not needed with `mode: command` or on a `merge_group` event |
