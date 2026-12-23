@@ -83,7 +83,8 @@ def check_sample(sample, agg, public):
                              "gives the published pool positions")
     order = list(range(1, n + 1))
     random.Random(sample["second_pass_order_seed"]).shuffle(order)
-    check(sorted(order) == list(range(1, n + 1)), "the second-pass order is a permutation of the sample")
+    check(order == sample["second_pass_judging_order"],
+          f"random.Random({sample['second_pass_order_seed']}).shuffle gives the published second-pass order")
     pool_repos = sample["pool_repositories"]
     check(sum(pool_repos["public"].values()) + pool_repos["8 private repositories"] == sample["pool_size"],
           "the pool's repositories add up to the pool")
@@ -119,6 +120,13 @@ def check_sample(sample, agg, public):
                    "unclear": agg["pass1_labels"]["unclear"]}
     check(all(p1.get(k, 0) == v for k, v in p1_expected.items()), "agreement cells match the first pass")
     check(all(p2.get(k, 0) == v for k, v in agg["pass2_correctness"].items()), "agreement cells match the second pass")
+    check(sum(agg["fix_writer_of_correct_fixed"].values()) == final["correct-fixed"],
+          "fix writers add up to the correct-fixed findings")
+    fixes = agg["fix_commits"]
+    check(sum(fixes.values()) == n and fixes["fix"] == final["correct-fixed"],
+          "fix commits add up to the sample, with one fix for each correct-fixed finding")
+    check(sum(agg["fix_or_follow_up_commit_writer"].values()) == n - fixes["none"],
+          "every fix or follow-up commit has a writer")
     low = agg["low_confidence_in_either_pass"]
     check(sum(low["final_labels"].values()) == low["findings"], "the low-confidence findings add up")
     check(sum(agg["confidence_final"].values()) == n, "the final confidence levels add up to the sample")
@@ -181,6 +189,12 @@ def report_sample(agg):
         print("  " + precision_line(f"severity {sev}", c))
     print("  " + precision_line("First pass alone", agg["pass1_labels"]))
     print("  " + precision_line("Second pass alone", agg["pass2_correctness"]))
+
+    fixes = agg["fix_commits"]
+    print("\nWho made the fixes")
+    print(f"  Fix or follow-up commits: {n - fixes['none']} ("
+          + ", ".join(f"{k} {v}" for k, v in fixes.items() if k != "none") + f"); no fix commit: {fixes['none']}")
+    print("  Made with: " + ", ".join(f"{k} {v}" for k, v in agg["fix_or_follow_up_commit_writer"].items()))
 
     cells = agg["pass_agreement_cells"]
     p1, p2 = tally(cells, "pass1"), tally(cells, "pass2")

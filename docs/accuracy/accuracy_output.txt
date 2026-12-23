@@ -1,6 +1,6 @@
 Checks: the labeled sample
 ok    random.Random(20261223).sample(range(433), 60) gives the published pool positions
-ok    the second-pass order is a permutation of the sample
+ok    random.Random(60223).shuffle gives the published second-pass order
 ok    the pool's repositories add up to the pool
 ok    the public pool list has one entry for each pool finding in a public repository
 ok    the draw takes 2 of the 24 public findings in the pool, and those are exactly the published rows
@@ -35,6 +35,9 @@ ok    public rows match the public group for unclear
 ok    agreement cells add up to the sample
 ok    agreement cells match the first pass
 ok    agreement cells match the second pass
+ok    fix writers add up to the correct-fixed findings
+ok    fix commits add up to the sample, with one fix for each correct-fixed finding
+ok    every fix or follow-up commit has a writer
 ok    the low-confidence findings add up
 ok    the final confidence levels add up to the sample
 ok    the documentation-checked findings add up
@@ -78,6 +81,10 @@ Precision
   severity nit: 7/7 = 100.0% (Wilson 95%: 64.6%-100.0%), unclear excluded: 0
   First pass alone: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
   Second pass alone: 59/59 = 100.0% (Wilson 95%: 93.9%-100.0%), unclear excluded: 1
+
+Who made the fixes
+  Fix or follow-up commits: 58 (fix 57, follow-up (deferral note) 1); no fix commit: 2
+  Made with: Claude Code 58
 
 Agreement between the passes (correct / wrong / unclear)
   59/60 = 98.3%; Cohen's kappa 0.50 (chance agreement 96.7%, so kappa says little when nearly every label is the same)

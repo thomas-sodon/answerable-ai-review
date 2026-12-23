@@ -72,6 +72,14 @@
  "fix_writer_of_correct_fixed": {
   "Claude Code": 57
  },
+ "fix_commits": {
+  "none": 2,
+  "fix": 57,
+  "follow-up (deferral note)": 1
+ },
+ "fix_or_follow_up_commit_writer": {
+  "Claude Code": 58
+ },
  "pass1_labels": {
   "correct-fixed": 57,
   "correct-tracked-or-deferred": 1,

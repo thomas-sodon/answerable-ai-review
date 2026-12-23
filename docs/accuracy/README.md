@@ -101,7 +101,7 @@ How the 1,216 fixed threads were closed:
 
 - **Pool.** The pool was the 433 inline findings on code files from reviews with the disprove pass (`verify-findings`) on, out of the 1,250 inline findings posted in the window. Files with a document extension were left out. The 433 come from 10 of the 13 repositories: 24 from the 2 public ones and 409 from 8 private ones.
 - **Draw.** The draw was `random.Random(20261223).sample(range(433), 60)`. The pool is in the order the metrics script listed the findings, repository by repository. The metrics script made the draw before any finding was labeled, and the sample was used as drawn. It is a simple random sample, not stratified by repository.
-- **What a reader can check.** The draw itself can be checked. So can the fact that the public findings it picks (pool positions 320 and 324, out of public positions 303 to 326) are the two published rows. The order of the private positions isn't published, so which private finding sits at each position can't be checked from outside.
+- **What a reader can check.** The draw itself can be checked. So can the fact that the public findings it picks (pool positions 320 and 324, out of public positions 303 to 326) are the two published rows. The order of the private positions isn't published, so which private finding sits at each position can't be checked from outside. The script also checks that the published second-pass order is the one its seed gives, but whether the second pass followed it can't be checked from outside.
 - **First pass.** Each finding was labeled from its review thread and from the commits pushed to its PR after it, read with the GitHub API. There were five labels: correct-fixed, correct-tracked-or-deferred, correct-disputed-by-author, wrong (a false positive) and unclear.
   - A finding counted as **correct** when the failure it describes can happen as stated and is unwanted, given what the code is for. Small slips in detail were allowed.
   - It counted as **wrong** when the failure can't happen as described, or is intended or harmless.
@@ -134,8 +134,8 @@ How the 1,216 fixed threads were closed:
 - `README.md`: this file.
 - `accuracy.py`: checks the data and prints the counts, shares and intervals in this README. It needs only the standard library, and Python 3.9, 3.12, 3.13 and 3.14 give the same output. It exits with status 1 if any check fails.
 - `accuracy_output.txt`: what `accuracy.py` printed for this commit.
-- `sample.json`: the seed, the pool rule and size, the 60 pool positions in draw order, and the pool position and thread link of each of the 24 pool findings in public repositories.
-- `aggregate.json`: label counts for the sample overall and by group, severity and PR writer. It also holds the counts for each pass, how the passes compare, the one settled disagreement, and the low-confidence and documentation-checked findings.
+- `sample.json`: the seed, the pool rule and size, the 60 pool positions in draw order, and the order in which the second pass judged the sample. It also gives the pool position and thread link of each of the 24 pool findings in public repositories.
+- `aggregate.json`: label counts for the sample overall and by group, severity and PR writer. It also holds the fix and follow-up commits and who made them, the counts for each pass, how the passes compare, the one settled disagreement, and the low-confidence and documentation-checked findings.
 - `public_findings.tsv`: one row for each sampled finding in a public repository. Each row has links to the thread, the PR and the fix commit, both passes' labels and notes, and who wrote the PR and the fix.
 - `reviews.json`: the review-level counts, as totals only.
 
