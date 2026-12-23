@@ -9,8 +9,9 @@ This folder holds two kinds of data about the findings answerable-ai-review post
 
 ## Read these limits first
 
-1. **Claude Code wrote the PRs and most of the fixes.** All 13 repositories belong to Thomas Sodon, and no PR came from an outside contributor.
+1. **Claude Code wrote most of the PRs and most of the fixes.** All 13 repositories belong to Thomas Sodon, and no PR came from an outside contributor.
    - In the six repositories with the most reviews, 362 of the 375 PRs opened from his account since 2026-11-03 (96.5%) carry a Claude Code marker.
+   - Bots opened the PRs behind 68 of the 1,417 reviews.
    - 1,000 of the 1,250 inline threads (80.0%) have a reply signed by Claude Code.
    - In the labeled sample, all 60 PRs and all 58 fix or follow-up commits were made with Claude Code.
 
