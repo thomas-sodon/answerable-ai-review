@@ -49,7 +49,6 @@ queue_rules:
       title: pr-title
       body: empty
 merge_queue:
-  mode: serial
   max_parallel_checks: 1
 # Queue every same-repo PR once it meets queue_conditions; omitted, Mergify
 # queues only on `@Mergifyio queue`. Fork PRs are left out: a person reviews one
