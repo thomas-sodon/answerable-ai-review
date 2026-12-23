@@ -1,0 +1,111 @@
+{
+ "window": "2026-11-03 to 2026-12-23",
+ "computed": "2026-12-23, by a metrics script (not published), from the review threads and the review runs' Actions logs, read with the GitHub API",
+ "checkable": "11 of the 13 repositories are private, so the per-repository inputs are not published. accuracy.py checks that these counts agree with each other and with the labeled sample. The threads in the two public repositories can be compared with GitHub.",
+ "repositories": {
+  "with_reviews": 13,
+  "public": [
+   "answerable-ai-review",
+   "claude-code-pipeline"
+  ],
+  "private": 11,
+  "owner": "thomas-sodon, all 13",
+  "visibility_checked": "2026-12-23, GitHub REST API"
+ },
+ "review_rule": "A run of a review workflow that was not cancelled and whose latest attempt finished at least one Claude session. A re-run of the same run counts once; each push counts again.",
+ "reviews": {
+  "total": 1417,
+  "by_disprove_pass": {
+   "on": 1259,
+   "off": 158
+  },
+  "by_pr_opener": {
+   "the maintainer's account": 1349,
+   "bots": 68,
+   "outside contributors": 0
+  },
+  "posted_nothing": 691
+ },
+ "pull_requests": {
+  "distinct": 459,
+  "as_counted_by_the_metrics_script": 454,
+  "release_please_prs": [
+   14,
+   17,
+   23,
+   30,
+   32,
+   42
+  ],
+  "correction": "GitHub links every release-please run in answerable-ai-review to the release PR that is open now (#42), so the metrics script counts 1 PR where there were 6."
+ },
+ "claude_code_marker": {
+  "scope": "PRs opened from the maintainer's account from 2026-11-03 in the 6 repositories with the most reviews",
+  "prs": 375,
+  "with_marker": 362,
+  "marker": "a claude/ branch, or Claude Code credit in the PR description"
+ },
+ "findings_posted": {
+  "inline": 1250,
+  "overflow_in_review_body": 33
+ },
+ "inline_by_severity": {
+  "bug": 490,
+  "suggestion": 503,
+  "nit": 257
+ },
+ "document_extensions": [
+  ".md",
+  ".mdx",
+  ".markdown",
+  ".txt",
+  ".rst",
+  ".adoc"
+ ],
+ "inline_outcomes": {
+  "code": {
+   "findings": 583,
+   "fixed": 562,
+   "disputed": 10,
+   "tracked": 0,
+   "open": 7,
+   "outdated_unresolved": 4
+  },
+  "document": {
+   "findings": 667,
+   "fixed": 654,
+   "disputed": 12,
+   "tracked": 1,
+   "open": 0,
+   "outdated_unresolved": 0
+  }
+ },
+ "fixed_how": {
+  "resolved by the tool's own fix check": 765,
+  "reply in a Fixed form the gate accepts, resolved": 272,
+  "reply in a Fixed form the gate accepts, left unresolved": 17,
+  "reply in looser fix wording, resolved": 115,
+  "reply in looser fix wording, left unresolved": 7,
+  "resolved by the maintainer's or an agent's account, with no fix wording": 40
+ },
+ "threads_with_a_reply_signed_by_claude_code": 1000,
+ "inline_by_disprove_pass": {
+  "on": {
+   "code": 433,
+   "document": 661
+  },
+  "off": 148,
+  "unknown": 8
+ },
+ "disprove_pass": {
+  "basis": "the latest attempt of each review with the disprove pass on",
+  "reviews_judged": 1253,
+  "left_out_because_verification_failed": 6,
+  "reviews_that_proposed_something": 737,
+  "reviews_with_the_summary_line": 230,
+  "proposed": 1388,
+  "refuted": 94,
+  "revised": 192,
+  "note": "The tool logs its summary line only when something is refuted or revised. In the other reviews, the proposed count is rebuilt from other log lines, so it is approximate. A finding raised again on a later push counts again."
+ }
+}

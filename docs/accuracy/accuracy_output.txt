@@ -1,0 +1,111 @@
+Checks: the labeled sample
+ok    random.Random(20261223).sample(range(433), 60) gives the published pool positions
+ok    the second-pass order is a permutation of the sample
+ok    the pool's repositories add up to the pool
+ok    the public pool list has one entry for each pool finding in a public repository
+ok    the draw takes 2 of the 24 public findings in the pool, and those are exactly the published rows
+ok    public finding 32 (https://github.com/thomas-sodon/answerable-ai-review/pull/33#discussion_r4966583223) is draw 32, pool position 324
+ok    pool position 324 is that thread in the public pool list
+ok    public finding 32 has a known label (correct-fixed)
+ok    public finding 47 (https://github.com/thomas-sodon/answerable-ai-review/pull/29#discussion_r4953580145) is draw 47, pool position 320
+ok    pool position 320 is that thread in the public pool list
+ok    public finding 47 has a known label (correct-fixed)
+ok    final labels add up to 60
+ok    the groups add up to the sample
+ok    groups add up for correct-fixed
+ok    severities add up for correct-fixed
+ok    PR writers add up for correct-fixed
+ok    groups add up for correct-tracked-or-deferred
+ok    severities add up for correct-tracked-or-deferred
+ok    PR writers add up for correct-tracked-or-deferred
+ok    groups add up for correct-disputed-by-author
+ok    severities add up for correct-disputed-by-author
+ok    PR writers add up for correct-disputed-by-author
+ok    groups add up for wrong
+ok    severities add up for wrong
+ok    PR writers add up for wrong
+ok    groups add up for unclear
+ok    severities add up for unclear
+ok    PR writers add up for unclear
+ok    public rows match the public group for correct-fixed
+ok    public rows match the public group for correct-tracked-or-deferred
+ok    public rows match the public group for correct-disputed-by-author
+ok    public rows match the public group for wrong
+ok    public rows match the public group for unclear
+ok    agreement cells add up to the sample
+ok    agreement cells match the first pass
+ok    agreement cells match the second pass
+ok    the low-confidence findings add up
+ok    the final confidence levels add up to the sample
+ok    the documentation-checked findings add up
+
+Checks: the reviews
+ok    public and private repositories add up, and match the sample's source repositories
+ok    reviews with and without the disprove pass add up
+ok    reviews by who opened the PR add up
+ok    reviews that posted nothing are a part of all reviews
+ok    the PR count with the release-please correction adds up
+ok    PRs with a Claude Code marker are a part of those PRs
+ok    inline findings by severity add up
+ok    inline findings on code and on documents add up
+ok    outcomes add up for findings on code
+ok    outcomes add up for findings on documents
+ok    the ways fixed threads were closed add up
+ok    threads with a Claude Code reply are a part of the inline findings
+ok    inline findings by disprove pass add up
+ok    the inline findings match the sample's window
+ok    the sample's pool is the inline code findings from reviews with the disprove pass on
+ok    judged reviews and those left out add up to the reviews with the disprove pass on
+ok    reviews with the summary line are a part of those that proposed something
+ok    refuted and revised findings are a part of those proposed
+
+Labels (final)
+  correct-fixed: 57
+  correct-tracked-or-deferred: 1
+  correct-disputed-by-author: 1
+  wrong: 1
+  unclear: 0
+
+Precision
+  All 60: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
+  PR written by Claude Code: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
+  PR written by another AI tool: no findings
+  PR written by a person (no AI marker found): no findings
+  public repositories (answerable-ai-review): 2/2 = 100.0% (Wilson 95%: 34.2%-100.0%), unclear excluded: 0
+  8 private repositories: 57/58 = 98.3% (Wilson 95%: 90.9%-99.7%), unclear excluded: 0
+  severity bug: 30/30 = 100.0% (Wilson 95%: 88.6%-100.0%), unclear excluded: 0
+  severity suggestion: 22/23 = 95.7% (Wilson 95%: 79.0%-99.2%), unclear excluded: 0
+  severity nit: 7/7 = 100.0% (Wilson 95%: 64.6%-100.0%), unclear excluded: 0
+  First pass alone: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
+  Second pass alone: 59/59 = 100.0% (Wilson 95%: 93.9%-100.0%), unclear excluded: 1
+
+Agreement between the passes (correct / wrong / unclear)
+  59/60 = 98.3%; Cohen's kappa 0.50 (chance agreement 96.7%, so kappa says little when nearly every label is the same)
+  settled: 8 private repositories: first pass wrong, second pass unclear, final wrong
+
+Worst case: the 3 findings with a low-confidence label in either pass all counted wrong
+  All 60: 57/60 = 95.0% (Wilson 95%: 86.3%-98.3%), unclear excluded: 0
+
+Labels resting on how an outside tool behaves: 13 (checked against its documentation or source, 2026-12-23)
+  Those findings: 13/13 = 100.0% (Wilson 95%: 77.2%-100.0%), unclear excluded: 0
+
+The 1417 reviews (2026-11-03 to 2026-12-23): acceptance, not accuracy
+  1417 reviews on 459 PRs in 13 repositories (2 public, 11 private)
+  PRs as the metrics script counts them: 454; release-please PRs it counts as one: 6
+  With the disprove pass on: 1259; off: 158
+  By who opened the PR: the maintainer's account: 1349; bots: 68; outside contributors: 0
+  Reviews that posted nothing: 691 of 1417 (48.8%)
+  PRs with a Claude Code marker (PRs opened from the maintainer's account from 2026-11-03 in the 6 repositories with the most reviews): 362 of 375 (96.5%)
+  Findings posted: 1283 (1250 inline, 33 overflow in the review body)
+  Inline by severity: bug 490, suggestion 503, nit 257
+  Inline on documents: 667 of 1250 (53.4%); on code: 583 of 1250 (46.6%)
+  Outcomes, all: fixed 1216 of 1250 (97.3%), disputed 22 (1.8%), tracked 1 (0.1%), open 7 (0.6%), outdated and unresolved 4 (0.3%)
+  Outcomes, code: fixed 562 of 583 (96.4%), disputed 10 (1.7%), tracked 0 (0.0%), open 7 (1.2%), outdated and unresolved 4 (0.7%)
+  Outcomes, documents: fixed 654 of 667 (98.1%), disputed 12 (1.8%), tracked 1 (0.1%), open 0 (0.0%), outdated and unresolved 0 (0.0%)
+  Resolved by the tool's own fix check: 765 of 1250 (61.2%)
+  Threads with a reply signed by Claude Code: 1000 of 1250 (80.0%)
+  Inline from reviews with the disprove pass on: 1094 (433 on code, the sample's pool; 661 on documents)
+  Disprove pass, the latest attempt of each review with the disprove pass on: 1253 reviews; proposed 1388; refuted 94 of 1388 (6.8%); revised 192 of 1388 (13.8%)
+  Proposed count read from the summary line in 230 of the 737 reviews that proposed anything, and rebuilt in the rest
+
+All checks passed

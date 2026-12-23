@@ -1,0 +1,133 @@
+{
+ "sample_size": 60,
+ "final_labels": {
+  "correct-fixed": 57,
+  "correct-tracked-or-deferred": 1,
+  "correct-disputed-by-author": 1,
+  "wrong": 1,
+  "unclear": 0
+ },
+ "by_group": {
+  "public repositories (answerable-ai-review)": {
+   "correct-fixed": 2,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 0,
+   "wrong": 0,
+   "unclear": 0
+  },
+  "8 private repositories": {
+   "correct-fixed": 55,
+   "correct-tracked-or-deferred": 1,
+   "correct-disputed-by-author": 1,
+   "wrong": 1,
+   "unclear": 0
+  }
+ },
+ "by_severity": {
+  "bug": {
+   "correct-fixed": 29,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 1,
+   "wrong": 0,
+   "unclear": 0
+  },
+  "suggestion": {
+   "correct-fixed": 21,
+   "correct-tracked-or-deferred": 1,
+   "correct-disputed-by-author": 0,
+   "wrong": 1,
+   "unclear": 0
+  },
+  "nit": {
+   "correct-fixed": 7,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 0,
+   "wrong": 0,
+   "unclear": 0
+  }
+ },
+ "by_pr_writer": {
+  "Claude Code": {
+   "correct-fixed": 57,
+   "correct-tracked-or-deferred": 1,
+   "correct-disputed-by-author": 1,
+   "wrong": 1,
+   "unclear": 0
+  },
+  "another AI tool": {
+   "correct-fixed": 0,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 0,
+   "wrong": 0,
+   "unclear": 0
+  },
+  "a person (no AI marker found)": {
+   "correct-fixed": 0,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 0,
+   "wrong": 0,
+   "unclear": 0
+  }
+ },
+ "fix_writer_of_correct_fixed": {
+  "Claude Code": 57
+ },
+ "pass1_labels": {
+  "correct-fixed": 57,
+  "correct-tracked-or-deferred": 1,
+  "correct-disputed-by-author": 1,
+  "wrong": 1,
+  "unclear": 0
+ },
+ "pass2_correctness": {
+  "correct": 59,
+  "wrong": 0,
+  "unclear": 1
+ },
+ "pass_agreement_cells": [
+  {
+   "pass1": "correct",
+   "pass2": "correct",
+   "findings": 59
+  },
+  {
+   "pass1": "wrong",
+   "pass2": "unclear",
+   "findings": 1
+  }
+ ],
+ "disagreements_settled": [
+  {
+   "group": "8 private repositories",
+   "pass1": "wrong",
+   "pass2": "unclear",
+   "final": "wrong"
+  }
+ ],
+ "low_confidence_in_either_pass": {
+  "findings": 3,
+  "final_labels": {
+   "correct-fixed": 1,
+   "correct-tracked-or-deferred": 0,
+   "correct-disputed-by-author": 1,
+   "wrong": 1,
+   "unclear": 0
+  }
+ },
+ "confidence_final": {
+  "high": 35,
+  "medium": 22,
+  "low": 3
+ },
+ "labels_resting_on_outside_documentation": {
+  "findings": 13,
+  "final_labels": {
+   "correct-fixed": 12,
+   "correct-tracked-or-deferred": 1,
+   "correct-disputed-by-author": 0,
+   "wrong": 0,
+   "unclear": 0
+  },
+  "checked": "2026-12-23, official documentation or source of the tool"
+ }
+}
