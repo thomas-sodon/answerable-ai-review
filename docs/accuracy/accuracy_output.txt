@@ -36,8 +36,14 @@ ok    agreement cells add up to the sample
 ok    agreement cells match the first pass
 ok    agreement cells match the second pass
 ok    fix writers add up to the correct-fixed findings
-ok    fix commits add up to the sample, with one fix for each correct-fixed finding
-ok    every fix or follow-up commit has a writer
+ok    findings by fix commit add up to the sample, with one fix for each correct-fixed finding
+ok    every finding with a fix or follow-up commit has a commit writer
+ok    distinct PRs by writer add up
+ok    the 60 findings sit on 40 distinct PRs: no more PRs than findings, and the 12 PRs with more than one finding fit
+ok    each PR writer has PRs exactly when it has findings, and no more PRs than findings
+ok    distinct fix or follow-up commits by writer add up
+ok    the 58 findings with a fix or follow-up commit come from 52 distinct commits: no more commits than findings, and the 6 commits answering more than one finding fit
+ok    each commit writer has commits exactly when it has findings, and no more commits than findings
 ok    the low-confidence findings add up
 ok    the final confidence levels add up to the sample
 ok    the documentation-checked findings add up
@@ -71,9 +77,9 @@ Labels (final)
 
 Precision
   All 60: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
-  PR written by Claude Code: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
-  PR written by another AI tool: no findings
-  PR written by a person (no AI marker found): no findings
+  Findings on PRs written by Claude Code: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
+  Findings on PRs written by another AI tool: no findings
+  Findings on PRs written by a person (no AI marker found): no findings
   public repositories (answerable-ai-review): 2/2 = 100.0% (Wilson 95%: 34.2%-100.0%), unclear excluded: 0
   8 private repositories: 57/58 = 98.3% (Wilson 95%: 90.9%-99.7%), unclear excluded: 0
   severity bug: 30/30 = 100.0% (Wilson 95%: 88.6%-100.0%), unclear excluded: 0
@@ -82,9 +88,11 @@ Precision
   First pass alone: 59/60 = 98.3% (Wilson 95%: 91.1%-99.7%), unclear excluded: 0
   Second pass alone: 59/59 = 100.0% (Wilson 95%: 93.9%-100.0%), unclear excluded: 1
 
-Who made the fixes
-  Fix or follow-up commits: 58 (fix 57, follow-up (deferral note) 1); no fix commit: 2
-  Made with: Claude Code 58
+Who wrote the PRs and the fixes
+  PRs behind the 60 findings: 40 (12 of them with more than one sampled finding); by writer: Claude Code 40, another AI tool 0, a person (no AI marker found) 0
+  Findings with a fix or follow-up commit: 58 (fix 57, follow-up (deferral note) 1); findings with no fix commit: 2
+  Those findings by who made their commit: Claude Code 58
+  Distinct fix or follow-up commits behind them: 52 (6 of them answer more than one sampled finding); made with: Claude Code 52
 
 Agreement between the passes (correct / wrong / unclear)
   59/60 = 98.3%; Cohen's kappa 0.50 (chance agreement 96.7%, so kappa says little when nearly every label is the same)

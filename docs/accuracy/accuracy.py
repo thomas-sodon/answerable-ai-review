@@ -12,8 +12,8 @@ The labeled sample: it checks that the seeded draw gives the published pool posi
 findings it draws are exactly the published rows, and that every count adds up. Then it prints the label
 counts and precision = correct / (correct + wrong), with unclear findings left out and a Wilson 95%
 interval: overall, by who wrote the PR, by group and severity, and for each labeling pass alone. It also
-prints the agreement between the two passes with Cohen's kappa, and a worst case that counts every
-low-confidence label as wrong.
+prints how many distinct PRs and fix commits are behind the sample and who made them, the agreement
+between the two passes with Cohen's kappa, and a worst case that counts every low-confidence label as wrong.
 
 The reviews: it checks that the review-level counts add up and match the sample's pool, then prints the
 shares the README quotes. Most of the data behind those counts is in private repositories, so here they
@@ -120,13 +120,39 @@ def check_sample(sample, agg, public):
                    "unclear": agg["pass1_labels"]["unclear"]}
     check(all(p1.get(k, 0) == v for k, v in p1_expected.items()), "agreement cells match the first pass")
     check(all(p2.get(k, 0) == v for k, v in agg["pass2_correctness"].items()), "agreement cells match the second pass")
-    check(sum(agg["fix_writer_of_correct_fixed"].values()) == final["correct-fixed"],
+    check(sum(agg["correct_fixed_findings_by_fix_writer"].values()) == final["correct-fixed"],
           "fix writers add up to the correct-fixed findings")
-    fixes = agg["fix_commits"]
+    fixes = agg["findings_by_fix_commit_role"]
     check(sum(fixes.values()) == n and fixes["fix"] == final["correct-fixed"],
-          "fix commits add up to the sample, with one fix for each correct-fixed finding")
-    check(sum(agg["fix_or_follow_up_commit_writer"].values()) == n - fixes["none"],
-          "every fix or follow-up commit has a writer")
+          "findings by fix commit add up to the sample, with one fix for each correct-fixed finding")
+    with_commit = n - fixes["none"]
+    commit_writers = agg["findings_with_a_fix_or_follow_up_commit_by_writer"]
+    check(sum(commit_writers.values()) == with_commit,
+          "every finding with a fix or follow-up commit has a commit writer")
+
+    # Several sampled findings can sit on one PR, and one commit can answer several findings, so the distinct
+    # PRs and commits are counted on their own. They can't outnumber the findings they come from.
+    d = agg["distinct_prs_and_commits"]
+    prs, multi_prs = d["prs"], d["prs_with_more_than_one_sampled_finding"]
+    check(sum(d["prs_by_writer"].values()) == prs, "distinct PRs by writer add up")
+    check(multi_prs <= prs and prs + multi_prs <= n and (multi_prs > 0 or prs == n),
+          f"the {n} findings sit on {prs} distinct PRs: no more PRs than findings, "
+          f"and the {multi_prs} PRs with more than one finding fit")
+    check(set(d["prs_by_writer"]) == set(agg["by_pr_writer"])
+          and all(d["prs_by_writer"][w] <= sum(c.values())
+                  and (d["prs_by_writer"][w] == 0) == (sum(c.values()) == 0)
+                  for w, c in agg["by_pr_writer"].items()),
+          "each PR writer has PRs exactly when it has findings, and no more PRs than findings")
+    commits, multi_commits = d["fix_or_follow_up_commits"], d["commits_answering_more_than_one_sampled_finding"]
+    by_writer = d["fix_or_follow_up_commits_by_writer"]
+    check(sum(by_writer.values()) == commits, "distinct fix or follow-up commits by writer add up")
+    check(multi_commits <= commits and commits + multi_commits <= with_commit
+          and (multi_commits > 0 or commits == with_commit),
+          f"the {with_commit} findings with a fix or follow-up commit come from {commits} distinct commits: "
+          f"no more commits than findings, and the {multi_commits} commits answering more than one finding fit")
+    check(set(by_writer) == set(commit_writers)
+          and all(by_writer[w] <= k and (by_writer[w] == 0) == (k == 0) for w, k in commit_writers.items()),
+          "each commit writer has commits exactly when it has findings, and no more commits than findings")
     low = agg["low_confidence_in_either_pass"]
     check(sum(low["final_labels"].values()) == low["findings"], "the low-confidence findings add up")
     check(sum(agg["confidence_final"].values()) == n, "the final confidence levels add up to the sample")
@@ -182,7 +208,7 @@ def report_sample(agg):
     print("\nPrecision")
     print("  " + precision_line(f"All {n}", final))
     for writer, c in agg["by_pr_writer"].items():
-        print("  " + precision_line(f"PR written by {writer}", c))
+        print("  " + precision_line(f"Findings on PRs written by {writer}", c))
     for name, c in agg["by_group"].items():
         print("  " + precision_line(name, c))
     for sev, c in agg["by_severity"].items():
@@ -190,11 +216,20 @@ def report_sample(agg):
     print("  " + precision_line("First pass alone", agg["pass1_labels"]))
     print("  " + precision_line("Second pass alone", agg["pass2_correctness"]))
 
-    fixes = agg["fix_commits"]
-    print("\nWho made the fixes")
-    print(f"  Fix or follow-up commits: {n - fixes['none']} ("
-          + ", ".join(f"{k} {v}" for k, v in fixes.items() if k != "none") + f"); no fix commit: {fixes['none']}")
-    print("  Made with: " + ", ".join(f"{k} {v}" for k, v in agg["fix_or_follow_up_commit_writer"].items()))
+    fixes = agg["findings_by_fix_commit_role"]
+    d = agg["distinct_prs_and_commits"]
+    print("\nWho wrote the PRs and the fixes")
+    print(f"  PRs behind the {n} findings: {d['prs']} ({d['prs_with_more_than_one_sampled_finding']} of them with "
+          "more than one sampled finding); by writer: "
+          + ", ".join(f"{k} {v}" for k, v in d["prs_by_writer"].items()))
+    print(f"  Findings with a fix or follow-up commit: {n - fixes['none']} ("
+          + ", ".join(f"{k} {v}" for k, v in fixes.items() if k != "none")
+          + f"); findings with no fix commit: {fixes['none']}")
+    print("  Those findings by who made their commit: "
+          + ", ".join(f"{k} {v}" for k, v in agg["findings_with_a_fix_or_follow_up_commit_by_writer"].items()))
+    print(f"  Distinct fix or follow-up commits behind them: {d['fix_or_follow_up_commits']} "
+          f"({d['commits_answering_more_than_one_sampled_finding']} of them answer more than one sampled finding); "
+          "made with: " + ", ".join(f"{k} {v}" for k, v in d["fix_or_follow_up_commits_by_writer"].items()))
 
     cells = agg["pass_agreement_cells"]
     p1, p2 = tally(cells, "pass1"), tally(cells, "pass2")

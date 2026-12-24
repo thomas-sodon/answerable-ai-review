@@ -13,7 +13,7 @@ This folder holds two kinds of data about the findings answerable-ai-review post
    - In the six repositories with the most reviews, 362 of the 375 PRs opened from his account since 2026-11-03 (96.5%) carry a Claude Code marker.
    - Bots opened the PRs behind 68 of the 1,417 reviews.
    - 1,000 of the 1,250 inline threads (80.0%) have a reply signed by Claude Code.
-   - In the labeled sample, all 60 PRs and all 58 fix or follow-up commits were made with Claude Code.
+   - In the labeled sample, all 40 PRs behind the 60 findings, and all 52 commits that fixed or followed up 58 of them, were made with Claude Code. Some PRs have more than one sampled finding, and some commits answer more than one.
 
    So the data says nothing about PRs written by people or with other tools, or about other teams' code.
 2. **"Fixed" means accepted, not correct.** 97.3% of inline findings ended fixed. Usually a Claude Code session accepted the finding and changed the code. 765 threads were closed by the tool's own fix check, and that check is a model's judgment too. The labeled sample is the only measure of correctness here.
@@ -53,9 +53,9 @@ This folder holds two kinds of data about the findings answerable-ai-review post
 | Nits | 7 / 7 | 100% (64.6% to 100%) |
 | Public repository (answerable-ai-review) | 2 / 2 | 100% (34.2% to 100%) |
 | 8 private repositories | 57 / 58 | 98.3% (90.9% to 99.7%) |
-| PRs written with Claude Code | 59 / 60 | 98.3% (91.1% to 99.7%) |
-| PRs written with another AI tool | none in the sample | |
-| PRs written by a person | none in the sample | |
+| Findings on PRs written with Claude Code | 59 / 60 | 98.3% (91.1% to 99.7%) |
+| Findings on PRs written with another AI tool | none in the sample | |
+| Findings on PRs written by a person | none in the sample | |
 
 - **Each pass alone.** The first pass gives 59 of 60 correct. The second gives 59 of 59, with 1 unclear (93.9% to 100%).
 - **Agreement between the passes.** They agree on 59 of 60 (98.3%). Cohen's kappa is 0.50, but chance agreement is already 96.7% when nearly every label is "correct", so kappa says little here.
@@ -108,10 +108,10 @@ How the 1,216 fixed threads were closed:
   - **Unclear** was for findings the evidence couldn't settle.
   - Whether a finding was fixed did not decide whether it was correct. Each claim was checked against the reviewed code and, where there was one, the fix.
 - **Second pass.** Each finding was judged again as correct, wrong or unclear, in a shuffled order (`random.Random(60223)`). This pass used only the finding and the code at the commit it reviewed, not the replies or the later commits. When a finding relied on code in another file, that file was read at the same commit.
-- **Who labeled.** Both passes were made by an AI model (Claude). No person re-checked the labels.
+- **Who labeled.** Both passes were made by an AI model (Claude). The same AI model also did the 13 documentation checks, settled the one disagreement and read who wrote each PR and fix. No person re-checked any of it.
 - **Outside tools.** 13 findings make a claim about how an outside tool or standard behaves. These include a language runtime, a test runner, a linter, a browser protocol, a code host and a published guideline. Each claim was checked against that tool's official documentation or source on 2026-12-23, and every check supported the label.
 - **Settling.** The passes agreed on 59 of 60 findings. On the other one, the first pass said wrong and the second said unclear, because whether the failure can happen depends on infrastructure the code doesn't show. The code couldn't settle it.
-  - A reply in the thread, from the PR author's account, gave those facts, and they rule the failure out as described.
+  - A reply in the thread, from the PR author's account, gave those facts. They rule out the failure as the finding describes it, though a rarer, time-limited version of it could still happen.
   - So the finding was labeled wrong, with low confidence. The facts in the reply can't be checked from the repository.
 - **Who wrote the PR and the fix.** This was read from each PR's description and from commit trailers (`Co-Authored-By: Claude …` and `Claude-Session:` lines). Markers of other AI coding tools were searched for, and none were found.
 - **Precision.** Precision is correct / (correct + wrong). Unclear findings are left out of it and reported separately. Each figure comes with a Wilson 95% interval.
@@ -135,7 +135,7 @@ How the 1,216 fixed threads were closed:
 - `accuracy.py`: checks the data and prints the counts, shares and intervals in this README. It needs only the standard library, and Python 3.9, 3.12, 3.13 and 3.14 give the same output. It exits with status 1 if any check fails.
 - `accuracy_output.txt`: what `accuracy.py` printed for this commit.
 - `sample.json`: the seed, the pool rule and size, the 60 pool positions in draw order, and the order in which the second pass judged the sample. It also gives the pool position and thread link of each of the 24 pool findings in public repositories.
-- `aggregate.json`: label counts for the sample overall and by group, severity and PR writer. It also holds the fix and follow-up commits and who made them, the counts for each pass, how the passes compare, the one settled disagreement, and the low-confidence and documentation-checked findings.
+- `aggregate.json`: label counts for the sample overall and by group, severity and PR writer. It also holds the findings with a fix or follow-up commit and who made those commits, the distinct PRs and commits behind the sample and who made them, the counts for each pass, how the passes compare, the one settled disagreement, and the low-confidence and documentation-checked findings.
 - `public_findings.tsv`: one row for each sampled finding in a public repository. Each row has links to the thread, the PR and the fix commit, both passes' labels and notes, and who wrote the PR and the fix.
 - `reviews.json`: the review-level counts, as totals only.
 

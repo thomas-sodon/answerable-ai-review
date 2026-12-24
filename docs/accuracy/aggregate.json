@@ -69,16 +69,30 @@
    "unclear": 0
   }
  },
- "fix_writer_of_correct_fixed": {
+ "correct_fixed_findings_by_fix_writer": {
   "Claude Code": 57
  },
- "fix_commits": {
+ "findings_by_fix_commit_role": {
   "none": 2,
   "fix": 57,
   "follow-up (deferral note)": 1
  },
- "fix_or_follow_up_commit_writer": {
+ "findings_with_a_fix_or_follow_up_commit_by_writer": {
   "Claude Code": 58
+ },
+ "distinct_prs_and_commits": {
+  "prs": 40,
+  "prs_by_writer": {
+   "Claude Code": 40,
+   "another AI tool": 0,
+   "a person (no AI marker found)": 0
+  },
+  "prs_with_more_than_one_sampled_finding": 12,
+  "fix_or_follow_up_commits": 52,
+  "fix_or_follow_up_commits_by_writer": {
+   "Claude Code": 52
+  },
+  "commits_answering_more_than_one_sampled_finding": 6
  },
  "pass1_labels": {
   "correct-fixed": 57,
