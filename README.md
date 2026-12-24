@@ -28,8 +28,10 @@ with its suggested fix. Claude Code wrote the reply and applied the fix.*
 
 ## Quickstart (GitHub Action)
 
-1. Add an `ANTHROPIC_API_KEY` (or a `CLAUDE_CODE_OAUTH_TOKEN`) as a repository
-   secret.
+1. Create an Anthropic API key in the Claude Console
+   ([how](https://platform.claude.com/docs/en/get-api-key)) and add it as a
+   repository secret named `ANTHROPIC_API_KEY`. The reviews are billed to that
+   API account.
 2. Commit these two files to your default branch. The first reviews each push
    and then runs the reply check:
 
@@ -57,7 +59,6 @@ jobs:
         continue-on-error: true
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
-          # or: claude-code-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       # Findings are held by the replies job. Fail here only if the review, or a
       # pass after it, broke, or the fix check left a dispute unchecked past the
       # permission budget.
@@ -631,7 +632,7 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   on the code, not as protection against a malicious author.
 - **Credentials stay in the environment.** The action passes your Anthropic
   credential and the GitHub token to the reviewer only as environment variables
-  (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`, `GH_TOKEN`). Empty
+  (`ANTHROPIC_API_KEY`, `GH_TOKEN`). Empty
   credentials are unset rather than passed as blanks, and `mode: replies`
   needs no Anthropic credential at all.
 - **Least-privilege GitHub token.** The job needs `pull-requests: write` (to
@@ -717,20 +718,13 @@ release-please keeps a release PR open that bumps the version and
 The workflow needs a `RELEASE_TOKEN` secret with contents, workflows, pull
 requests and issues write access.
 
-## Support & hire
+## Support
 
 If this project saves you time, you can support its maintenance:
 
 - **[Support my open-source AI tools](https://buy.stripe.com/6oUaEQ2Rq0dScUyerDebu00)**: pay what you want, from $1.
 
-Want help putting AI review and agents to work on your own code?
-
-- **[AI pull request review, set up on your repo, from $40](https://www.upwork.com/services/product/development-it-ai-code-review-on-your-github-pull-requests-with-claude-set-up-and-tested-2131489827983511439)**: I add
-  this action to your GitHub repository and test it on a real pull request.
-- **[30-minute Claude agent consult, $49](https://thomassodon.com/#services)**: Claude Agent SDK, Claude Code
-  workflows, or agent design.
-
-Services are paid through Upwork. The support link above goes through Stripe.
+More about my work: [github.com/thomas-sodon](https://github.com/thomas-sodon).
 
 ## License
 
