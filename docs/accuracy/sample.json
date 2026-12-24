@@ -1,0 +1,250 @@
+{
+ "seed": 20261223,
+ "pool_rule": "inline findings created 2026-11-03..2026-12-23 on non-document paths, posted by a verifier-on review (the disprove pass, verify-findings, was on)",
+ "document_extensions_left_out": [
+  ".md",
+  ".mdx",
+  ".markdown",
+  ".txt",
+  ".rst",
+  ".adoc"
+ ],
+ "source_repositories": "13 (findings in the pool come from 10 of them)",
+ "pool_size": 433,
+ "all_inline_findings_in_window": 1250,
+ "pool_repositories": {
+  "public": {
+   "answerable-ai-review": 11,
+   "claude-code-pipeline": 13
+  },
+  "8 private repositories": 409
+ },
+ "draw": "random.Random(seed).sample(range(pool_size), sample_size)",
+ "sample_size": 60,
+ "sample_pool_positions_in_draw_order": [
+  341,
+  281,
+  259,
+  340,
+  35,
+  284,
+  374,
+  403,
+  52,
+  51,
+  60,
+  85,
+  283,
+  333,
+  140,
+  262,
+  14,
+  362,
+  174,
+  23,
+  330,
+  153,
+  260,
+  20,
+  38,
+  432,
+  251,
+  265,
+  263,
+  273,
+  16,
+  324,
+  148,
+  175,
+  384,
+  365,
+  375,
+  91,
+  129,
+  349,
+  216,
+  157,
+  11,
+  49,
+  381,
+  252,
+  320,
+  239,
+  1,
+  15,
+  234,
+  108,
+  294,
+  183,
+  215,
+  409,
+  151,
+  382,
+  130,
+  53
+ ],
+ "second_pass_order_seed": 60223,
+ "second_pass_order": "random.Random(60223).shuffle(list(range(1, 61)))",
+ "second_pass_judging_order": [
+  34,
+  10,
+  35,
+  30,
+  19,
+  12,
+  18,
+  28,
+  26,
+  23,
+  39,
+  56,
+  44,
+  21,
+  59,
+  38,
+  50,
+  49,
+  58,
+  25,
+  52,
+  1,
+  40,
+  60,
+  5,
+  4,
+  14,
+  43,
+  47,
+  31,
+  48,
+  41,
+  54,
+  55,
+  29,
+  51,
+  20,
+  33,
+  53,
+  45,
+  22,
+  42,
+  24,
+  13,
+  36,
+  17,
+  57,
+  2,
+  15,
+  9,
+  27,
+  7,
+  11,
+  6,
+  32,
+  37,
+  46,
+  3,
+  16,
+  8
+ ],
+ "visibility_checked": "2026-12-23, GitHub REST API (repos/{owner}/{repo} .visibility)",
+ "pool_order": "as the metrics script listed the findings: repository by repository, in the order its data files store the threads. The order of the private positions is not published.",
+ "pool_public_findings": [
+  {
+   "pool_position": 303,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533034691"
+  },
+  {
+   "pool_position": 304,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533034698"
+  },
+  {
+   "pool_position": 305,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533238595"
+  },
+  {
+   "pool_position": 306,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533238611"
+  },
+  {
+   "pool_position": 307,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533401629"
+  },
+  {
+   "pool_position": 308,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/8#discussion_r4533401649"
+  },
+  {
+   "pool_position": 309,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/10#discussion_r4545185323"
+  },
+  {
+   "pool_position": 310,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/11#discussion_r4564984010"
+  },
+  {
+   "pool_position": 311,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/11#discussion_r4565101755"
+  },
+  {
+   "pool_position": 312,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/11#discussion_r4565192506"
+  },
+  {
+   "pool_position": 313,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/11#discussion_r4565192555"
+  },
+  {
+   "pool_position": 314,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/11#discussion_r4565314817"
+  },
+  {
+   "pool_position": 315,
+   "thread_url": "https://github.com/thomas-sodon/claude-code-pipeline/pull/12#discussion_r4578741388"
+  },
+  {
+   "pool_position": 316,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/26#discussion_r4949813500"
+  },
+  {
+   "pool_position": 317,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/29#discussion_r4953325769"
+  },
+  {
+   "pool_position": 318,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/29#discussion_r4953447607"
+  },
+  {
+   "pool_position": 319,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/29#discussion_r4953580127"
+  },
+  {
+   "pool_position": 320,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/29#discussion_r4953580145"
+  },
+  {
+   "pool_position": 321,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/31#discussion_r4962775887"
+  },
+  {
+   "pool_position": 322,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/31#discussion_r4962870538"
+  },
+  {
+   "pool_position": 323,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/31#discussion_r4962969942"
+  },
+  {
+   "pool_position": 324,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/33#discussion_r4966583223"
+  },
+  {
+   "pool_position": 325,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/38#discussion_r4983600467"
+  },
+  {
+   "pool_position": 326,
+   "thread_url": "https://github.com/thomas-sodon/answerable-ai-review/pull/40#discussion_r4983596223"
+  }
+ ]
+}
