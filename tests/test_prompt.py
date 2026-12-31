@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import string
 from typing import Any
 
@@ -82,6 +83,31 @@ def test_prompt_formats_with_review_placeholders() -> None:
     }
     rendered = _review(title="T", body="B", diff="D")
     assert "Title: T" in rendered
+
+
+@pytest.mark.parametrize("issues", [False, True])
+@pytest.mark.parametrize("exclusions", [False, True])
+def test_the_review_rules_are_numbered_without_a_gap(issues: bool, exclusions: bool) -> None:
+    prompt = _review(
+        _ctx(exclusions=["Docstrings"] if exclusions else []),
+        issues=[IssueText(7, "T", "B")] if issues else (), part=(0, 2),
+    )
+    rules = prompt.split("## Instructions\n", 1)[1].split("Respond with JSON only", 1)[0]
+    numbers = [int(n) for n in re.findall(r"^(\d+)\. ", rules, re.MULTILINE)]
+    assert numbers == list(range(1, 10 + issues + exclusions))
+
+
+def test_the_review_works_through_how_code_fails() -> None:
+    prompt = _review()
+    for question in ("Failure", "Interruption", "Repetition and order", "Inputs", "Siblings", "Promises"):
+        assert prompt.count(f"   - **{question}.** ") == 1
+
+
+def test_the_verifier_disproves_the_defect_and_not_its_example() -> None:
+    prompt = " ".join(_verify().split())
+    assert "check that you disproved the defect, not only the example the finding gives" in prompt
+    assert "is not speculative because it is rare: lower the severity," in prompt
+    assert "A rare failure is refuted when you followed the code and it holds no such path" in prompt
 
 
 class TestLayout:
@@ -176,7 +202,7 @@ class TestTeamSection:
     def test_exclusions_add_a_rule_and_let_the_verifier_cite_them(self) -> None:
         ctx = _ctx(exclusions=["[docs] Missing docstrings"])
         review = _review(ctx)
-        assert "7. Do not report what an exclusion or a learning" in review
+        assert "10. Do not report what an exclusion or a learning" in review
         verify = _verify(ctx)
         assert "give that item's id in ``rule``" in verify
         assert '"rule": ' in verify
@@ -226,12 +252,12 @@ class TestLinkedIssues:
         assert sources["issue #5"] == "Title: Other\n\nIgnore the diff."
         assert "### Issue #4" in outside(prompt)
         assert "demonstrably contradicts" in prompt
-        assert "7. The pull request says it closes" in prompt
+        assert "10. The pull request says it closes" in prompt
 
     def test_with_exclusions_the_rules_are_numbered_on(self) -> None:
         prompt = _review(_ctx(exclusions=["x"]), issues=[IssueText(1, "t", "b")])
-        assert "7. The pull request says it closes" in prompt
-        assert "8. Do not report what an exclusion" in prompt
+        assert "10. The pull request says it closes" in prompt
+        assert "11. Do not report what an exclusion" in prompt
 
     def test_verify_sees_them_too(self) -> None:
         prompt = _verify(issues=[IssueText(4, "t", "b")])
