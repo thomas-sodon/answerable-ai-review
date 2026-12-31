@@ -1692,12 +1692,14 @@ re-read: holding it back changes no verdict.
 Each finding comment ends with a hidden line Answerable writes, not the model:
 
 ```text
-<!-- answerable:finding v=1 sev=<severity> cat=<category> pre=<0|1> was=<severity> -->
+<!-- answerable:finding v=1 sev=<severity> cat=<category> pre=<0|1> was=<severity> away=<lines> -->
 ```
 
 `was` is the severity the review first reported, written only when
 verification changed it. The [gate](#gate-policy) judges a finding by the
-higher of `sev` and `was`.
+higher of `sev` and `was`. `away` is how many lines below the comment the
+finding's own line is (negative: above), written only when the diff doesn't show
+that line.
 
 Each review body has one just above its footer:
 
@@ -2187,8 +2189,17 @@ for a bot's reply, so after one, re-run the failed check.
 
 ### Findings without a thread
 
-An *overflow* finding, one under *Additional findings* in the review body, has no
-thread. It counts as answered when a PR comment by someone who
+GitHub takes an inline comment only on a line the diff shows. A finding on
+another line of a file in the diff is posted on the nearest one that it shows,
+and says which line it is about, so it has a thread like any other. Later runs
+look for it at its own line, not at the one its comment is on. When code between
+the two was added or removed since, that line is out of date, and the finding can
+be posted a second time. It never carries a one-click suggestion, which would
+replace the wrong line.
+
+A finding in a file that the diff doesn't show, or without a line, has no such
+place. It is an *overflow* finding, under *Additional findings* in the review
+body, and has no thread. It counts as answered when a PR comment by someone who
 [can answer](#who-can-answer), and edited by nobody who can't, contains the
 `<!-- answerable:overflow-ack -->` marker and lists the finding's `of-<hash>`
 handle on a line together with a verdict:

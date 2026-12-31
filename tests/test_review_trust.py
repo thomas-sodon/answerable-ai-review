@@ -1273,7 +1273,7 @@ class TestPostedMarkers:
     def test_signed_with_the_marker_key(self) -> None:
         host = _host()
         reviewer = _reviewer(host, settings=Settings().replace(marker_key=KEY))
-        reviewer.post_review(1, [_finding(line=99)], "Summary", diff=DIFF, head_sha=SHA)
+        reviewer.post_review(1, [_finding(file="b.py", line=99)], "Summary", diff=DIFF, head_sha=SHA)
         body = _posted(host)[0]["body"]
         marker = parse_marker(body, REVIEW_MARKER)
         assert marker is not None

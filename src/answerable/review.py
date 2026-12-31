@@ -67,6 +67,7 @@ from answerable.markers import (
     diff_hash,
     finding_marker,
     has_marker,
+    parse_marker,
     pre_handles,
     strip_markers,
 )
@@ -1618,7 +1619,8 @@ def _agent_block(finding: ReviewFinding, text: Mapping[str, str]) -> str:
     title, description and fix plan from *text*, then how to answer.  The
     model's text is cleaned, so it cannot close the block.
     """
-    where = _shown_path(finding.file) + (f":{finding.line}" if finding.line > 0 else "")
+    line = finding.about_line or finding.line
+    where = _shown_path(finding.file) + (f":{line}" if line > 0 else "")
     lines = [_AGENT_PROMPT_SUMMARY, "", _AGENT_PROMPT_FRAMING, "", f"{where}: {text['title']}"]
     if text.get("description"):
         lines.extend(["", text["description"]])
@@ -1717,6 +1719,28 @@ def _placed_inline(finding: ReviewFinding, valid_lines: Mapping[str, set[int]]) 
     return finding.line > 0 and finding.line in valid_lines.get(finding.file, set())
 
 
+def _placed(finding: ReviewFinding, valid_lines: Mapping[str, set[int]]) -> ReviewFinding:
+    """*finding* on the nearest of its file's *valid_lines* when its own line is not one.
+
+    GitHub takes a comment only on a line the diff shows, and a finding in the
+    review body has no thread to answer or resolve.  A defect in how the change
+    meets the code around it is often a few lines outside the diff.  A
+    suggestion would replace the wrong line, so it is dropped.  A finding whose
+    line is unknown, or whose file the diff does not show, stays as it is.
+    """
+    lines = valid_lines.get(finding.file)
+    if finding.line <= 0 or not lines or finding.line in lines:
+        return finding
+    nearest = min(lines, key=lambda line: (abs(line - finding.line), line))
+    return replace(finding, line=nearest, about_line=finding.line, suggested_code=None)
+
+
+def _away(body: object) -> int:
+    """The ``away`` of the finding marker that ends *body* (:func:`_placed`), else ``0``."""
+    marker = parse_marker(body, FINDING_MARKER)
+    return _safe_int(marker.get("away")) if marker is not None else 0
+
+
 def _with_commit(payload: dict[str, Any], head_sha: str | None) -> dict[str, Any]:
     """*payload* pinned to *head_sha* (``commit_id``) when it is a commit ID."""
     if is_commit_sha(head_sha):
@@ -1779,7 +1803,9 @@ class ReviewFinding:
     verifier's (``None``: not verified).  ``reported_severity`` is the
     severity the review first reported, set when the verifier revised the
     finding (``""`` otherwise); the gate judges the higher of the two
-    (:func:`~answerable.policy.gate_severity`).
+    (:func:`~answerable.policy.gate_severity`).  ``about_line`` is the
+    finding's own line when its comment is placed on another one, ``line``,
+    because the diff does not show it (:func:`_placed`); ``0`` otherwise.
     """
 
     file: str
@@ -1795,6 +1821,7 @@ class ReviewFinding:
     rule: str | None = None
     confidence: str | None = None
     reported_severity: str = field(default="", compare=False, repr=False)
+    about_line: int = 0
 
 
 @dataclass
@@ -2065,6 +2092,28 @@ class ReviewThread:
     resolved_by: str = ""    # Login of whoever resolved it; a bot's ends in "[bot]" ("" when open or unknown)
     resolver: Actor | None = None  # Who resolved it, when GitHub said and it can be told
     reply_at: list[str] = field(default_factory=list)
+    away: int = 0            # Lines from ``line`` to the finding's own (the marker's ``away``)
+
+    @property
+    def place_line(self) -> int | None:
+        """The line the thread is about: ``line``, or ``away`` lines from it
+        for a finding on a line the diff did not show (:func:`_placed`).
+
+        ``away`` was measured when the comment was posted: code added or removed
+        since between the two lines makes it wrong.
+        """
+        if not isinstance(self.line, int) or self.line <= 0:
+            return self.line
+        return max(self.line + self.away, 1)
+
+    @property
+    def place(self) -> str:
+        """Where the thread is, for the sessions and the log: ``path:line``."""
+        if not self.line:
+            return self.path or "(no path)"
+        if not self.away:
+            return f"{self.path}:{self.line}"
+        return f"{self.path}:{self.place_line} (its comment is on line {self.line})"
 
     def reply_authorship(self, index: int) -> Authorship:
         """Who wrote ``reply_bodies[index]``; unknown when not recorded."""
@@ -2811,9 +2860,13 @@ class PRReviewer:
 
     @staticmethod
     def _parse_review_threads(
-        raw_nodes: list[dict[str, Any]],
+        raw_nodes: list[dict[str, Any]], ctx: TrustContext | None = None,
     ) -> list[ReviewThread]:
-        """Convert raw GraphQL thread nodes into :class:`ReviewThread` objects."""
+        """Convert raw GraphQL thread nodes into :class:`ReviewThread` objects.
+
+        Anyone can write a marker, so :attr:`ReviewThread.away` is read only with
+        *ctx*, and only from one of the reviewer's own finding threads.
+        """
         threads: list[ReviewThread] = []
         for node in raw_nodes:
             if not isinstance(node, dict):
@@ -2854,6 +2907,8 @@ class PRReviewer:
                     for c in comments[1:]
                 ],
             ))
+            if ctx is not None and PRReviewer._is_own_finding_thread(threads[-1], ctx):
+                threads[-1].away = _away(root.get("body"))
         return threads
 
     @staticmethod
@@ -2926,7 +2981,7 @@ class PRReviewer:
 
         Always for an outdated thread, or when either line is unknown.
         """
-        line = thread.line
+        line = thread.place_line
         if (
             thread.is_outdated or not isinstance(line, int) or line <= 0
             or not isinstance(finding.line, int) or finding.line <= 0
@@ -2973,8 +3028,8 @@ class PRReviewer:
         if thread.path != finding.file or not cls._has_title_of(thread, finding.title):
             return None
         distance = float("inf")
-        if (thread.line or 0) > 0 and finding.line > 0:
-            distance = abs((thread.line or 0) - finding.line)
+        if (thread.place_line or 0) > 0 and finding.line > 0:
+            distance = abs((thread.place_line or 0) - finding.line)
             if distance > _SAME_PLACE_LINES:
                 return None
         return thread.is_outdated, distance, thread.is_resolved
@@ -3501,14 +3556,22 @@ class PRReviewer:
 
         Returns ``False`` if GitHub refused either: the replies check would
         then take the thread for answered, so the caller posts the finding.
+
+        The reply is on the thread's line.  A suggestion for another line would
+        replace the wrong code there, so it is dropped.
         """
         logger.info(
             "Replying to thread for '%s' in %s — defect persists%s",
             finding.title, finding.file, "; unresolving" if thread.is_resolved else "",
         )
         prefix = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\n"
+        there = finding
+        if thread.line and finding.line > 0 and thread.line != finding.line:
+            there = replace(finding, suggested_code=None)
+            if thread.away:
+                there = replace(there, line=thread.line, about_line=finding.line)
         reply_body = prefix + self._finding_body(
-            finding, max_bytes=MAX_BODY_BYTES - utf8_len(prefix),
+            there, max_bytes=MAX_BODY_BYTES - utf8_len(prefix),
         )
         _check_postable(reply_body)
         replied = self._host.reply_to_review_comment(
@@ -3580,7 +3643,7 @@ class PRReviewer:
             raw = self._host.get_pr_review_threads(pr_number)
             if not raw:
                 return (findings, [], [])
-            threads = self._parse_review_threads(raw)
+            threads = self._parse_review_threads(raw, self._trust_context(pr_number))
         elif not threads:
             return (findings, [], [])
         ctx = self._trust_context(pr_number)
@@ -4251,7 +4314,7 @@ class PRReviewer:
         state = [
             s for s, on in (("resolved", thread.is_resolved), ("outdated", thread.is_outdated)) if on
         ] or ["open"]
-        where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
+        where = thread.place
         author = thread.root_by.author
         login = str(author) if author is not None else thread.author
         return where, f" by @{login}" if login else "", ", ".join(state)
@@ -4466,14 +4529,21 @@ class PRReviewer:
         thread that is not outdated, a finding further than the window is
         elsewhere even with the thread's title: two defects in one file
         often get one.
+
+        One of the reviewer's own finding threads whose comment stands away
+        from the finding's line is at that line (:attr:`ReviewThread.place_line`),
+        never at the comment's.  The distance may be out of date, so once such
+        a thread is resolved, and nothing asks for an answer there any more, it
+        takes the title as well.
         """
         if not finding.file or thread.path != finding.file:
             return False
-        line = thread.line if isinstance(thread.line, int) else 0
+        line = thread.place_line or 0
         known = line > 0 and isinstance(finding.line, int) and finding.line > 0
-        if known and abs(line - finding.line) <= _THREAD_LINE_WINDOW:
+        near = known and abs(line - finding.line) <= _THREAD_LINE_WINDOW
+        if near and not (thread.away and thread.is_resolved):
             return True
-        if known and not thread.is_outdated:
+        if known and not near and not thread.is_outdated:
             return False
         if self._has_title_of(thread, finding.title):
             return True
@@ -4747,7 +4817,7 @@ class PRReviewer:
         if threads is None:
             try:
                 raw = self._host.get_pr_review_threads(pr_number)
-                threads = self._parse_review_threads(raw) if isinstance(raw, list) else []
+                threads = self._parse_review_threads(raw, ctx) if isinstance(raw, list) else []
             except Exception:
                 logger.warning(
                     "Could not read the review threads for the hold audit; no thread "
@@ -4867,7 +4937,7 @@ class PRReviewer:
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
-            threads = self._parse_review_threads(raw_threads) if raw_threads else []
+            threads = self._parse_review_threads(raw_threads, self._trust_context(pr_number)) if raw_threads else []
             ctx = self._trust_context(pr_number)
             matches = self._match_findings_to_threads(result.findings, threads, ctx)
             candidates = [
@@ -5373,7 +5443,7 @@ class PRReviewer:
         total = 0
         for thread, dispute in entries:
             n = len(shown)
-            where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
+            where = thread.place
             state = " (outdated)" if thread.is_outdated else ""
             if thread.thread_id in first:
                 state += f" (thread {first[thread.thread_id]} again, with another dispute)"
@@ -5504,7 +5574,7 @@ class PRReviewer:
         """
         try:
             raw_threads = self._host.get_pr_review_threads(pr_number)
-            threads = self._parse_review_threads(raw_threads) if raw_threads else []
+            threads = self._parse_review_threads(raw_threads, self._trust_context(pr_number)) if raw_threads else []
         except Exception:
             logger.warning(
                 "Failed to fetch review threads for the fix check; resolving none",
@@ -5699,7 +5769,7 @@ class PRReviewer:
         rejected: list[FixedThread] = []
         seen: set[str] = set()
         for idx, (thread, dispute) in enumerate(shown):
-            where = f"{thread.path}:{thread.line}" if thread.line else thread.path
+            where = thread.place
             title = _extract_thread_title(thread.body or "") or "(untitled)"
             verdict, reason = verdicts.get(idx, ("", ""))
             disputed = verdict.startswith("dispute_") and dispute is not None
@@ -5750,7 +5820,7 @@ class PRReviewer:
             result.incomplete.append("dispute check")
         places: list[str] = []
         for thread in {t.thread_id: t for t in threads}.values():
-            where = f"{thread.path}:{thread.line}" if thread.line else thread.path or "(no path)"
+            where = thread.place
             title = _extract_thread_title(thread.body or "") or "(untitled)"
             entry = UnjudgedDispute(where=where, title=title, cause=cause)
             if entry not in result.unjudged_disputes:
@@ -6427,6 +6497,7 @@ class PRReviewer:
             normalize_category(getattr(finding, "category", None)),
             getattr(finding, "pre_existing", False) is True,
             reported=reported if reported in ("bug", "suggestion", "nit") else "",
+            away=finding.about_line - finding.line if finding.about_line else 0,
         )
         max_bytes -= utf8_len(marker)
         icon = {"bug": "\U0001f41b", "suggestion": "\U0001f4a1", "nit": "\u270f\ufe0f"}.get(
@@ -6444,6 +6515,8 @@ class PRReviewer:
 
         def render() -> str:
             parts = [f"{icon} **{text['title']}**"]
+            if finding.about_line:
+                parts.extend(["", f"*This is about line {finding.about_line}, not the line this comment is on.*"])
             if meta:
                 parts.extend(["", meta])
             if text["description"]:
@@ -6956,7 +7029,7 @@ class PRReviewer:
             raw = self._host.get_pr_review_threads(pr_number)
             if not raw:
                 return findings, []
-            threads = self._parse_review_threads(raw)
+            threads = self._parse_review_threads(raw, self._trust_context(pr_number))
         elif not threads:
             return findings, []
 
@@ -7242,7 +7315,7 @@ class PRReviewer:
         # Fetch and parse PR review threads once — both the disagreement
         # handler and the thread-state categorizer consume them.
         raw_threads = self._host.get_pr_review_threads(pr_number)
-        threads = self._parse_review_threads(raw_threads) if raw_threads else []
+        threads = self._parse_review_threads(raw_threads, self._trust_context(pr_number)) if raw_threads else []
         # Made once, from every finding, before the steps below take some out;
         # only the reviewer's own threads are paired (D6).
         matches = self._match_findings_to_threads(findings, threads, self._trust_context(pr_number))
@@ -7402,11 +7475,13 @@ class PRReviewer:
                 finding.severity, finding.title, finding.file, finding.line,
                 self.noise.max_findings,
             )
+        # Where each comment goes; the result keeps the findings on their own lines.
+        placed = [_placed(finding, valid_lines) if diff is not None else finding for finding in new_findings]
         # The findings of the bodies posted so far, for partly_posted.
         sent: list[ReviewFinding] = []
         try:
             self._post_review_payloads(
-                pr_number, new_findings, valid_lines, summary, filtered,
+                pr_number, placed, valid_lines, summary, filtered,
                 head_sha if is_commit_sha(head_sha) else None,
                 self._review_stamp(
                     pr_number, diff, head_sha, complete=complete is True, tracked=tracked,
@@ -7419,8 +7494,9 @@ class PRReviewer:
                 sent=sent,
             )
         except Exception as exc:
+            own = {id(there): finding for there, finding in zip(placed, new_findings, strict=True)}
             self.partly_posted = PostReviewResult(
-                posted=sent, reopened=reopened_findings, filtered=filtered, skipped=skip,
+                posted=[own[id(there)] for there in sent], reopened=reopened_findings, filtered=filtered, skipped=skip,
                 disputed=disputed, resolved=resolved, unresolvable=unresolvable,
                 rejected=contradicted, capped=capped, audited=audited,
             )
@@ -8017,7 +8093,7 @@ class PRReviewer:
         ctx = self._trust_context(pr_number)
         authors = self._answer_authors()
         raw_threads = self._host.get_pr_review_threads(pr_number)
-        threads = self._parse_review_threads(raw_threads) if raw_threads else []
+        threads = self._parse_review_threads(raw_threads, self._trust_context(pr_number)) if raw_threads else []
         audit = UnrepliedComments()
         for thread in threads:
             reason = self._unanswered_reason(thread, ctx)

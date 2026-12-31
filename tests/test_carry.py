@@ -360,9 +360,9 @@ def _settings(**values: Any) -> Settings:
     )
 
 
-def _finding(line: int = 2, title: str = "Division by zero in parser") -> ReviewFinding:
+def _finding(line: int = 2, title: str = "Division by zero in parser", file: str = "a.py") -> ReviewFinding:
     return ReviewFinding(
-        file="a.py", line=line, severity="bug", title=title, description="d", fix_plan="f",
+        file=file, line=line, severity="bug", title=title, description="d", fix_plan="f",
     )
 
 
@@ -718,7 +718,7 @@ class TestReviewerCarriesForward:
     async def test_continuations_carry_only_once_the_last_was_posted(self) -> None:
         settings = _settings()
         findings = [_finding()] + [
-            _finding(line=1000 + n, title=f"Finding {n} " + "t" * 60) for n in range(1200)
+            _finding(file="b.py", line=1000 + n, title=f"Finding {n} " + "t" * 60) for n in range(1200)
         ]
         host = _host()
         reviewer = PRReviewer("o/r", code_host=host, settings=settings)

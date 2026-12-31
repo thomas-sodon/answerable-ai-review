@@ -102,6 +102,8 @@ index 1111111..2222222 100644
 +two
  three
 """
+# A finding on a.py has no line to stand on there, so it goes into the review body.
+OTHER_DIFF = DIFF.replace("a.py", "z.py")
 _UNSET = object()
 
 
@@ -1828,9 +1830,9 @@ class TestPosting:
 
     def test_a_revised_finding_keeps_the_reported_severity(self) -> None:
         host = _post_host()
-        inline = _finding(severity="nit", reported_severity="bug")
+        inline = _finding(severity="nit", reported_severity="bug", file="z.py")
         overflow = _finding(severity="nit", reported_severity="bug", line=50, title="Stale cache")
-        _reviewer(host).post_review(1, [inline, overflow], "Summary", diff=DIFF, head_sha=SHA)
+        _reviewer(host).post_review(1, [inline, overflow], "Summary", diff=OTHER_DIFF, head_sha=SHA)
         (payload,) = _posted_bodies(host)
         (comment,) = payload["comments"]
         assert comment["body"].splitlines()[-1] == (
@@ -1850,7 +1852,7 @@ class TestPosting:
         new = _finding(line=60, title="New cache bug")
         shared_old = _finding(line=70, title="Old one", pre_existing=True)
         shared_new = _finding(line=70, title="New one")
-        _reviewer(host).post_review(1, [old, new, shared_old, shared_new], "Summary", diff=DIFF, head_sha=SHA)
+        _reviewer(host).post_review(1, [old, new, shared_old, shared_new], "Summary", diff=OTHER_DIFF, head_sha=SHA)
         (payload,) = _posted_bodies(host)
         marker = parse_marker(payload["body"], REVIEW_MARKER)
         assert pre_handles(marker) == {_handle("bug", 50)}
@@ -2162,7 +2164,7 @@ class TestFoundAgainOnANonBlockingOverflowLine:
     @staticmethod
     def _posted_body(run: tuple[MagicMock, PRReviewer], result: ReviewResult) -> str:
         host, reviewer = run
-        posted = reviewer.post_review(1, result.findings, "Summary", diff=DIFF, head_sha=SHA)
+        posted = reviewer.post_review(1, result.findings, "Summary", diff=OTHER_DIFF, head_sha=SHA)
         assert posted.posted == result.findings
         (payload,) = _posted_bodies(host)
         return str(payload["body"])
