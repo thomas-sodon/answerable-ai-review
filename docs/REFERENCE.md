@@ -13,6 +13,7 @@ Detailed behaviour of the CLI and the GitHub Action. For setup, see the
 - [Comment commands](#comment-commands)
 - [Merge queue](#merge-queue)
 - [Team instructions and context](#team-instructions-and-context)
+- [What the review looks for](#what-the-review-looks-for)
 - [Findings and noise](#findings-and-noise)
 - [Output safety](#output-safety)
 - [Gate policy](#gate-policy)
@@ -743,6 +744,26 @@ report them. A byte of the diff that isn't UTF-8, as in a Latin-1 file, is
 shown the same way, as one of `<U+DC80>` to `<U+DCFF>`. The [fix check](#resolve-fixed-threads) gets no title or
 description: it needs neither, and either could argue that a thread is fixed.
 
+## What the review looks for
+
+The review session is asked for every defect it can support, not for the first
+few. It lists the functions, scripts and documents the diff changes, reads each
+one whole, with its callers and what it calls, and works through six questions:
+
+| Question | Looks for |
+|---|---|
+| Failure | An error nobody catches, or an empty answer that means both "no" and "could not tell" |
+| Interruption | What a kill or restart between two writes leaves, and what the next run does with it |
+| Repetition and order | A second run or process, and state left by an earlier attempt |
+| Inputs | Limits, encodings, line ends, quoting, and forms the author did not expect |
+| Siblings | Another branch, caller or writer that needs the same change |
+| Promises | A sentence in the pull request, a docstring, a doc or a message that the code does not keep |
+
+It also reports a changed test that would pass with the code broken. Style,
+scoping advice and speculative improvements stay out of scope. Use the
+[team instructions](#team-instructions-and-context) to add what matters in your
+project.
+
 ## Adversarial verification
 
 After the review returns findings, a second `query()` call — a fresh agent
@@ -760,6 +781,11 @@ answers one verdict per finding:
 | `refuted` | No defect exists; dropped and never posted |
 | `revised` | A real defect the reviewer got wrong (line, file, severity, cause or description); the verifier's corrected finding is posted in its place |
 
+- The verifier has to disprove the defect, not only the example a finding gives.
+  When it saw another way into the faulty code, it revises the finding. An error
+  that a call can really raise lowers the severity when it is rare. It is
+  refuted only when the code holds no path from its cause to any harm, or when
+  the outcome is intended.
 - Only an explicit `refuted` verdict drops a finding. A missing verdict, an
   unusable answer, or a failed verification query keeps the finding. A failed
   query doesn't fail the run; an answer
