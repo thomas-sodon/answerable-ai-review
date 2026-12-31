@@ -280,12 +280,14 @@ def pre_handles(marker: Marker | None) -> frozenset[str]:
 
 
 def finding_marker(
-    severity: str, category: str = "other", pre_existing: bool = False, reported: str = "",
+    severity: str, category: str = "other", pre_existing: bool = False, reported: str = "", away: int = 0,
 ) -> str:
     """The marker line that ends a finding comment.
 
     *reported* is the severity the review first reported; it is written
-    (``was``) only when it differs from *severity*.
+    (``was``) only when it differs from *severity*.  *away* is how many lines
+    below the comment's line the finding's own line is (negative: above),
+    written only when the comment could not be placed on it.
     """
     fields = [
         ("sev", severity if _VALUE_RE.fullmatch(severity or "") else "suggestion"),
@@ -294,6 +296,8 @@ def finding_marker(
     ]
     if reported and reported != severity and _VALUE_RE.fullmatch(reported):
         fields.append(("was", reported))
+    if away:
+        fields.append(("away", str(away)))
     return render_marker(FINDING_MARKER, fields)
 
 
