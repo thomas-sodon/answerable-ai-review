@@ -50,7 +50,7 @@ again, it becomes such an issue instead. Findings held back by an issue,
 escalated to one, or matching an existing review thread are not freshly produced and do not
 affect the exit code, and neither do threads resolved as fixed. Infrastructure failures (API errors, SDK crashes) also
 exit 1 so CI surfaces broken review runs, and so do a session calling a tool it
-was not given (a few refused calls to ``StructuredOutput`` aside) and an answer from Claude that is unusable twice in a row.
+was not given (a few refused calls that only wrap the answer, such as ``StructuredOutput``, aside) and an answer from Claude that is unusable twice in a row.
 
 With ``--mode replies`` (or ``--require-comment-replies``) the diff review and posting are skipped
 entirely: the run becomes a read-only audit that makes no model call and exits

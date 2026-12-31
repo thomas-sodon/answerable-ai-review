@@ -62,8 +62,18 @@ READ_ONLY_TOOLS: Final = ("Read", "Glob", "Grep")
 # answers in text.  The tool can only hand back an answer, so that is no reason
 # to fail the run.
 _STRUCTURED_OUTPUT_TOOL: Final = "StructuredOutput"
-# Refused calls to it that a session may make; nothing else would end a loop.
-_MAX_REFUSED_ANSWERS: Final = 3
+# Names a model makes up when it wraps its answer in a tool call, such as
+# "JSON", "JSONResponse", "invoke" or "final_answer".  Only words of an answer,
+# so no name of a tool that Claude Code has now or later gets by on being
+# unknown here.
+_ANSWER_NAME_RE: Final = re.compile(
+    r"(?:json|structured|output|answer|respond|response|reply|result|results|findings|verdicts|invoke|"
+    r"final|submit|return|[_-])+", re.IGNORECASE,
+)
+# How Claude Code refuses a call to a tool that does not exist.
+_NO_SUCH_TOOL: Final = "No such tool available"
+# Such calls, and calls to _STRUCTURED_OUTPUT_TOOL, that a session may make; nothing else would end a loop.
+_MAX_REFUSED_CALLS: Final = 3
 
 # Makes Claude Code load the CLAUDE.md files of added directories, whatever
 # setting_sources says; set to "0" for every session that has added directories.
@@ -92,8 +102,15 @@ _SESSION_LIMITS: Final[dict[str, Any]] = {
 class DisallowedToolError(RuntimeError):
     """A session called a tool other than the ones it was given.
 
-    Not raised for the first few calls to :data:`_STRUCTURED_OUTPUT_TOOL`.
+    Not raised for the first few refused calls to :data:`_STRUCTURED_OUTPUT_TOOL`
+    or to a made-up tool that only wraps the answer (:func:`_is_harmless`).
     """
+
+
+def _is_harmless(call: ToolCall) -> bool:
+    """Whether *call*, to a tool the session was not given, is only the model's
+    answer in the form of a call.  One that the API ran never is."""
+    return not call.server and _ANSWER_NAME_RE.fullmatch(call.name) is not None
 
 
 def _patch_sdk_stderr_drain() -> None:
@@ -226,6 +243,7 @@ class ToolCall:
     input: dict[str, Any]
     result: str | None = None
     is_error: bool = False
+    server: bool = False  # The API ran it, so no refusal of Claude Code's stops it
 
 
 @dataclass
@@ -368,7 +386,9 @@ def _process_content_blocks(
                 block.name,
                 _truncate(str(block.input), 500),
             )
-            tc = ToolCall(name=block.name, input=block.input)
+            tc = ToolCall(
+                name=block.name, input=block.input, server=isinstance(block, ServerToolUseBlock),
+            )
             tool_call_by_id[block.id] = tc
             tool_calls.append(tc)
         elif isinstance(block, ToolResultBlock):
@@ -492,6 +512,16 @@ def sdk_versions() -> dict[str, str]:
     return versions
 
 
+def _not_refused(tool_calls: list[ToolCall], given: set[str]) -> list[str]:
+    """The tools outside *given* whose call Claude Code answered with anything
+    but that there is no such tool."""
+    return sorted({
+        call.name for call in tool_calls
+        if call.name not in given and call.result is not None
+        and not (call.is_error and _NO_SUCH_TOOL in call.result)
+    })
+
+
 async def query(
     prompt: str,
     *,
@@ -502,8 +532,10 @@ async def query(
 
     Every session runs under :data:`_SESSION_LIMITS`.  A call to any other
     tool, even one the CLI refused, raises :class:`DisallowedToolError`, except
-    to :data:`_STRUCTURED_OUTPUT_TOOL`: that is logged and the session goes on,
-    up to :data:`_MAX_REFUSED_ANSWERS` times.
+    to :data:`_STRUCTURED_OUTPUT_TOOL` or to a made-up tool that only wraps the
+    answer: that is logged and the session goes on, up to
+    :data:`_MAX_REFUSED_CALLS` times, as long as the CLI says that there is no
+    such tool.
 
     A session stopped by ``max_turns``, by its share of the run's budget or
     by ``timeout_seconds`` raises :class:`~answerable.caps.SessionCapError`,
@@ -613,12 +645,14 @@ async def query(
                             names = [call.name for call in tool_calls[seen:]]
                             stats.tool_counts.update(names)
                             unexpected = sorted(set(names) - given_tools)
-                            if unexpected == [_STRUCTURED_OUTPUT_TOOL] and sum(
-                                call.name == _STRUCTURED_OUTPUT_TOOL for call in tool_calls
-                            ) <= _MAX_REFUSED_ANSWERS:
+                            if unexpected and all(
+                                _is_harmless(call) for call in tool_calls if call.name not in given_tools
+                            ) and sum(
+                                call.name not in given_tools for call in tool_calls
+                            ) <= _MAX_REFUSED_CALLS:
                                 logger.warning(
-                                    "Session tried to answer with %s, which it was not given; "
-                                    "waiting for its answer in text", _STRUCTURED_OUTPUT_TOOL,
+                                    "Session tried to use %s, which it was not given; "
+                                    "waiting for its answer in text", ", ".join(unexpected),
                                 )
                             elif unexpected:
                                 logger.error(
@@ -635,6 +669,13 @@ async def query(
                             if isinstance(message.content, list):
                                 _process_content_blocks(
                                     message.content, tool_calls, tool_call_by_id,
+                                )
+                            if ran := _not_refused(tool_calls, given_tools):
+                                logger.error("A tool the session was not given was not refused: %s", ", ".join(ran))
+                                with contextlib.suppress(Exception):
+                                    await messages.aclose()
+                                raise DisallowedToolError(
+                                    f"a tool the session was not given was not refused: {', '.join(ran)}",
                                 )
                         elif isinstance(message, TaskStartedMessage):
                             logger.debug("SDK task started: %s", message.description)
