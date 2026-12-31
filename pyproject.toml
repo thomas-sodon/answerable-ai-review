@@ -1,6 +1,6 @@
 [project]
 name = "answerable"
-version = "0.3.0"
+version = "0.4.0"
 description = "AI code review for GitHub pull requests, with a reply check that can hold the merge until every finding gets a response"
 readme = "README.md"
 license = "MIT"
