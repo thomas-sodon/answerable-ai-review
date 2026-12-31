@@ -17,14 +17,18 @@ from claude_agent_sdk.types import (
     RateLimitInfo,
     ResultMessage,
     ServerToolUseBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from answerable.sdk import (
     DisallowedToolError,
     QueryOptions,
     RunStats,
+    ToolCall,
     _extract_error_detail,
+    _is_harmless,
     _is_transient,
     query,
 )
@@ -611,6 +615,42 @@ class TestSessionLimits:
         assert ("error" in await self._query(*blocks)) is fails
         given = await self._query(*blocks, options=QueryOptions(output_format={"type": "json_schema"}))
         assert "error" not in given
+
+    @pytest.mark.parametrize(("name", "harmless"), [
+        ("JSON", True), ("json", True), ("invoke", True), ("JSONResponse", True), ("final_answer", True),
+        ("StructuredOutput", True), ("TaskOutput", False), ("BashOutput", False), ("ReportFindings", False),
+        ("mcp__json__output", False), ("", False),
+    ])
+    def test_only_a_name_made_of_words_for_an_answer_is_harmless(self, name: str, harmless: bool) -> None:
+        assert _is_harmless(ToolCall(name=name, input={})) is harmless
+        assert not _is_harmless(ToolCall(name=name, input={}, server=True))
+
+    @pytest.mark.asyncio
+    async def test_made_up_tools_and_structured_output_share_one_limit(self) -> None:
+        names = ["JSON", "StructuredOutput", "invoke", "json"]
+        blocks = [ToolUseBlock(id=str(i), name=name, input={}) for i, name in enumerate(names)]
+        assert "error" not in await self._query(*blocks[:3])
+        assert "error" in await self._query(*blocks)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("content", "is_error", "fails"), [
+        ("<tool_use_error>Error: No such tool available: JSON</tool_use_error>", True, False),
+        ("Exit code 1", True, True), ("No such tool available", False, True), ("out", None, True),
+    ])
+    async def test_a_made_up_tool_that_was_not_refused_fails_the_run(
+        self, content: str, is_error: bool | None, fails: bool,
+    ) -> None:
+        async def gen(**kwargs: Any) -> Any:
+            yield AssistantMessage(content=[ToolUseBlock(id="1", name="JSON", input={})], model="m")
+            yield UserMessage(content=[ToolResultBlock(tool_use_id="1", content=content, is_error=is_error)])
+            yield _result_msg()
+
+        with patch("answerable.sdk._query", side_effect=gen):
+            if fails:
+                with pytest.raises(DisallowedToolError, match="JSON"):
+                    await query("p")
+            else:
+                assert (await query("p")).tool_calls[0].is_error
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("order", [1, -1])

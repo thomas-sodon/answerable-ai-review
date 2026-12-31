@@ -64,10 +64,12 @@ fix check) runs with the same limits, set in `src/answerable/sdk.py`:
 | `add_dirs` | the checked [`context_paths`](#team-instructions-and-context), else none | Directories outside the working directory that the session may also read |
 
 A call to any other tool, even one Claude Code refused, is logged and fails the
-run. The one exception is `StructuredOutput`, Claude Code's own tool for handing
-back a JSON answer. The model sometimes tries it without having been given it;
-Claude Code refuses, and the model then answers in text. A fourth such call in
-one session does fail the run. A refused read outside the working directory doesn't fail it: the model
+run. The one exception is an answer in the form of a call: the model sometimes
+tries `StructuredOutput`, Claude Code's own tool for handing back a JSON answer,
+without having been given it, or makes up a tool such as `JSON` or `invoke`.
+Claude Code says that there is no such tool, and the model then answers in text.
+A fourth such call in one session does fail the run, and so does one that Claude
+Code answers in any other way. A refused read outside the working directory doesn't fail it: the model
 sees the refusal and carries on.
 
 **Credentials in the working directory.** Before the first session the run

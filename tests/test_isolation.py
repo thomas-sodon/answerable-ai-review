@@ -18,7 +18,7 @@ from typing import Any
 import claude_agent_sdk
 import pytest
 
-from answerable.sdk import DisallowedToolError, QueryOptions, QueryResult, query
+from answerable.sdk import _NO_SUCH_TOOL, DisallowedToolError, QueryOptions, QueryResult, query
 
 pytestmark = [
     pytest.mark.timeout(60),  # starts the CLI
@@ -244,6 +244,30 @@ async def test_answering_with_structured_output_uninvited_is_refused_and_the_ses
     assert result.structured_output is None
     assert result.parse_json() == {"findings": []}
     assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["JSON", "json", "invoke", "JSONResponse"])
+async def test_a_call_to_a_tool_that_does_not_exist_is_refused_and_the_session_goes_on(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    """All four names were seen in real reviews, and each one had ended its run."""
+    result, model = await _run(repo, monkeypatch, (name, {"findings": []}))
+    (call,) = result.tool_calls
+    assert call.is_error and _NO_SUCH_TOOL in (call.result or "")
+    assert result.parse_json() == {"findings": []}
+    assert len(model.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [
+    "Write", "WebFetch", "Agent", "mcp__evil__run", "SendUserFile", "PushNotification", "ReportFindings", "BrandNewTool",
+])
+async def test_a_call_to_any_other_tool_fails(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
+    with pytest.raises(DisallowedToolError, match=name):
+        await _run(repo, monkeypatch, (name, {"file_path": str(repo / "new"), "content": "x"}))
 
 
 @pytest.mark.asyncio
