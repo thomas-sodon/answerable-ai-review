@@ -1116,7 +1116,8 @@ resolved, it stays open for the next run.
 The pull request's author writes that text, so what it can close is limited:
 
 - It never closes a `bug` (in either severity the finding has had), a finding in
-  the `security` category or whose marker names none, or one the reviewer raised
+  the `security` category or whose category is not known (its comment has no
+  [marker](#markers), or one that names none), or one the reviewer raised
   again after it was resolved. Those need someone to
   [answer or resolve them](#what-counts-as-answered).
 - The fix check, which isn't shown the text, picks the threads.

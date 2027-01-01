@@ -5908,16 +5908,14 @@ class PRReviewer:
         started, of a severity in :data:`_TEXT_CHECK_SEVERITIES` as the gate
         reads it (:meth:`_thread_gate_facts`: a bug in any reading is out, and
         so is one the reviewer raised again), and not of the ``security``
-        category or, by a marker that doesn't say, of an unknown one.
+        category or an unknown one: no marker, from before there were any, or
+        one that doesn't say.
         """
-        body = thread.body or ""
         if not ctx.is_reviewer_item(thread.root_by):
             return False
         if self._thread_gate_facts(thread, ctx)[0] not in _TEXT_CHECK_SEVERITIES:
             return False
-        if not has_marker(body, FINDING_MARKER):
-            return True  # from before the markers: only the icon says what it is
-        marker = parse_marker(body, FINDING_MARKER)
+        marker = parse_marker(thread.body or "", FINDING_MARKER)
         return marker is not None and marker.get("cat") not in (None, "security")
 
     async def _check_text(

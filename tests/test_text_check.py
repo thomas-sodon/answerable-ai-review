@@ -301,12 +301,13 @@ async def test_only_the_text_check_sees_the_text_and_it_sees_no_reply() -> None:
     _node(_root("nit", marker=finding_marker("bug", "other"))),  # the marker and the icon differ
     _node(_root("nit", marker=finding_marker("nit", "security"))),
     _node(_root("nit", marker="<!-- answerable:finding v=1 sev=nit pre=0 -->")),
+    _node(_root("nit", marker="")),  # from before the markers
     _node(_root("nit", marker="<!-- answerable:finding v=2 sev=nit cat=other pre=0 -->")),
     _node(edited_by=PR_AUTHOR, body=None),
     _node(_root("nit", marker="<!-- answerable:finding v=1 sev=odd cat=other pre=0 -->")),
     _node(None, (f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nstill 3", REVIEWER)),
     _node("Careful: 3 is wrong.", (f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nx", REVIEWER), by=MAINTAINER),
-], ids=["bug", "was-bug", "marker-bug", "security", "no-category", "newer-marker",
+], ids=["bug", "was-bug", "marker-bug", "security", "no-category", "no-marker", "newer-marker",
         "edited-root", "unknown", "raised-again", "not-the-reviewers"])
 async def test_the_description_cannot_close_anything_graver(
     node: dict[str, Any], caplog: pytest.LogCaptureFixture,
@@ -316,14 +317,6 @@ async def test_the_description_cannot_close_anything_graver(
     assert _kinds(calls)[1:] in (["fix"], [])  # a root someone edited is no candidate at all
     assert result.fixed == [] and result.incomplete == [] and result.unusable == []
     assert ("title and description can't settle" in caplog.text) is (len(calls) == 2)
-
-
-@pytest.mark.asyncio
-async def test_a_finding_from_before_the_markers_is_read_by_its_icon() -> None:
-    result, calls, _ = await _run(_host(_node(_root("nit", marker=""))))
-    assert _kinds(calls) == ["review", "fix", "text"] and len(result.fixed) == 1
-    result, calls, _ = await _run(_host(_node(_root("bug", marker=""))))
-    assert _kinds(calls) == ["review", "fix"] and result.fixed == []
 
 
 @pytest.mark.asyncio
@@ -475,7 +468,7 @@ async def test_a_thread_this_run_found_again_stays_out_even_when_disputed() -> N
 
 @pytest.mark.asyncio
 async def test_the_session_gets_the_runs_settings() -> None:
-    long = _root("nit", marker="") + "x" * 3_000 + "TAIL"
+    long = f"{ICONS['nit']} **Long**\n\n" + "x" * 3_000 + "TAIL\n" + finding_marker("nit", "other")
     settings = Settings().replace(verify_findings=False, dedupe_findings=False, language="German")
     host = _host(_node(long))
     reviewer = PRReviewer(
