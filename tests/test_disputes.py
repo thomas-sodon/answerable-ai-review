@@ -1868,7 +1868,7 @@ def _sharded_fix_check(
     result = ReviewResult()
     with patch("answerable.review.query", side_effect=fake_query):
         asyncio.run(reviewer._check_fixed(
-            1, result, {}, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
+            1, result, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
         ))
     assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
     return result, shares
@@ -1968,7 +1968,7 @@ def _sharded_fix_check_through_the_sdk(
     result = ReviewResult()
     with patch("answerable.sdk._query", side_effect=fake_query), patch("answerable.sdk._RETRY_BASE_DELAY", 0.0):
         asyncio.run(reviewer._check_fixed(
-            1, result, {}, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
+            1, result, DIFF + C_DIFF, shards=[(DIFF, frozenset({"a.py"})), (C_DIFF, frozenset({"c.py"}))],
         ))
     assert reviewer._answerers.past_budget and reviewer._answerers.unread("lead") is None
     return result, given

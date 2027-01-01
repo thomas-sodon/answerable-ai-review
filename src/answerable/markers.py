@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -90,7 +91,7 @@ _ALL_COMMENT_TERMINAL_MARKERS: tuple[str, ...] = (
 #
 #   <!-- answerable:finding v=1 sev=<s> cat=<c> pre=<0|1> [was=<s>] -->
 #   <!-- answerable:review v=1 sha=<head> patch=<diff hash> mb=<merge base or ->
-#        cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [end=1]
+#        text=<title and description hash or -> cfg=<settings hash> complete=<0|1> inline=<n> overflow=<m> [end=1]
 #        [pre=<handles>] [mac=<hex>] -->
 #
 # (the review marker is one line).  ``was`` is the severity the review first
@@ -196,7 +197,9 @@ class ReviewStamp:
     """What a review marker records about the run that posted the review.
 
     ``sha`` is the head commit reviewed, ``patch`` the :func:`diff_hash` of
-    the full diff, ``merge_base`` the merge base, ``cfg`` the configuration
+    the full diff, ``merge_base`` the merge base, ``text`` the
+    :func:`text_hash` of the title and description every session of the run
+    that was shown them saw, ``cfg`` the configuration
     hash (:func:`answerable.trust.config_digest`); each is
     :data:`UNKNOWN_VALUE` when not known.  ``complete`` says the whole diff
     was reviewed and every pass finished; ``tracked`` that the run left
@@ -209,6 +212,7 @@ class ReviewStamp:
     sha: str = UNKNOWN_VALUE
     patch: str = UNKNOWN_VALUE
     merge_base: str = UNKNOWN_VALUE
+    text: str = UNKNOWN_VALUE
     cfg: str = UNKNOWN_VALUE
     complete: bool = False
     repo: str = ""
@@ -234,6 +238,7 @@ class ReviewStamp:
             ("sha", fact(self.sha)),
             ("patch", fact(self.patch)),
             ("mb", fact(self.merge_base)),
+            ("text", fact(self.text)),
             ("cfg", fact(self.cfg)),
             ("complete", "1" if self.complete else "0"),
             ("tracked", "1" if self.tracked else "0"),
@@ -360,6 +365,14 @@ def strip_markers(body: str) -> str:
 _INDEX_LINE_RE = re.compile(r"index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: [0-7]{6})?")
 
 
+def text_hash(title: object, body: object) -> str:
+    """SHA-256 of a pull request's *title* and *body*; :data:`UNKNOWN_VALUE`
+    when either is not text."""
+    if not isinstance(title, str) or not isinstance(body, str):
+        return UNKNOWN_VALUE
+    return hashlib.sha256(json.dumps([title, body]).encode()).hexdigest()
+
+
 def diff_hash(diff: str) -> str:
     """SHA-256 of *diff* without its ``index`` lines.
 
@@ -415,7 +428,7 @@ def mac_matches(key: str, marker: Marker, body: str, *, repo: str, pr: int) -> b
 
 # The longest review marker line: the room a review body keeps for it.
 MAX_REVIEW_MARKER_BYTES = len(ReviewStamp(
-    sha="f" * 64, patch="f" * 64, merge_base="f" * 64, cfg="f" * 64, complete=True, key="k",
+    sha="f" * 64, patch="f" * 64, merge_base="f" * 64, text="f" * 64, cfg="f" * 64, complete=True, key="k",
 ).line(
     inline=_MAX_COUNT, overflow=_MAX_COUNT, body_above="",
     pre=[f"of-{n:08x}" for n in range(MAX_PRE_HANDLES)], end=True,

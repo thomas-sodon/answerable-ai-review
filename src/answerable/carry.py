@@ -23,7 +23,9 @@ strict path is a full review, which costs time but never relaxes the gate):
   review of the same diff finds the posted ones in existing threads, so it
   posts those left out);
 * it was posted with the same configuration hash, for the same full diff
-  (``patch``), and on the same merge base when it recorded one;
+  (``patch``), with the same title and description (``text``: the review
+  compares the code with them, and editing them can fix a finding about
+  them, or bring one back that was resolved as fixed), and on the same merge base when it recorded one;
 * no thread the reviewer took part in was resolved, unless the reviewer
   resolved it itself as fixed (its last reply is the reviewer's own
   "resolved automatically" reply, and GitHub names the reviewer or nobody
@@ -110,6 +112,8 @@ REASONS = {
     "capped": "the latest review left findings out past max-findings",
     "config-changed": "the settings or instructions changed since the latest review",
     "diff-changed": "the diff changed since the latest review",
+    "text-unknown": "the title and description the latest review read are not known",
+    "text-changed": "the title or description changed since the latest review",
     "merge-base-unknown": "the merge base could not be read",
     "merge-base-changed": "the merge base changed since the latest review",
     "thread-resolved": "someone else resolved a review thread",
@@ -162,6 +166,7 @@ def decide(
     tampering: Sequence[Tampering] | None,
     threads: Iterable[ThreadFacts],
     patch: str,
+    text: str,
     cfg: str,
     merge_base: str | None,
 ) -> Carry:
@@ -170,7 +175,8 @@ def decide(
     *reviews* are the pull request's reviews, oldest first; *tampering* what
     :func:`~answerable.trust.find_tampering` listed (``None``: it could not
     tell); *patch* the :func:`~answerable.markers.diff_hash` of the current
-    full diff; *cfg* this run's configuration hash; *merge_base* the current
+    full diff; *text* the :func:`~answerable.markers.text_hash` of the current
+    title and description; *cfg* this run's configuration hash; *merge_base* the current
     merge base (``None``: unknown).
     """
     def no(reason: str) -> Carry:
@@ -202,6 +208,11 @@ def decide(
         return no("config-changed")
     if not _known(patch) or marker.get("patch") != patch:
         return no("diff-changed")
+    marked_text = marker.get("text")
+    if not _known(marked_text):
+        return no("text-unknown")
+    if marked_text != text:
+        return no("text-changed")
     marked_base = marker.get("mb")
     if _known(marked_base):
         if not _known(merge_base):

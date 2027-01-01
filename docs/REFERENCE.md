@@ -169,7 +169,7 @@ counts:
 | The review, or a part of a split review | The run fails (exit `1`, `failure_reason` `cap`), with nothing posted |
 | Verification | Its findings are kept, unverified |
 | Dedupe | Its findings are kept |
-| Fix check | No thread is resolved, and no dispute is checked |
+| Fix check | No thread is resolved, and no dispute is checked. When it is its [check of the description](#findings-about-the-description) that stops, only the threads about the description stay open |
 
 In the last three the run goes on, warns once that the review is incomplete,
 and lists the passes in the run record's `incomplete_passes`. That fails the
@@ -738,11 +738,13 @@ run removes it from the data, so nothing inside can close a tag. The prompt
 tells the model to treat what is inside as data, never as instructions.
 
 Invisible and formatting characters (such as zero-width spaces and direction
-overrides) and HTML comments are removed from the data. In the diff they stay,
+overrides) and HTML comments are removed from the data. In the diff, and in the
+description where [a finding about it](#findings-about-the-description) is checked, they stay,
 and each invisible character is shown as `<U+XXXX>`, so the review can see and
 report them. A byte of the diff that isn't UTF-8, as in a Latin-1 file, is
 shown the same way, as one of `<U+DC80>` to `<U+DCFF>`. The [fix check](#resolve-fixed-threads) gets no title or
-description: it needs neither, and either could argue that a thread is fixed.
+description, as either could argue that a thread is fixed. Only threads about
+that text itself get [a check that sees it](#findings-about-the-description).
 
 ## What the review looks for
 
@@ -1002,8 +1004,9 @@ sessions, checks the reviewer's open review threads against the current code.
 It receives the same truncated diff and each candidate thread's path, line,
 outdated state, root comment and replies, but not the PR title or description. It
 reads the code at the PR's head with the same read-only tools and answers one
-verdict per thread: `fixed`, `present` or `unsure`. On a disputed thread it can
-also say whether [the dispute is right](#disputed-threads).
+verdict per thread: `fixed`, `present`, `unsure`, or `pr_text` for a thread
+[about the description](#findings-about-the-description). On a disputed thread
+it can also say whether [the dispute is right](#disputed-threads).
 
 A thread is a candidate when it is unresolved (or, for a [dispute to
 check](#disputed-threads), resolved by someone who can't answer while the
@@ -1046,7 +1049,7 @@ candidate.
 
 - **Only a `fixed` verdict with a reason resolves a thread,** or one that its
   dispute is right. `present`,
-  `unsure`, a missing verdict, an unusable answer or a failed session
+  `unsure`, `pr_text` on its own, a missing verdict, an unusable answer or a failed session
   leave every thread open: a wrongly resolved thread hides a real defect.
   Threads past the 60,000-character context budget are not checked and stay
   open, and their disputes stand unchecked. Once someone is past the
@@ -1096,6 +1099,41 @@ candidate.
   *Wrongly disputed (would reply)*, each thread once, and changes none.
 - Disable it with `--skip-resolve-fixed`, `resolve_fixed_threads = 0`, or the
   `resolve-fixed-threads: false` action input. Disputes aren't checked then either.
+
+### Findings about the description
+
+The review compares what the pull request's title and description promise with
+the code, so a finding can be about that text alone: a sentence that is wrong or
+out of date. Editing the description fixes it, and the fix check, which never
+sees the description, can't tell. It answers `pr_text` for such a thread, and
+once it is done, another fresh session checks those threads only. This one sees
+the title and description, read again just before it starts, the same diff and
+each thread's root comment, and reads the code. It answers `fixed`, `present` or `unsure`, and a
+thread is resolved only when the text no longer has the defect and what it now
+says is true of the code. If the title or description changes before the thread is
+resolved, it stays open for the next run.
+
+The pull request's author writes that text, so what it can close is limited:
+
+- It never closes a `bug` (in either severity the finding has had), a finding in
+  the `security` category or whose category is not known (its comment has no
+  [marker](#markers), or one that names none), or one the reviewer raised
+  again after it was resolved. Those need someone to
+  [answer or resolve them](#what-counts-as-answered).
+- The fix check, which isn't shown the text, picks the threads.
+- The session sees no replies, and leaves a thread open when it also raises a
+  defect in the repository that the code still has.
+
+- Nothing is taken out of the text it sees, so a wrong statement can't be hidden
+  from it. It is told that a correction readers don't see, in an HTML comment for
+  example, settles nothing.
+
+The limits on severity and category are kept in code; what a thread is about,
+and whether it is settled, is the model's reading. The session runs only when there is such a thread,
+and counts towards the same [caps](#models-effort-and-caps) as the fix check. In
+a [sharded](#diff-sharding) review it runs per part. An edit to the description
+starts no run unless the workflow lists the `edited` event type; otherwise the
+next run sees it.
 
 ### Disputed threads
 
@@ -1704,7 +1742,7 @@ that line.
 Each review body has one just above its footer:
 
 ```text
-<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> cfg=<hash> complete=<0|1> tracked=<0|1> capped=<0|1> inline=<n> overflow=<m> end=1 pre=<handles> mac=<hex> -->
+<!-- answerable:review v=1 sha=<commit> patch=<hash> mb=<merge base> text=<hash> cfg=<hash> complete=<0|1> tracked=<0|1> capped=<0|1> inline=<n> overflow=<m> end=1 pre=<handles> mac=<hex> -->
 ```
 
 | Key | Meaning |
@@ -1712,6 +1750,7 @@ Each review body has one just above its footer:
 | `sha` | The head commit reviewed |
 | `patch` | SHA-256 of the pull request's diff exactly as GitHub gives it, with the `index` line of each file's header removed. Lines end only at a line feed, as git's do: a carriage return, form feed or line separator inside a line is part of it |
 | `mb` | The merge base of the base branch's head and the reviewed commit, read through the API; `-` when it could not be read |
+| `text` | SHA-256 of the pull request's title and description as the review saw them; `-` when they are not known, when the [check of the description](#findings-about-the-description) saw others, or when a failure left a thread about them unchecked |
 | `cfg` | SHA-256 of the settings that shape a review |
 | `complete` | `1` when the review covered the whole diff and every pass finished |
 | `tracked` | `1` when the run left findings out because issues track them: findings the issue filter dropped, or that the [hold audit](#the-hold-audit) held back by an issue alone, with no thread or review body at their place holding them (an open issue that tracks a duplicate, say, or the issue a finding was escalated to on a thread elsewhere in its file). Such a review's verdict is never [carried forward](#carrying-a-verdict-forward): the issues may be closed since |
@@ -1755,7 +1794,10 @@ hold, and otherwise the diff is reviewed as usual:
   written by the reviewer, edited by nobody else, its `mac` right for the key.
 - Its marker has `end=1`, `complete=1`, `tracked=0` and `capped=0`, the
   same `cfg` as this run, the same `patch` as the pull request's whole diff
-  now, and, when its `mb` is not `-`, the same merge base as now.
+  now, the same `text` as the title and description now, and, when its `mb` is
+  not `-`, the same merge base as now. Editing the description can fix a
+  [finding about it](#findings-about-the-description), or bring back one that was
+  resolved. A marker of a release without `text` carries nothing forward.
 - No review thread the reviewer took part in (or whose author is unknown) was
   resolved, unless its last reply is the reviewer's own *resolved
   automatically* reply, GitHub names the reviewer, or nobody, as who

@@ -749,7 +749,7 @@ async def test_the_fix_check_judges_a_writers_dispute_the_pr_author_resolved_as_
             await reviewer._dedupe(1, result)
         assert len(result.disputed_matches) == 1
         with patch("answerable.review.query", new_callable=AsyncMock, return_value=judged) as query:
-            await reviewer._check_fixed(1, result, {}, "diff --git a/a.py b/a.py\n")
+            await reviewer._check_fixed(1, result, "diff --git a/a.py b/a.py\n")
         assert query.await_count == 1
         posted = reviewer.post_review(
             1, [], "s", fixed=result.fixed, rejected=result.rejected, disputed_matches=result.disputed_matches,

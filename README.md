@@ -489,7 +489,9 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   Turn it off with `dedupe-findings: false`.
 - **Resolve what was fixed:** another fresh session reads the reviewer's open
   threads against the current code and resolves each one whose defect is gone,
-  replying with the evidence. A thread that a finding from this run matches is
+  replying with the evidence. A finding about the pull request's description is
+  [checked against that text](docs/REFERENCE.md#findings-about-the-description),
+  which can never close a bug. A thread that a finding from this run matches is
   never resolved as fixed, and when the session is unsure the thread stays open. If you
   disputed a finding, it checks your reason: it resolves the thread if you are
   right, and replies if the code contradicts you. Turn it off with `resolve-fixed-threads: false`.
@@ -529,8 +531,8 @@ on a public repository ([Session transcripts](docs/REFERENCE.md#session-transcri
   and what became of it), a SARIF file for code scanning, and session
   transcripts for debugging. See [Exports](docs/REFERENCE.md#exports).
 - **Skip what was already reviewed:** with `marker-key` set, a review run on a
-  diff that the last complete, signed review already covered (same settings,
-  same merge base, no thread someone else resolved or that was resolved
+  diff that the last complete, signed review already covered (same title
+  and description, same settings, same merge base, no thread someone else resolved or that was resolved
   after it, no dispute left to check, no finding left to an open issue)
   starts no Claude session and
   passes as `carried-forward`; `full-review: true` turns that off. See

@@ -34,6 +34,7 @@ from answerable.markers import (
     finding_marker,
     parse_marker,
     render_signed_marker,
+    text_hash,
 )
 from answerable.review import (
     DuplicateFinding,
@@ -62,6 +63,7 @@ index 1111111..2222222 100644
  three
 """
 PATCH = diff_hash(DIFF)
+TEXT = text_hash("T", "")
 # When the marked review was posted, and a time before and after it, as GitHub writes them.
 POSTED = "2026-05-01T12:00:00Z"
 BEFORE = "2026-05-01T11:59:58Z"
@@ -72,11 +74,11 @@ CTX = TrustContext(reviewer=REVIEWER, pr_author=PR_AUTHOR, repo="o/r", pr=1, mar
 def _body(
     *, key: str = KEY, patch_: str = PATCH, cfg: str = CFG, mb: str = MB, complete: bool = True,
     end: bool = True, pr: int = 1, text: str = "Summary of the review\n\n", tracked: bool = False,
-    capped: bool = False,
+    capped: bool = False, pr_text: str = TEXT,
 ) -> str:
     stamp = ReviewStamp(
         sha=SHA, patch=patch_, merge_base=mb, cfg=cfg, complete=complete, repo="o/r", pr=pr, key=key,
-        tracked=tracked, capped=capped,
+        tracked=tracked, capped=capped, text=pr_text,
     )
     return text + stamp.line(inline=1, overflow=0, body_above=text, end=end) + "\n---\nfooter"
 
@@ -92,11 +94,11 @@ def _review(body: str | None = None, *, by: Actor = REVIEWER, edited_by: Actor |
 def _decide(
     reviews: list[ReviewRecord], *, ctx: TrustContext = CTX, tampering: Any = (),
     threads: tuple[ThreadFacts, ...] = (), patch_: str = PATCH, cfg: str = CFG,
-    merge_base: str | None = MB,
+    merge_base: str | None = MB, text: str = TEXT,
 ) -> carry.Carry:
     return decide(
         ctx, reviews, tampering=list(tampering) if tampering is not None else None,
-        threads=threads, patch=patch_, cfg=cfg, merge_base=merge_base,
+        threads=threads, patch=patch_, text=text, cfg=cfg, merge_base=merge_base,
     )
 
 
@@ -177,6 +179,19 @@ class TestDecide:
         assert _decide([_review()], patch_="e" * 64).reason == "diff-changed"
         assert _decide([_review(_body(patch_="-"))], patch_="-").reason == "diff-changed"
 
+    def test_another_title_or_description_does_not_carry(self) -> None:
+        for title, body in (("T", "edited"), ("Other", "")):
+            assert _decide([_review()], text=text_hash(title, body)).reason == "text-changed"
+        assert _decide([_review()], text="-").reason == "text-changed"
+        assert _decide([_review(_body(pr_text="-"))], text="-").reason == "text-unknown"
+
+    def test_a_marker_from_before_the_text_was_recorded_does_not_carry(self) -> None:
+        above = "Summary\n\n"
+        fields = [("sha", SHA), ("patch", PATCH), ("mb", MB), ("cfg", CFG), ("complete", "1"),
+                  ("tracked", "0"), ("capped", "0"), ("inline", "1"), ("overflow", "0"), ("end", "1")]
+        line = render_signed_marker("review", fields, key=KEY, repo="o/r", pr=1, body_above=above)
+        assert _decide([_review(above + line + "\n---\nfooter")]).reason == "text-unknown"
+
     def test_the_merge_base_must_match_when_recorded(self) -> None:
         assert _decide([_review()], merge_base=None).reason == "merge-base-unknown"
         assert _decide([_review()], merge_base="f" * 40).reason == "merge-base-changed"
@@ -238,7 +253,7 @@ class TestDecide:
         for reason in ("no-key", "reviewer-unknown", "tampering-unknown", "tampered", "no-review",
                        "untrusted", "partial", "incomplete", "config-changed", "diff-changed",
                        "merge-base-unknown", "merge-base-changed", "thread-resolved",
-                       "resolved-later", "tracked", "capped", "disputed", "carried"):
+                       "resolved-later", "text-unknown", "text-changed", "tracked", "capped", "disputed", "carried"):
             assert reason in carry.REASONS
 
 
@@ -374,9 +389,16 @@ def _posted_reviews(host: MagicMock) -> list[ReviewRecord]:
     ]
 
 
+def _poster(host: MagicMock, settings: Settings) -> PRReviewer:
+    """A reviewer about to post, which has read the title and description as a review does."""
+    reviewer = PRReviewer("o/r", code_host=host, settings=settings)
+    reviewer._text_seen = TEXT
+    return reviewer
+
+
 def _post(settings: Settings, findings: list[ReviewFinding], *, complete: bool = True) -> list[ReviewRecord]:
     host = _host()
-    PRReviewer("o/r", code_host=host, settings=settings).post_review(
+    _poster(host, settings).post_review(
         1, findings, "Summary", diff=DIFF, head_sha=SHA, complete=complete,
     )
     return _posted_reviews(host)
@@ -599,7 +621,7 @@ class TestReviewerCarriesForward:
             "number": 9, "title": "AI Review: Division by zero in parser",
             "body": "a.py: division by zero in parser", "labels": [{"name": "ai-review"}],
         }]
-        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        posted = _poster(host, settings).post_review(
             1, [_finding(), _finding(title="Unclosed file handle leaks descriptors")], "Summary",
             diff=DIFF, head_sha=SHA, complete=True,
         )
@@ -627,7 +649,7 @@ class TestReviewerCarriesForward:
             finding=held, existing="C0 (conversation comment)", reason="same", item="C0",
             by=written(MAINTAINER),
         )
-        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        posted = _poster(host, settings).post_review(
             1, [_finding(title="Unclosed file handle leaks descriptors")], "Summary",
             diff=DIFF, head_sha=SHA, complete=True, duplicates=[duplicate],
         )
@@ -659,7 +681,7 @@ class TestReviewerCarriesForward:
         node = PRReviewer._parse_review_threads([self._disputed_thread()])[0]
         held = _finding(line=line, title="Parser raises for every empty input")
         disputed = DuplicateFinding(finding=held, existing="T0", reason="same", thread=node)
-        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        posted = _poster(host, settings).post_review(
             1, [_finding(line=3, title="Unclosed file handle leaks descriptors")], "Summary",
             diff=DIFF, head_sha=SHA, complete=True, disputed_matches=[disputed],
         )
@@ -696,7 +718,7 @@ class TestReviewerCarriesForward:
             replace(_finding(line=2, title="Rename the helper variable"), severity="nit"),
             replace(_finding(line=1, title="Unclear name for the loop counter"), severity="nit"),
         ]
-        posted = PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        posted = _poster(host, settings).post_review(
             1, nits, "Summary", diff=DIFF, head_sha=SHA, complete=True,
         )
         assert (len(posted.posted), len(posted.capped)) == (1, 1)
@@ -721,7 +743,7 @@ class TestReviewerCarriesForward:
             _finding(file="b.py", line=1000 + n, title=f"Finding {n} " + "t" * 60) for n in range(1200)
         ]
         host = _host()
-        reviewer = PRReviewer("o/r", code_host=host, settings=settings)
+        reviewer = _poster(host, settings)
         for finding in findings[1:]:
             finding.description = "d" * 900
         reviewer.post_review(1, findings, "Summary", diff=DIFF, head_sha=SHA, complete=True)
@@ -739,7 +761,7 @@ class TestReviewerCarriesForward:
 
 class TestMarkerMergeBase:
     def _marker(self, host: MagicMock) -> Any:
-        PRReviewer("o/r", code_host=host, settings=_settings()).post_review(
+        _poster(host, _settings()).post_review(
             1, [_finding()], "Summary", diff=DIFF, head_sha=SHA, complete=True,
         )
         return parse_marker(host.post_pr_review.call_args.args[1]["body"], REVIEW_MARKER)

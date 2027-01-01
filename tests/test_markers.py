@@ -7,6 +7,7 @@ import pytest
 from answerable import markers
 from answerable.markers import (
     FINDING_MARKER,
+    MAX_PRE_HANDLES,
     MAX_REVIEW_MARKER_BYTES,
     REVIEW_MARKER,
     ReviewStamp,
@@ -17,6 +18,7 @@ from answerable.markers import (
     parse_marker,
     render_marker,
     strip_markers,
+    text_hash,
 )
 
 KEY = "k" * 32
@@ -237,8 +239,21 @@ class TestReviewStamp:
 
     def test_no_line_is_longer_than_the_room_kept_for_it(self) -> None:
         stamp = ReviewStamp(
-            sha="f" * 64, patch="f" * 64, merge_base="f" * 64, cfg="f" * 64,
+            sha="f" * 64, patch="f" * 64, merge_base="f" * 64, text="f" * 64, cfg="f" * 64,
             complete=True, repo="o/r", pr=10**9, key=KEY,
         )
-        line = stamp.line(inline=10**12, overflow=10**12, body_above="x" * 1000)
+        line = stamp.line(
+            inline=10**12, overflow=10**12, body_above="x" * 1000, end=True,
+            pre=[f"of-{n:08x}" for n in range(MAX_PRE_HANDLES)],
+        )
+        for field in ("text=" + "f" * 64, "end=1", "pre=of-", "mac="):
+            assert f" {field}" in line
         assert len(line.encode()) <= MAX_REVIEW_MARKER_BYTES
+
+
+def test_the_text_hash_tells_every_title_and_description_apart() -> None:
+    assert text_hash("ab", "c") == text_hash("ab", "c")
+    assert len({text_hash("ab", "c"), text_hash("a", "bc"), text_hash("", "abc"), text_hash("abc", "")}) == 4
+    assert text_hash("\ud800", "") != text_hash("", "\ud800")  # a lone surrogate does not raise
+    for title, body in ((None, "b"), ("t", None), (1, "b")):
+        assert text_hash(title, body) == "-"
