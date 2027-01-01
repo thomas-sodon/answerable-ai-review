@@ -289,7 +289,7 @@ class TestCaps:
         out = capsys.readouterr().out
         assert out.count("::warning title=Answerable::The review is incomplete") == 1
         assert "verification: findings were posted unverified" in out
-        assert "fix check: no thread was resolved" in out
+        assert "fix check: the threads it was still checking stay open" in out
 
     @pytest.mark.parametrize("passes", [["dispute check"], ["fix check", "dispute check"]])
     def test_disputes_left_unchecked_past_the_budget_fail_the_review(

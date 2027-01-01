@@ -43,7 +43,7 @@ inputs:
     required: false
     default: ""
   resolve-fixed-threads:
-    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; 'false' skips it. Empty means the settings file decides, else true."
+    description: "'true' runs a fresh Claude session that checks the reviewer's open threads against the current code and resolves the ones whose defect is gone or whose dispute is right; for findings about the pull request's description, another session checks that text. 'false' skips both. Empty means the settings file decides, else true."
     required: false
     default: ""
   profile:
@@ -279,7 +279,7 @@ inputs:
     required: false
     default: ""
   full-review:
-    description: "'true' always reviews the diff afresh. 'false' lets a review on a pull_request event, at its first attempt and with marker-key set, carry forward the verdict of the last complete review of the same diff and start no Claude session. Empty means the settings file decides, else false."
+    description: "'true' always reviews the diff afresh. 'false' lets a review on a pull_request event, at its first attempt and with marker-key set, carry forward the verdict of the last complete review of the same diff, title and description and start no Claude session. Empty means the settings file decides, else false."
     required: false
     default: ""
   review-check-name:

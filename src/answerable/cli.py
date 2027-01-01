@@ -476,7 +476,7 @@ def _session_root() -> Path:
 _INCOMPLETE_EFFECTS = {
     "verification": "findings were posted unverified",
     "dedupe": "findings were not checked against earlier feedback",
-    "fix check": "no thread was resolved",
+    "fix check": "the threads it was still checking stay open",
 }
 # The one pass the review marks incomplete for another reason, and what it kept.
 # It fails the review whatever fail-on-incomplete says (_exit_inputs).
@@ -1693,7 +1693,7 @@ def _finish_carried_forward(
     _note_sensitive_paths(result, settings, log, report)
     message = (
         f"No Claude session ran: review {carried.review_id} reviewed this same diff in full, "
-        "with the same settings and merge base, so its verdict was carried forward and "
+        "with the same title, description, settings and merge base, so its verdict was carried forward and "
         "nothing was posted. Its findings stay on the pull request, and the replies check "
         "still needs an answer to each. Re-run the job, or set full-review, to review afresh."
     )

@@ -753,7 +753,7 @@ class TestFixCheckResolves:
             usage=QueryUsage(),
         )
         with patch("answerable.review.query", new_callable=AsyncMock, return_value=fixed) as query:
-            _run(reviewer._check_fixed(1, result, {}, "diff --git a/app/a.py b/app/a.py\n"))
+            _run(reviewer._check_fixed(1, result, "diff --git a/app/a.py b/app/a.py\n"))
 
         query.assert_not_awaited()  # no thread left to ask about
         assert result.fixed == []
@@ -793,7 +793,7 @@ class TestFixCheckResolves:
             usage=QueryUsage(),
         )
         with patch("answerable.review.query", new_callable=AsyncMock, return_value=fixed) as query:
-            _run(reviewer._check_fixed(1, result, {}, "diff --git a/app/a.py b/app/a.py\n"))
+            _run(reviewer._check_fixed(1, result, "diff --git a/app/a.py b/app/a.py\n"))
 
         query.assert_awaited_once()
         assert [f.thread.thread_id for f in result.fixed] == ["PRRT_B"]
@@ -1074,7 +1074,7 @@ class TestHonestCases:
             file="a.py", line=2, severity="nit", title="Typo in the error message",
             description="d", fix_plan="f",
         )
-        PRReviewer("o/r", code_host=host, settings=settings).post_review(
+        carry_tests._poster(host, settings).post_review(
             1, [carry_tests._finding()], "Summary", diff=carry_tests.DIFF, head_sha=carry_tests.SHA,
             complete=True, duplicates=[_dup(held, by=MAINTAINER, item="C0")],
         )

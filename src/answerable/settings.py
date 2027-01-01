@@ -371,7 +371,8 @@ SPECS: tuple[SettingSpec, ...] = (
         aliases=(("--skip-resolve-fixed", False),),
         help=(
             "Run the session that resolves the reviewer's open threads whose "
-            "defect is no longer in the current code "
+            "defect is no longer in the current code or, for a finding about "
+            "the pull request's description, in that text "
             "(--skip-resolve-fixed = --no-resolve-fixed-threads)"
         ),
     ),
@@ -600,7 +601,7 @@ SPECS: tuple[SettingSpec, ...] = (
         "full_review", "bool", False, input="full-review",
         help=(
             "Always review the diff afresh: never carry the verdict of the last "
-            "complete review of the same diff forward"
+            "complete review of the same diff, title and description forward"
         ),
     ),
     SettingSpec(

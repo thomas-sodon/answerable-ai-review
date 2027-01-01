@@ -63,6 +63,7 @@ from answerable.markers import (
     FINDING_MARKER,
     MAX_REVIEW_MARKER_BYTES,
     REVIEW_MARKER,
+    UNKNOWN_VALUE,
     ReviewStamp,
     diff_hash,
     finding_marker,
@@ -70,6 +71,7 @@ from answerable.markers import (
     parse_marker,
     pre_handles,
     strip_markers,
+    text_hash,
 )
 from answerable.noise import (
     DiffFacts,
@@ -100,6 +102,8 @@ from answerable.prompt import (
     fix_check_prompt,
     fix_check_thread,
     review_prompt,
+    text_check_prompt,
+    text_check_thread,
     verify_prompt,
 )
 from answerable.provider import github_host
@@ -199,8 +203,13 @@ _DEDUPE_ITEM_CHARS = 2_000
 _DEDUPE_TOTAL_CHARS = 60_000
 
 # What the fix-check session may say of a thread; the last two only of one that
-# someone disputes.
-_FIX_VERDICTS = ("fixed", "present", "unsure", "dispute_right", "dispute_wrong")
+# someone disputes.  ``pr_text`` leaves the thread to the text check
+# (:meth:`PRReviewer._check_text`).
+_FIX_VERDICTS = ("fixed", "present", "pr_text", "unsure", "dispute_right", "dispute_wrong")
+
+# The severities of a thread the text check may settle.  The pull request's
+# author writes its description, so what it says can never close a bug.
+_TEXT_CHECK_SEVERITIES = frozenset({"suggestion", "nit"})
 
 # Longest reply whose dispute the fix-check session judges: never a part of one.
 _DISPUTE_CHARS = 6_000
@@ -1949,13 +1958,16 @@ class FixedThread:
     posted yet: :meth:`PRReviewer.post_review` re-checks it against the threads
     as they are at posting time, resolves it unless rejected, and replies why.
     *dispute* is the dispute that was judged (:meth:`PRReviewer._dispute_to_judge`);
-    ``None`` when not recorded, and then read again from *thread*.
+    ``None`` when not recorded, and then read again from *thread*.  *text* is
+    the title and description the verdict rests on, for a thread about them
+    (:meth:`PRReviewer._check_text`): it is not resolved once they changed.
     """
 
     thread: ReviewThread
     reason: str
     disputed: bool = False
     dispute: str | None = None
+    text: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -2500,6 +2512,10 @@ class PRReviewer:
         # which the replies check is posted on; None when the event names none.
         self.event_head: str | None = None
         self._merge_bases: dict[tuple[int, str], str | None] = {}
+        # The title and description this run's sessions saw (text_hash); unknown
+        # before a review, once two sessions saw different ones, and when a
+        # failure left a thread about them unchecked.
+        self._text_seen = UNKNOWN_VALUE
 
     @property
     def sessions(self) -> SessionPlan:
@@ -2526,6 +2542,21 @@ class PRReviewer:
     def get_pr_info(self, pr_number: int) -> dict[str, str]:
         """Fetch PR title and body."""
         return self._host.get_pr_info(pr_number)
+
+    def _read_pr_text(self, pr_number: int) -> tuple[str, str] | None:
+        """The title and description as they are now; ``None``, with a warning,
+        when they can't be read.  A thread about them is left unchecked then, so
+        no later run carries this one's verdict forward."""
+        try:
+            info = self._host.get_pr_info(pr_number)
+            title, body = info.get("title"), info.get("body")
+        except Exception:
+            logger.warning("Could not read the pull request's title and description", exc_info=True)
+            title = body = None
+        if isinstance(title, str) and isinstance(body, str):
+            return title, body
+        self._text_seen = UNKNOWN_VALUE
+        return None
 
     def _linked_issues(self, pr_number: int) -> tuple[list[IssueText], int]:
         """The issues of this repository *pr_number* says it closes, and how many
@@ -3974,6 +4005,7 @@ class PRReviewer:
                 diff=diff, coverage=coverage, whole_diff=coverage.complete,
             )
         info = self.get_pr_info(pr_number)
+        self._text_seen = text_hash(info.get("title"), info.get("body"))
         # Past the pull request's metadata and diff (answerable.onerror).
         self.stage = "review"
         issues, elsewhere = self._linked_issues(pr_number)
@@ -4018,7 +4050,7 @@ class PRReviewer:
         if self._dedupe_findings and result.findings:
             await self._dedupe(pr_number, result)
         if fix_check:
-            await self._check_fixed(pr_number, result, info, truncated_diff)
+            await self._check_fixed(pr_number, result, truncated_diff)
         return result
 
     @staticmethod
@@ -4190,7 +4222,7 @@ class PRReviewer:
             await self._dedupe(pr_number, result)
         if self._resolve_fixed if fix_check is None else fix_check:
             await self._check_fixed(
-                pr_number, result, info, texts[0],
+                pr_number, result, texts[0],
                 shards=list(zip(texts, plan.files, strict=True)),
             )
         return result
@@ -5477,8 +5509,8 @@ class PRReviewer:
         """Map thread id → ``(verdict, reason)`` from the fix-check JSON.
 
         Entries that are not dicts, carry a non-integer id, or name a verdict
-        not in :data:`_FIX_VERDICTS` (``fixed``, ``present``, ``unsure``,
-        ``dispute_right``, ``dispute_wrong``) are skipped; the first verdict
+        not in :data:`_FIX_VERDICTS` (``fixed``, ``present``, ``pr_text``,
+        ``unsure``, ``dispute_right``, ``dispute_wrong``) are skipped; the first verdict
         for an id wins.  The reason is cleaned.
         """
         policy = policy or OutputPolicy()
@@ -5512,14 +5544,13 @@ class PRReviewer:
         self,
         pr_number: int,
         result: ReviewResult,
-        info: dict[str, str],
         truncated_diff: str,
         shards: list[tuple[str, frozenset[str]]] | None = None,
     ) -> None:
         """Find open review threads whose defect the current code no longer has.
 
         Runs in its own fresh :func:`query` session, sharing no context with
-        the review, verification or dedupe sessions.  It sees the PR, the same
+        the review, verification or dedupe sessions.  It sees the same
         truncated diff, and every open thread :meth:`_is_fix_candidate`
         accepts, except threads this run's findings match, the ones the noise
         settings hold back included (:meth:`_claimed_thread_ids`): the
@@ -5527,7 +5558,10 @@ class PRReviewer:
         with the same read-only tools and answers one of
         :data:`_FIX_VERDICTS` per thread.  Threads
         answered ``fixed`` with a reason go to ``result.fixed``, and
-        :meth:`post_review` resolves them.
+        :meth:`post_review` resolves them.  One about the pull request's
+        title or description (``pr_text``) is left to a session of its own,
+        which is shown that text (:meth:`_check_texts`), once every session
+        here is done.
 
         A thread answered by a dispute (:meth:`_standing_dispute`) also has that
         judged, even if this run's findings match it: the review may have found
@@ -5617,9 +5651,10 @@ class PRReviewer:
         if not candidates:
             return
         if shards is None:
-            await self._check_fixed_candidates(
-                result, info, truncated_diff, candidates, disputes, fixable, floor=floor,
+            about_text = await self._check_fixed_candidates(
+                result, truncated_diff, candidates, disputes, fixable, floor=floor,
             )
+            await self._check_texts(pr_number, [(result, truncated_diff, about_text)], ctx)
             return
 
         lines = [self._parse_diff_lines(shard_diff) for shard_diff, _ in shards]
@@ -5643,14 +5678,22 @@ class PRReviewer:
             ids = {t.thread_id for t in floor[0]}
             split = share > sum(1 for threads in routed if any(t.thread_id in ids for t in threads))
             others = any(self._floor_changed(threads, disputes, floor) for threads in routed if threads)
-        await asyncio.gather(*(
-            self._check_fixed_candidates(
-                part, info, shard_diff, threads, disputes, fixable, share=share, floor=floor,
-                split=split, others=others,
-            )
+        checked = [
+            (part, shard_diff, threads)
             for part, (shard_diff, _), threads in zip(parts, shards, routed, strict=True)
             if threads
+        ]
+        texts = await asyncio.gather(*(
+            self._check_fixed_candidates(
+                part, shard_diff, threads, disputes, fixable, share=share, floor=floor,
+                split=split, others=others,
+            )
+            for part, shard_diff, threads in checked
         ))
+        await self._check_texts(pr_number, [
+            (part, shard_diff, about_text)
+            for (part, shard_diff, _), about_text in zip(checked, texts, strict=True)
+        ], ctx)
         for part in parts:
             result.fixed.extend(part.fixed)
             result.rejected.extend(part.rejected)
@@ -5659,7 +5702,6 @@ class PRReviewer:
     async def _check_fixed_candidates(
         self,
         result: ReviewResult,
-        info: dict[str, str],
         truncated_diff: str,
         candidates: list[ReviewThread],
         disputes: Mapping[str, tuple[str, ...]] | None = None,
@@ -5669,10 +5711,13 @@ class PRReviewer:
         floor: tuple[list[ReviewThread], Mapping[str, tuple[str, ...]]] | None = None,
         split: bool = False,
         others: bool = False,
-    ) -> None:
+    ) -> list[ReviewThread]:
         """Run one fix-check session over *candidates* against *truncated_diff*.
 
         See :meth:`_check_fixed`; settled threads and usage go to *result*.
+        Returns the threads in *fixable* it says are about the pull request's
+        title or description, which it is not shown (``pr_text``), for
+        :meth:`_check_texts`; none of a thread with a dispute judged wrong.
         Those not in *fixable* (by default every candidate is) are there for
         their disputes in *disputes* only, and so is each entry after a
         thread's first (:meth:`_format_fix_candidates`).  A session cap
@@ -5724,7 +5769,7 @@ class PRReviewer:
                 "fix check's context budget left out make the review incomplete: %s",
                 len(unjudged), ", ".join(left),
             )
-        # No title or description: the check needs neither (rule S4).
+        # No title or description: either could argue a thread is fixed (rule S4).
         prompt = fix_check_prompt(
             fence=self.fence, context=self.context, diff=truncated_diff, threads=thread_text,
             dispute_key=key,
@@ -5755,7 +5800,7 @@ class PRReviewer:
                     "check stopped before judging make the review incomplete: %s",
                     ", ".join(left),
                 )
-            return
+            return []
         except Exception as exc:
             logger.warning(
                 "Fix-check session failed; leaving all %d open thread(s) open",
@@ -5763,10 +5808,11 @@ class PRReviewer:
             )
             if isinstance(exc, AnswerError):
                 result.unusable.append("fix check")
-            return
+            return []
 
         fixed: list[FixedThread] = []
         rejected: list[FixedThread] = []
+        about_text: list[ReviewThread] = []
         seen: set[str] = set()
         for idx, (thread, dispute) in enumerate(shown):
             where = thread.place
@@ -5776,6 +5822,8 @@ class PRReviewer:
             # A thread's further entries are there for their dispute alone.
             again = thread.thread_id in seen
             seen.add(thread.thread_id)
+            if verdict == "pr_text" and thread.thread_id in fixable and not again:
+                about_text.append(thread)
             if not disputed and (verdict != "fixed" or thread.thread_id not in fixable or again):
                 logger.info(
                     "Fix check left '%s' in %s open (%s)%s",
@@ -5810,6 +5858,128 @@ class PRReviewer:
                 )
         result.fixed.extend(e for e in fixed if e.thread.thread_id not in contradicted)
         result.rejected.extend(rejected)
+        return [t for t in about_text if t.thread_id not in contradicted]
+
+    async def _check_texts(
+        self,
+        pr_number: int,
+        parts: list[tuple[ReviewResult, str, list[ReviewThread]]],
+        ctx: TrustContext,
+    ) -> None:
+        """Settle the threads about the pull request's title or description.
+
+        The fix check is not shown that text, as it could argue that a defect
+        in the code is fixed, so it can never tell that a finding about the
+        text itself is (``pr_text``, :meth:`_check_fixed_candidates`).  For
+        each of *parts*, ``(result, diff, threads)``, that has a thread the
+        text may settle (:meth:`_text_may_settle`), one session is shown it
+        (:meth:`_check_text`), all at once.  The text is read again first: the
+        author may have edited it since the run started.
+        """
+        jobs = []
+        for result, diff, threads in parts:
+            allowed = []
+            for thread in threads:
+                if self._text_may_settle(thread, ctx):
+                    allowed.append(thread)
+                    continue
+                logger.info(
+                    "The pull request's title and description can't settle '%s' in %s (a bug, a "
+                    "security finding, one raised again or one of unknown kind); leaving it open",
+                    _extract_thread_title(thread.body or "") or "(untitled)", thread.place,
+                )
+            if allowed:
+                jobs.append((result, diff, allowed))
+        if not jobs:
+            return
+        text = self._read_pr_text(pr_number)
+        if text is None:
+            return
+        if text_hash(*text) != self._text_seen:
+            self._text_seen = UNKNOWN_VALUE
+        await asyncio.gather(*(
+            self._check_text(result, text, diff, threads, share=len(jobs)) for result, diff, threads in jobs
+        ))
+
+    def _text_may_settle(self, thread: ReviewThread, ctx: TrustContext) -> bool:
+        """Whether *thread* may be closed on what the title and description say.
+
+        The pull request's author writes them, so only a thread the reviewer
+        started, of a severity in :data:`_TEXT_CHECK_SEVERITIES` as the gate
+        reads it (:meth:`_thread_gate_facts`: a bug in any reading is out, and
+        so is one the reviewer raised again), and not of the ``security``
+        category or, by a marker that doesn't say, of an unknown one.
+        """
+        body = thread.body or ""
+        if not ctx.is_reviewer_item(thread.root_by):
+            return False
+        if self._thread_gate_facts(thread, ctx)[0] not in _TEXT_CHECK_SEVERITIES:
+            return False
+        if not has_marker(body, FINDING_MARKER):
+            return True  # from before the markers: only the icon says what it is
+        marker = parse_marker(body, FINDING_MARKER)
+        return marker is not None and marker.get("cat") not in (None, "security")
+
+    async def _check_text(
+        self,
+        result: ReviewResult,
+        text: tuple[str, str],
+        truncated_diff: str,
+        threads: list[ReviewThread],
+        *,
+        share: int = 1,
+    ) -> None:
+        """Run one session over *threads* against *text*, the title and description.
+
+        It is shown each thread's root comment and no reply.  It fails closed
+        as the fix check does: only ``fixed`` with a reason counts, and a cap
+        or an unusable answer is recorded as the fix check's.
+        """
+        title, body = text
+        prompt = text_check_prompt(
+            fence=self.fence, context=self.context, title=title, body=body, diff=truncated_diff,
+            threads="\n\n".join(
+                text_check_thread(
+                    fence=self.fence, n=n, where=thread.place,
+                    text=self._clip(thread.body or "", _DEDUPE_ITEM_CHARS),
+                )
+                for n, thread in enumerate(threads)
+            ),
+        )
+        try:
+            verdicts = self._parse_fix_verdicts(
+                await self._ask(prompt, "verdicts", result, kind="fix-check", share=share),
+                policy=self.output_policy,
+            )
+        except DisallowedToolError:
+            raise
+        except SessionCapError as exc:
+            logger.warning(
+                "The check of the pull request's title and description stopped (%s); "
+                "leaving %d open thread(s) about it open", exc, len(threads),
+            )
+            result.incomplete.append("fix check")
+            return
+        except Exception as exc:
+            logger.warning(
+                "The check of the pull request's title and description failed; "
+                "leaving %d open thread(s) about it open", len(threads), exc_info=True,
+            )
+            self._text_seen = UNKNOWN_VALUE  # so the next run checks them
+            if isinstance(exc, AnswerError):
+                result.unusable.append("fix check")
+            return
+        for n, thread in enumerate(threads):
+            verdict, reason = verdicts.get(n, ("", ""))
+            name, where = _extract_thread_title(thread.body or "") or "(untitled)", thread.place
+            if verdict == "fixed" and reason:
+                logger.info("The pull request's text settles '%s' in %s: %s", name, where, reason)
+                result.fixed.append(FixedThread(thread=thread, reason=reason, text=text))
+                continue
+            logger.info(
+                "The pull request's text leaves '%s' in %s open (%s)%s",
+                name, where, verdict or "no verdict", f": {reason}" if reason else "",
+            )
 
     @staticmethod
     def _unjudged(result: ReviewResult, threads: list[ReviewThread], cause: str) -> list[str]:
@@ -5929,6 +6099,13 @@ class PRReviewer:
                 logger.info(
                     "Not resolving thread for '%s' in %s — it changed since "
                     "the fix check or a finding matches it",
+                    title, entry.thread.path,
+                )
+                continue
+            if entry.text is not None and entry.text != self._read_pr_text(pr_number):
+                logger.info(
+                    "Not resolving thread for '%s' in %s: the title or description "
+                    "changed since it was checked, or can't be read",
                     title, entry.thread.path,
                 )
                 continue
@@ -7541,6 +7718,7 @@ class PRReviewer:
             sha=sha or "-",
             patch=diff_hash(diff) if isinstance(diff, str) and diff else "-",
             merge_base=(self._merge_base(pr_number, sha) if sha else None) or "-",
+            text=self._text_seen,
             cfg=self._config_hash(),
             complete=complete,
             repo=self._repo,
@@ -7606,9 +7784,11 @@ class PRReviewer:
             tampering = self._tampering(pr_number, reviews, raw_threads, comments)
             threads = self._parse_review_threads(raw_threads)
             facts = [self._thread_facts(thread, ctx, disputes=fix_check) for thread in threads]
+            info = self.get_pr_info(pr_number)
             decision = carry.decide(
                 ctx, reviews, tampering=tampering, threads=facts,
-                patch=diff_hash(diff), cfg=self._config_hash(),
+                patch=diff_hash(diff), text=text_hash(info.get("title"), info.get("body")),
+                cfg=self._config_hash(),
                 merge_base=self._merge_base(pr_number, head_sha),
             )
         except Exception:
@@ -7624,7 +7804,7 @@ class PRReviewer:
             )
         else:
             logger.info(
-                "The diff, settings and merge base are those of review %d, which "
+                "The diff, title, description, settings and merge base are those of review %d, which "
                 "reviewed all of it; carrying its verdict forward",
                 decision.carried.review_id,
             )
