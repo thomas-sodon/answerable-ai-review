@@ -198,7 +198,7 @@ _THREAD_TITLE_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 
 # Budget for the existing-feedback context sent to the dedupe session: each
 # item's text is clipped to the per-item limit, and items past the total are
-# omitted (oldest kept first, matching GitHub's chronological order).
+# omitted (PRReviewer._dedupe_ranks says which are kept first).
 _DEDUPE_ITEM_CHARS = 2_000
 _DEDUPE_TOTAL_CHARS = 60_000
 
@@ -1925,6 +1925,11 @@ class ExistingFeedback(NamedTuple):
     reviews: list[ReviewRecord]
     # The review thread each ``P`` id, a reply set apart from its thread, is on.
     replies: dict[str, ReviewThread]
+    # What each item is (``thread``, its root; ``reply``, one set apart from
+    # it; ``listing``, a review of the reviewer's that lists findings in its
+    # body; ``review``, any other; ``comment``) and the thread it is on, a
+    # target or not.
+    sources: dict[str, tuple[str, ReviewThread | None]]
 
 
 @dataclass
@@ -4286,9 +4291,13 @@ class PRReviewer:
         by_id: dict[str, ReviewThread] = {}
         authors: dict[str, Authorship] = {}
         replies: dict[str, ReviewThread] = {}
+        sources: dict[str, tuple[str, ReviewThread | None]] = {}
         context = 0
 
-        def add(item_id: str, label: str, text: str, by: Authorship) -> bool:
+        def add(
+            item_id: str, label: str, text: str, by: Authorship,
+            kind: str, on: ReviewThread | None = None,
+        ) -> bool:
             """Add the item; whether it is a target."""
             nonlocal context
             if not text.strip():
@@ -4302,6 +4311,7 @@ class PRReviewer:
                 targets.add(item_id)
                 authors[item_id] = by
             items.append((item_id, label, self._clip(text, _DEDUPE_ITEM_CHARS)))
+            sources[item_id] = (kind, on)
             return target
 
         for idx, thread in enumerate(threads):
@@ -4320,7 +4330,10 @@ class PRReviewer:
                 else:
                     parts.append(f"Reply: {reply}")
             body = "\n\n".join(p for p in parts if p.strip())
-            add(f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "", thread.root_by)
+            add(
+                f"T{idx}", label, f"On {where}{by}\n\n{body}" if body.strip() else "",
+                thread.root_by, "thread", thread,
+            )
             if target and any(p.strip() for p in parts):
                 by_id[f"T{idx}"] = thread
             for number, (reply, reply_by) in enumerate(aside):
@@ -4328,17 +4341,18 @@ class PRReviewer:
                 reply_id = f"P{idx}.{number}"
                 if add(
                     reply_id, f"reply on review thread T{idx}",
-                    f"On {where}{who}\n\n{reply}", reply_by,
+                    f"On {where}{who}\n\n{reply}", reply_by, "reply", thread,
                 ):
                     replies[reply_id] = thread
         reviews = self._feedback_records(self._host.get_pr_reviews, pr_number, ReviewRecord)
         for idx, review in enumerate(reviews):
-            add(f"R{idx}", "review summary", review.body, review.by)
+            lists = ctx.is_reviewer_item(review.by) and _extract_overflow_block(review.body) is not None
+            add(f"R{idx}", "review summary", review.body, review.by, "listing" if lists else "review")
         for idx, comment in enumerate(
             self._feedback_records(self._host.get_pr_issue_comments, pr_number, CommentRecord),
         ):
-            add(f"C{idx}", "conversation comment", comment.body, comment.by)
-        return ExistingFeedback(items, targets, by_id, authors, reviews, replies)
+            add(f"C{idx}", "conversation comment", comment.body, comment.by, "comment")
+        return ExistingFeedback(items, targets, by_id, authors, reviews, replies, sources)
 
     @staticmethod
     def _thread_place(thread: ReviewThread) -> tuple[str, str, str]:
@@ -4362,31 +4376,71 @@ class PRReviewer:
     @staticmethod
     def _format_existing_feedback(
         items: list[tuple[str, str, str]], fence: Fence | None = None,
+        ranks: Mapping[str, int] | None = None,
     ) -> str:
         """Render *items* for the dedupe prompt within :data:`_DEDUPE_TOTAL_CHARS`.
 
         Each item's id and label are Answerable's and head the item; its text
         is the pull request's and goes in a fence of *fence* below them.
+
+        When they don't all fit, the items kept are those of the lowest rank
+        in *ranks* (:meth:`_dedupe_ranks`), the newest first within a rank;
+        without *ranks* all rank alike.  The items kept are shown in the order
+        of *items* either way.
         """
         fence = fence or Fence()
-        blocks: list[str] = []
+        ranks = ranks or {}
+        blocks = [
+            f"### {item_id} — {label}\n" + fence.wrap(f"existing item {item_id.lower()}", text)
+            for item_id, label, text in items
+        ]
+        kept: set[int] = set()
         total = 0
-        for item_id, label, text in items:
-            block = (
-                f"### {item_id} — {label}\n"
-                + fence.wrap(f"existing item {item_id.lower()}", text)
-            )
-            if total + len(block) > _DEDUPE_TOTAL_CHARS and blocks:
-                omitted = len(items) - len(blocks)
-                logger.warning(
-                    "Dedupe context budget reached; omitting %d of %d existing item(s)",
-                    omitted, len(items),
-                )
-                blocks.append(f"[{omitted} more existing item(s) omitted due to size limits]")
+        for idx in sorted(range(len(items)), key=lambda i: (ranks.get(items[i][0], 0), -i)):
+            if total + len(blocks[idx]) > _DEDUPE_TOTAL_CHARS and kept:
                 break
-            blocks.append(block)
-            total += len(block)
-        return "\n\n".join(blocks)
+            kept.add(idx)
+            total += len(blocks[idx])
+        shown = [block for idx, block in enumerate(blocks) if idx in kept]
+        omitted = len(blocks) - len(shown)
+        if omitted:
+            logger.warning(
+                "Dedupe context budget reached; omitting %d of %d existing item(s)",
+                omitted, len(items),
+            )
+            shown.append(f"[{omitted} more existing item(s) omitted due to size limits]")
+        return "\n\n".join(shown)
+
+    @staticmethod
+    def _dedupe_ranks(feedback: ExistingFeedback, files: set[str]) -> dict[str, int]:
+        """How soon each item of *feedback* is left out when the dedupe context
+        is full (:meth:`_format_existing_feedback`): the higher, the sooner.
+
+        A finding in *files* most likely repeats an open thread in its own
+        file (0), then a resolved one there (1), a finding one of the
+        reviewer's own reviews lists in its body (2), or an open thread in
+        another file (3).  Other reviews are next (4).  The replies set apart
+        from the threads in *files* (5) come after every one of those
+        threads, so that no number of replies leaves out the finding they are
+        on, and a reply is never shown without its thread.  Then come
+        conversation comments (6), resolved threads in other files (7) and
+        the replies on threads in other files (8).  Every item that is no
+        duplicate target, such as the pull request's author's, comes after
+        every one that is, in the same order.
+        """
+        ranks: dict[str, int] = {}
+        for item_id, _, _ in feedback.items:
+            kind, thread = feedback.sources[item_id]
+            if thread is None:
+                rank = {"listing": 2, "review": 4, "comment": 6}[kind]
+            elif kind == "reply":
+                rank = 5 if thread.path in files else 8
+            elif thread.path in files:
+                rank = 1 if thread.is_resolved else 0
+            else:
+                rank = 7 if thread.is_resolved else 3
+            ranks[item_id] = rank if item_id in feedback.targets else rank + 9
+        return ranks
 
     @staticmethod
     def _parse_duplicates(
@@ -4994,7 +5048,10 @@ class PRReviewer:
             findings=self._format_findings_for_verification(
                 [f for _, f in candidates], self.fence,
             ),
-            existing=self._format_existing_feedback(existing, self.fence),
+            existing=self._format_existing_feedback(
+                existing, self.fence,
+                self._dedupe_ranks(feedback, {f.file for _, f in candidates}),
+            ),
         )
         try:
             data = await self._ask(prompt, "duplicates", result, kind="dedupe")
@@ -5383,8 +5440,12 @@ class PRReviewer:
 
         Any reply that says an issue tracks it (:func:`_names_issue`) or names
         an issue explicitly (:meth:`_links_issue`) does, whoever wrote it and
-        with no permission read (the strict side), except one posted before
-        the reviewer's own latest "defect persists" reply: the reviewer
+        with no permission read (the strict side), with two exceptions.  One
+        is the pull request's author's own, edited by nobody else: it holds no
+        finding back (:meth:`_reply_may_link`), and an author who says an
+        issue tracks the finding and then fixes it would leave a thread that
+        no later run could close.  The other is one posted before the
+        reviewer's own latest "defect persists" reply: the reviewer
         raised the finding again on the thread past that link, which does
         not hold it (:meth:`_link_holds` reads only a link made after that
         reply), so the thread is the reviewer's to resolve once the defect
@@ -5398,7 +5459,10 @@ class PRReviewer:
                 reopened = index + 1
         return any(
             (_names_issue(body) or self._links_issue(body))
-            and (index >= reopened or (ctx.is_reviewer_item(by) and is_tracked_reply(body)))
+            and (
+                (index >= reopened and not by.written_by(ctx.pr_author))
+                or (ctx.is_reviewer_item(by) and is_tracked_reply(body))
+            )
             for index, (body, by) in enumerate(replies)
         )
 

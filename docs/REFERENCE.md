@@ -848,7 +848,13 @@ author. A thread whose root is an `X`
 item keeps its replies in that item.
 
 Each item is clipped to 2,000 characters and the whole context to 60,000;
-items past the budget are omitted (logged). The session has the same read-only
+items past the budget are omitted (logged). Kept first are the open threads in
+the files of the new findings, then the resolved threads there, the reviewer's
+own reviews with *Additional findings*, the open threads in other files, other
+reviews, the replies set apart from the threads in the findings' files,
+conversation comments, the resolved threads in other files and the replies
+there. `X` items come after all of these, in the same order. Within each group
+the newest are kept first. The session has the same read-only
 tools, so it can check whether shifted line numbers point at the same code. It
 lists each finding that repeats an existing item, citing that item's id — the
 same defect counts as a repeat even when reworded, on a shifted line, at a
@@ -1012,12 +1018,14 @@ A thread is a candidate when it is unresolved (or, for a [dispute to
 check](#disputed-threads), resolved by someone who can't answer while the
 dispute still stands), has no [issue link](#issue-links) that keeps it open,
 and is the reviewer's to close.
-Any reply that names an issue keeps it open, by anyone, except one posted
-before the reviewer's own latest *defect persists* reply (the reviewer's own
-*Tracked in #N* reply keeps it open wherever it is): the reviewer raised the
-finding again on that thread past the link, which does not hold it, so it
-resolves the thread once the defect is gone, as without the link. The
-reviewer's to close means:
+Any reply that names an issue keeps it open, by anyone but the pull request's
+author, except one posted before the reviewer's own latest *defect persists*
+reply (the reviewer's own *Tracked in #N* reply keeps it open wherever it is):
+the reviewer raised the finding again on that thread past the link, which does
+not hold it, so it resolves the thread once the defect is gone, as without the
+link. The author's own link holds nothing back either, so a thread the author
+said an issue tracks is still resolved once the code is fixed. The reviewer's
+to close means:
 
 - its root is one of the reviewer's findings (a 🐛, 💡 or ✏️ icon with a bold
   title, written by the reviewer and edited by nobody else), open or outdated,
@@ -1594,7 +1602,8 @@ Nor does it when either identity can't be read.
   the root the model wrote, and only a stated one: a line that opens with
   `Tracked in #12` or another [tracked answer](#issue-links). A mention such
   as `see #12` or `fixed by #12` holds nothing back; it only keeps the
-  [fix check](#resolve-fixed-threads) from resolving the thread. The reply
+  [fix check](#resolve-fixed-threads) from resolving the thread, and not even
+  that when the pull request's author wrote it. The reply
   must be by someone who can answer who is not the pull request's author, and
   nobody else may have edited it. On the reviewer's own thread at the
   finding's place, one posted after the reviewer's latest *defect persists*
@@ -3065,8 +3074,10 @@ it:
   person (not a bot) on a thread at the finding's place holds only a nit or
   suggestion back: the issue it names may be about anything. A run reads the
   access of at most 20 such people.
-- **The pull request's author's link** holds nothing back.
-- **Anyone's link** keeps the [fix check](#resolve-fixed-threads) from
+- **The pull request's author's link** holds nothing back, and doesn't keep the
+  [fix check](#resolve-fixed-threads) from resolving the thread once the defect
+  is gone, unless someone else edited the reply.
+- **Anyone else's link** keeps the [fix check](#resolve-fixed-threads) from
   resolving the thread, so a person closes it with the issue. Here a mention
   counts too: `#12` right after *tracked*, *tracking*, *issue*, *see*, *in*
   or *fixed by*, or the URL of an issue of this repository on this host. A
@@ -3244,8 +3255,8 @@ can turn red where 0.3.0 passed them, and some workflows need a change:
 
 And some things are new or wider:
 
-- Any link, from anyone, keeps a fixed thread from being resolved
-  automatically: `Tracked in #12`, `See #12`, `fixed by #42`, `issue #42` or an
+- Any link, from anyone but the pull request's author, keeps a fixed thread from
+  being resolved automatically: `Tracked in #12`, `See #12`, `fixed by #42`, `issue #42` or an
   issue URL (0.3.0: only a writer's or trusted bot's `tracked in`).
 - When someone who can answer replies *Could not prove this defect* on the
   reviewer's own outdated thread, a bug found again there is escalated to an
@@ -3318,8 +3329,8 @@ turn red. These no longer count:
 
 Reviews change too. Only a reply that says `tracked in #12`, or the like, makes
 an [issue link](#issue-links) that holds a finding back; `see #12`, or an issue
-named in the finding, no longer does (a mention still keeps the fix check from
-resolving the thread). Issue links and "Could not prove this defect" replies
+named in the finding, no longer does (a mention by anyone but the pull request's
+author still keeps the fix check from resolving the thread). Issue links and "Could not prove this defect" replies
 count only from people and bots who can answer, and an open thread someone else
 started no longer keeps a finding from being posted.
 
