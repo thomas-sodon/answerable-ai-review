@@ -22,7 +22,8 @@ reply has to state it: a line that starts with "tracked in" and names the
 issue (0.3.0's grammar, ``answerable.review._names_issue``); the hold audit
 (:mod:`answerable.holds`, rules (b), (b') and (c)) says whose links hold
 what.  To keep a thread out of the fix check, any explicit reference does
-(:func:`links_issue`): ``#123`` right after *tracked*, *tracking*, *issue*,
+(:func:`links_issue`), but for one in the pull request's author's own reply
+(``answerable.review.PRReviewer._link_keeps_open``): ``#123`` right after *tracked*, *tracking*, *issue*,
 *see*, *in* or *fixed by*, or the URL of an issue of this repository on
 this host.  A bare ``#123`` elsewhere in a sentence is not a link, and the
 model-written root of a thread never links it; the reviewer's own notes

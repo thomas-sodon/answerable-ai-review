@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fencing import nonce_of
-from hosts import trusted
+from hosts import MAINTAINER, PR_AUTHOR, REVIEWER, trusted, written
 
+from answerable.github import ReviewRecord
+from answerable.identity import Actor
 from answerable.review import (
     _DEDUPE_ITEM_CHARS,
     _OVERFLOW_SENTINEL_CLOSE,
@@ -18,6 +21,7 @@ from answerable.review import (
     DuplicateFinding,
     PRReviewer,
     ReviewFinding,
+    ReviewThread,
     _overflow_fingerprint,
 )
 from answerable.sdk import DisallowedToolError, QueryResult, QueryUsage
@@ -56,6 +60,17 @@ def _thread(
         "id": "T", "isResolved": resolved, "isOutdated": outdated,
         "comments": {"nodes": [root, *({"body": r} for r in replies)]},
     }
+
+
+# A review body that lists a finding outside the diff.
+LISTING = f"s\n{_OVERFLOW_SENTINEL_OPEN}\n- a finding\n{_OVERFLOW_SENTINEL_CLOSE}"
+
+
+def _make(*, path: str, resolved: bool = False, by: Actor = REVIEWER) -> ReviewThread:
+    return ReviewThread(
+        thread_id="T", comment_id=1, path=path, body="a finding", author=by.login,
+        reply_bodies=[], reply_authors=[], is_resolved=resolved, root_by=written(by),
+    )
 
 
 def _host(
@@ -382,8 +397,127 @@ def test_long_items_are_clipped_and_budget_enforced(
     with caplog.at_level(logging.WARNING, logger="answerable"):
         rendered = PRReviewer._format_existing_feedback(items)
     assert "more existing item(s) omitted due to size limits" in rendered
-    assert "### C49" not in rendered
+    # The newest are kept, in their own order.
+    assert "### C0 " not in rendered
+    assert rendered.index("### C48 ") < rendered.index("### C49 ")
     assert "Dedupe context budget reached" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_full_context_keeps_the_open_threads_in_the_findings_files() -> None:
+    """On a long pull request, the threads a finding most likely repeats are
+    shown, whatever their place in the list."""
+    filler = "x" * (_DEDUPE_ITEM_CHARS * 2)
+    threads = [
+        _thread("OPEN-HERE-OLD", author="alice"),
+        *(_thread(f"RESOLVED-ELSEWHERE-{n} {filler}", author="alice", path="app/z.py", resolved=True)
+          for n in range(40)),
+        _thread("RESOLVED-HERE", author="alice", resolved=True, replies=("REPLY-HERE",)),
+        _thread("OPEN-ELSEWHERE", author="alice", path="app/z.py"),
+        _thread("OPEN-HERE-NEW", author="alice"),
+    ]
+    host = _host(threads=threads, comments=["A-COMMENT"])
+    _, mock_query = await _run(host, _review(), _result({"duplicates": []}))
+
+    shown = mock_query.await_args_list[1].kwargs["prompt"].split("## Existing feedback")[1]
+    wanted = ["OPEN-HERE-OLD", "RESOLVED-HERE", "REPLY-HERE", "OPEN-ELSEWHERE", "OPEN-HERE-NEW", "A-COMMENT"]
+    # All there, in the order of the list.
+    assert sorted(wanted, key=shown.index) == wanted
+    # Only resolved threads elsewhere are left out, the oldest first.
+    assert "RESOLVED-ELSEWHERE-0 " not in shown
+    assert "RESOLVED-ELSEWHERE-39 " in shown
+    assert "more existing item(s) omitted due to size limits" in shown
+
+
+def _shown(reviewer: PRReviewer, threads: list[ReviewThread]) -> list[str]:
+    """The ids the dedupe session is shown for a finding in app/a.py."""
+    feedback = reviewer._existing_feedback(1, threads)
+    ranks = reviewer._dedupe_ranks(feedback, {"app/a.py"})
+    text = PRReviewer._format_existing_feedback(feedback.items, reviewer.fence, ranks)
+    return re.findall(r"^### (\S+) \u2014", text, re.MULTILINE)
+
+
+def test_dedupe_ranks_order_every_kind_of_item() -> None:
+    threads = [
+        _make(path="app/a.py"), _make(path="app/a.py", resolved=True),
+        _make(path="app/z.py"), _make(path="app/z.py", resolved=True),
+        # The pull request's author's own thread and reply: context only.
+        _make(path="app/a.py", by=PR_AUTHOR),
+    ]
+    threads[1].add_reply("a reply", written(MAINTAINER))
+    threads[1].add_reply("the author's reply", written(PR_AUTHOR))
+    threads[2].add_reply("a reply", written(MAINTAINER))
+    host = _host(comments=["a comment"])
+    host.get_pr_reviews = MagicMock(return_value=[
+        ReviewRecord(body=LISTING, by=written(REVIEWER)), ReviewRecord(body="own", by=written(REVIEWER)),
+        # Only the reviewer's own list counts as one.
+        ReviewRecord(body=LISTING, by=written(MAINTAINER)),
+        ReviewRecord(body="the author's", by=written(PR_AUTHOR)),
+    ])
+    reviewer = PRReviewer("owner/repo", code_host=host)
+    feedback = reviewer._existing_feedback(1, threads)
+    assert reviewer._dedupe_ranks(feedback, {"app/a.py"}) == {
+        "T0": 0, "T1": 1, "R0": 2, "T2": 3, "R1": 4, "R2": 4, "P1.0": 5, "C0": 6, "T3": 7, "P2.0": 8,
+        # No duplicate targets: after every one that is, in the same order.
+        "X1": 9, "X2": 13, "X0": 14,
+    }
+
+
+@pytest.mark.parametrize("by", [MAINTAINER, PR_AUTHOR])
+def test_replies_never_push_out_the_threads_they_are_on(by: Actor) -> None:
+    threads = [_make(path="app/a.py") for _ in range(4)]
+    for _ in range(40):
+        threads[-1].add_reply("x" * _DEDUPE_ITEM_CHARS, written(by))
+    shown = _shown(PRReviewer("owner/repo", code_host=_host()), threads)
+    assert shown[:4] == ["T0", "T1", "T2", "T3"]
+    assert 4 < len(shown) < 44
+
+
+@pytest.mark.parametrize("path", ["app/a.py", "app/z.py"])
+@pytest.mark.parametrize("size", range(500, 1900, 100))
+def test_a_reply_is_never_shown_without_its_thread(path: str, size: int) -> None:
+    threads = [_make(path=path, resolved=True) for _ in range(30)]
+    for thread in threads:
+        thread.body = "y" * 620
+        for _ in range(2):
+            thread.add_reply("x" * size, written(MAINTAINER))
+    shown = _shown(PRReviewer("owner/repo", code_host=_host()), threads)
+    assert len(shown) < 90
+    assert {f"T{item[1:].split('.')[0]}" for item in shown if item[0] == "P"} <= set(shown)
+
+
+def test_nothing_else_pushes_out_the_reviewers_list_of_findings() -> None:
+    """Later summaries, comments and threads in other files go first."""
+    long = "x" * _DEDUPE_ITEM_CHARS
+    host = _host(comments=[long] * 40)
+    host.get_pr_reviews = MagicMock(return_value=[
+        ReviewRecord(body=LISTING, by=written(REVIEWER)),
+        *(ReviewRecord(body=long, by=written(REVIEWER)) for _ in range(40)),
+    ])
+    threads = [_make(path="app/a.py"), *(_make(path="app/z.py") for _ in range(40))]
+    for thread in threads[1:]:
+        thread.body = long
+    shown = _shown(PRReviewer("owner/repo", code_host=host), threads)
+    assert "T0" in shown and "R0" in shown
+    assert not any(item in shown for item in ("T1", "R1", "C0"))
+
+
+def test_what_is_no_duplicate_target_never_pushes_out_what_is() -> None:
+    threads = [_make(path="app/a.py"), *(_make(path="app/a.py", by=PR_AUTHOR) for _ in range(40))]
+    for thread in threads[1:]:
+        thread.body = "x" * _DEDUPE_ITEM_CHARS
+    shown = _shown(PRReviewer("owner/repo", code_host=_host(comments=["a comment"])), threads)
+    assert shown[0] == "T0" and shown[-1] == "C0"
+    assert {item[0] for item in shown[1:-1]} == {"X"}
+
+
+def test_items_within_the_budget_are_all_shown_in_order() -> None:
+    items = [(f"C{n}", "conversation comment", f"text {n}") for n in range(3)]
+    ranks = {"C0": 4, "C1": 0, "C2": 2}
+    fence = PRReviewer("owner/repo", code_host=_host()).fence
+    assert PRReviewer._format_existing_feedback(items, fence, ranks) == (
+        PRReviewer._format_existing_feedback(items, fence)
+    )
 
 
 def test_parse_review_threads_reads_line_and_author() -> None:

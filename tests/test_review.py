@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -2570,7 +2570,11 @@ _PERSISTS = f"{_DEFECT_PERSISTS_MARKER} in the current PR:\n\nstill there"
     # say; one posted before its latest "defect persists" reply does not
     # (L_keep's exception, D4): the reviewer raised the finding past it.
     pytest.param([(_PERSISTS, REVIEWER), ("See #42.", OUTSIDER)], True, id="mention-after"),
-    pytest.param([(_PERSISTS, REVIEWER), ("Tracked in #42", PR_AUTHOR)], True, id="pr-authors-link-after"),
+    # The pull request's author's own link holds nothing, so it keeps nothing out.
+    pytest.param([("Tracked in #42", PR_AUTHOR)], False, id="pr-authors-link"),
+    pytest.param([("Fixed by #42", PR_AUTHOR)], False, id="pr-authors-mention"),
+    pytest.param([(_PERSISTS, REVIEWER), ("Tracked in #42", PR_AUTHOR)], False, id="pr-authors-link-after"),
+    pytest.param([("Tracked in #42", PR_AUTHOR), ("See #42.", OUTSIDER)], True, id="pr-authors-and-anothers"),
     pytest.param([("See #42.", OUTSIDER), (_PERSISTS, REVIEWER)], False, id="mention-before"),
     pytest.param([("Tracked in #42", MAINTAINER), (_PERSISTS, REVIEWER)], False, id="writers-link-before"),
     pytest.param(
@@ -2590,6 +2594,33 @@ def test_a_link_keeps_the_thread_out_of_the_fix_check_only_after_the_last_persis
     for body, by in replies:
         thread.add_reply(body, written(by))
     assert reviewer._link_keeps_open(thread, reviewer._trust_context(10)) is kept
+
+
+def test_a_pr_authors_link_edited_by_someone_else_keeps_the_thread_out() -> None:
+    """Someone else may have written the link, so it counts as theirs."""
+    reviewer = _reviewer()
+    thread = _make_thread()
+    thread.add_reply("Tracked in #42", written(PR_AUTHOR, edited_by=OUTSIDER))
+    assert reviewer._link_keeps_open(thread, reviewer._trust_context(10)) is True
+
+
+def test_an_unknown_pr_authors_link_keeps_the_thread_out() -> None:
+    """With the pull request's author unknown, no link can be told to be theirs."""
+    reviewer = _reviewer()
+    ctx = replace(reviewer._trust_context(10), pr_author=None)
+    for by in (written(PR_AUTHOR), written(None)):
+        thread = _make_thread()
+        thread.add_reply("Tracked in #42", by)
+        assert reviewer._link_keeps_open(thread, ctx) is True
+
+
+def test_the_reviewers_escalation_keeps_the_thread_out_of_its_own_pull_request() -> None:
+    """A reviewer that also opened the pull request still keeps what it escalated."""
+    reviewer = _reviewer()
+    ctx = replace(reviewer._trust_context(10), pr_author=REVIEWER)
+    thread = _make_thread()
+    thread.add_reply("Tracked in #42 \u2014 escalated", written(REVIEWER))
+    assert reviewer._link_keeps_open(thread, ctx) is True
 
 
 @pytest.mark.parametrize("reply", [

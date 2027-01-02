@@ -403,7 +403,7 @@ class TestIssueLinkHold:
     @pytest.mark.parametrize("replies", [
         # Linked again after the reopen: an issue may track it now.
         (("see #12", MAINTAINER), ("persists", REVIEWER), ("see #13", MAINTAINER)),
-        (("persists", REVIEWER), ("see #13", PR_AUTHOR)),
+        (("persists", REVIEWER), ("see #13", OUTSIDER)),
         # The reviewer's own escalation reply links it wherever it is.
         (("Tracked in #99 because this finding was disputed.", REVIEWER), ("persists", REVIEWER)),
     ])
@@ -414,6 +414,32 @@ class TestIssueLinkHold:
         node = _node(replies=tuple((persists if body == "persists" else body, by) for body, by in replies))
         reviewer = _reviewer(_host([node]))
         assert not reviewer._is_fix_candidate(_thread(node), reviewer._trust_context(1))
+
+    @pytest.mark.asyncio
+    async def test_a_fixed_thread_the_pull_requests_author_linked_is_resolved(self) -> None:
+        # An author that says an issue tracks the finding, then fixes it, must
+        # not leave a thread no later run can close.
+        host = _host([_node(replies=(("Tracked in #12", PR_AUTHOR),))])
+        host.get_pr_diff.return_value = (
+            "diff --git a/app/a.py b/app/a.py\n--- a/app/a.py\n+++ b/app/a.py\n"
+            "@@ -1,2 +1,3 @@\n x = 1\n+y = x / 1 if x else 0\n z = 2\n"
+        )
+        host.get_pr_info.return_value = {"title": "Guard y", "body": ""}
+        host.resolve_review_thread.return_value = True
+        reviewer = _reviewer(host)
+        answers = [
+            QueryResult(response=json.dumps({"summary": "s", "findings": []}), usage=QueryUsage()),
+            QueryResult(
+                response=json.dumps({"verdicts": [{"id": 0, "verdict": "fixed", "reason": "x is checked"}]}),
+                usage=QueryUsage(),
+            ),
+        ]
+        with patch("answerable.review.query", new_callable=AsyncMock, side_effect=answers):
+            review = await reviewer.review(1)
+        assert [entry.thread.thread_id for entry in review.fixed] == ["PRRT_0"]
+        out = reviewer.post_review(1, [], "S", diff=review.diff, fixed=review.fixed)
+        assert [thread.thread_id for thread in out.resolved] == ["PRRT_0"]
+        assert host.reply_to_review_comment.call_args.args[2].startswith(_AUTO_RESOLVED_MARKER)
 
     def test_a_maintainers_link_on_the_reviewers_resolved_thread_still_holds_a_nit(self) -> None:
         node = _node(body=OWN_NIT, resolved=True, resolved_by=PR_AUTHOR, replies=(("see #12", MAINTAINER),))
