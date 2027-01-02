@@ -7,11 +7,11 @@ branding:
 
 inputs:
   anthropic-api-key:
-    description: Anthropic API key. Provide this or claude-code-oauth-token.
+    description: Anthropic API key from the Claude Console, used for the review.
     required: false
     default: ""
   claude-code-oauth-token:
-    description: Claude Code OAuth token. Provide this or anthropic-api-key.
+    description: "Legacy, still accepted for existing setups: a Claude Code OAuth token in place of anthropic-api-key."
     required: false
     default: ""
   github-token:

@@ -914,7 +914,7 @@ def _forget_secrets(environ: MutableMapping[str, str] | None = None) -> None:
 
 # The action's error when review mode has no Anthropic credential.
 _MISSING_CREDENTIAL = (
-    "mode 'review' needs anthropic-api-key or claude-code-oauth-token (or, with "
+    "mode 'review' needs anthropic-api-key (or, with "
     "anthropic-base-url, ANTHROPIC_AUTH_TOKEN in the step's env)"
 )
 
