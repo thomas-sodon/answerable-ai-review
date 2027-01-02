@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.1](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.4.0...v0.4.1) (2027-01-02)
+
+
+### Features
+
+* give a finding outside the diff a thread on the nearest line ([#49](https://github.com/thomas-sodon/answerable-ai-review/issues/49)) ([926bc79](https://github.com/thomas-sodon/answerable-ai-review/commit/926bc79dcffd9e250683af85eccbab81905af599))
+* look for every defect, and refute the defect rather than its example ([#48](https://github.com/thomas-sodon/answerable-ai-review/issues/48)) ([5e3a46e](https://github.com/thomas-sodon/answerable-ai-review/commit/5e3a46e545680f24e7505340544ce3f4e612336b))
+
+
+### Bug Fixes
+
+* close findings about a pull request's description once it is corrected ([#52](https://github.com/thomas-sodon/answerable-ai-review/issues/52)) ([3f1d2ac](https://github.com/thomas-sodon/answerable-ai-review/commit/3f1d2acb956f5bdf5274bc36a3670d48fae9a2d1))
+* close fixed threads their author linked, and stop repeats on long pull requests ([#53](https://github.com/thomas-sodon/answerable-ai-review/issues/53)) ([1a45eb8](https://github.com/thomas-sodon/answerable-ai-review/commit/1a45eb8afd4cf2eb92293c2a4e6b73b98da23a1a))
+* go on when the model wraps its answer in a made-up tool call ([#50](https://github.com/thomas-sodon/answerable-ai-review/issues/50)) ([9041a58](https://github.com/thomas-sodon/answerable-ai-review/commit/9041a583002e5cef7df9faf8c8aed732a63393cc))
+
 ## [0.4.0](https://github.com/thomas-sodon/answerable-ai-review/compare/v0.3.0...v0.4.0) (2026-12-24)
 
 
